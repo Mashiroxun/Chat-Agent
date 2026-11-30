@@ -315,18 +315,25 @@ test('开发态 RENDER_DATA_DIR 指向 <app>/data，不是 <resources>/data', ()
 
 // ── 随包 ffmpeg：video-reader 漏查、image-compress 路径未解码 ──────────
 
-test('video-reader 优先找到随包 runtime/ffmpeg，而不是依赖 PATH', async () => {
+test('video-reader 优先找到随包 runtime/ffmpeg，而不是依赖 PATH', async (t) => {
+  const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  if (!fs.existsSync(path.join(APP, 'runtime', exe))) {
+    return t.skip('源码检出没有随包 runtime/ffmpeg（只有发布包才带）');
+  }
   const { ensureFf } = await import(pathToFileURL(path.join(APP, 'src', 'video-reader.js')).href);
   const { ffmpeg } = await ensureFf();
   assert.ok(ffmpeg, '默认安装包里应有可用 ffmpeg');
   assert.match(String(ffmpeg), /[\\/]runtime[\\/]ffmpeg(\.exe)?$/i, `应命中随包二进制，实际：${ffmpeg}`);
 });
 
-test('image-compress 用 fileURLToPath 解析随包 ffmpeg，不做百分号编码路径拼接', async () => {
+test('image-compress 用 fileURLToPath 解析随包 ffmpeg，不做百分号编码路径拼接', async (t) => {
   const src = fs.readFileSync(path.join(APP, 'src', 'image-compress.js'), 'utf8');
   assert.doesNotMatch(src, /new URL\(import\.meta\.url\)\.pathname/, 'URL.pathname 在含空格安装路径下是 %20');
-  const { bundledFf } = await import(pathToFileURL(path.join(APP, 'src', 'image-compress.js')).href);
   const exe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+  if (!fs.existsSync(path.join(APP, 'runtime', exe))) {
+    return t.skip('源码检出没有随包 runtime/ffmpeg（只有发布包才带）');
+  }
+  const { bundledFf } = await import(pathToFileURL(path.join(APP, 'src', 'image-compress.js')).href);
   assert.equal(bundledFf('ffmpeg'), path.join(APP, 'runtime', exe));
 });
 
