@@ -72,10 +72,12 @@ export function isHorrorIllust(illust) {
   return false;
 }
 
-/** R-18 检测：标准 API restrict=1、PXVE x_restrict=1 / sanity_level>=6、categories 含 R-18/R-18G。 */
+/** R-18 检测：标准 API restrict>=1、PXVE x_restrict>=1 / sanity_level>=6、categories 含 R-18/R-18G。 */
 export function isR18Illust(illust) {
-  if (illust?.restrict === 1) return true;
-  if (illust?.x_restrict === 1) return true;
+  // 2026-11-27 修（P1 内容安全）：Pixiv 的 x_restrict=2 是 R-18G，
+  // 旧判据只认 ===1，R-18G 在缺少 sanity_level/categories 时会漏过。
+  if (Number(illust?.restrict) >= 1) return true;
+  if (Number(illust?.x_restrict) >= 1) return true;
   if (Number(illust?.sanity_level) >= 6) return true;
   const cats = Array.isArray(illust?.categories) ? illust.categories : [];
   for (const c of cats) {
@@ -97,8 +99,10 @@ export function isR15Illust(illust) {
 
 /** R-0 白名单：只保留 categories 全为 R-0（或空）的图片。 */
 export function isR0Only(illust) {
-  if (illust?.restrict === 1) return false;
-  if (illust?.x_restrict === 1) return false;
+  // 2026-11-27 修（P1 内容安全）：x_restrict=2 是 R-18G，旧判据只拒 ===1，
+  // 会把它当成 R-0 放行。restrict 同理按 >=1 处理。
+  if (Number(illust?.restrict) >= 1) return false;
+  if (Number(illust?.x_restrict) >= 1) return false;
   if (Number(illust?.sanity_level) >= 2) return false;
   const cats = Array.isArray(illust?.categories) ? illust.categories : [];
   for (const c of cats) {

@@ -18,9 +18,16 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+// N6 修（原为本文件内的本地实现，2026-11-19 提为共享模块 lib/paths.js，
+// 供 theme.js 的主题跟随共用同一道 containment 闸 —— 见 paths.js 头注释）。
 import { withinWindow } from '../elapsed.js';
 import { spawn } from 'node:child_process';
 import { DATA_DIR } from '../config.js';
+import { atomicWriteText } from '../atomic-write.js';
+// 2026-11-19 修（第五轮 P3）：safeJoinInside 从本文件提为共享模块（lib/paths.js）
+// —— theme.js 的主题跟随此前没有同款校验（成对实现缺口），见 paths.js 头注释。
+import { safeJoinInside } from './lib/paths.js';
 
 let config = () => ({});
 let log = () => {};
@@ -85,16 +92,36 @@ async function staticPreviewOf(id, gifPath) {
 // 伺服（media = 缓存里的无缝循环 mp4）。LRU 把缓存删了 = 登记失效回静态。
 const IMPORTS_FILE = path.join(DATA_DIR, 'wallpaper-imports.json');
 let importsReg = null;
+// 内容寻址的 hash 本来就是 md5 hex（2026-11-19 修，第五轮 P3）：登记表是可手改
+// 的本地 JSON，hash 写成 `..` 时 wallpaper.import.redo 的 rmSync(path.join(dynRoot, hash))
+// 会折到 dynRoot 之外。在读取入口统一只保留合法形态的条目，"rm -rf 的路径来自
+// 可手改 JSON"这一形态在所有消费点一次性堵死。
+const DYN_HASH_RE = /^[a-f0-9]{32}$/;
 function importsLoad() {
   if (importsReg) return importsReg;
-  try { importsReg = JSON.parse(fs.readFileSync(IMPORTS_FILE, 'utf8')) || {}; }
-  catch { importsReg = {}; }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(IMPORTS_FILE, 'utf8')) || {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v && typeof v === 'object' && DYN_HASH_RE.test(String(v.hash || ''))) continue;
+        delete parsed[k];   // 缺 hash / hash 形态非法的条目直接丢弃
+      }
+      importsReg = parsed;
+    } else {
+      importsReg = {};
+    }
+  } catch { importsReg = {}; }
   return importsReg;
 }
 function importsSave() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(IMPORTS_FILE, JSON.stringify(importsReg, null, 2));
+    // 2026-11-19 修（第五轮 P3）：改走 atomic-write 收敛入口 —— 裸 writeFileSync
+    // 中途被杀会留下半截 JSON，importsLoad 退化成空表（所有动态壁纸登记丢失，
+    // 需要重新导入）。
+    if (!atomicWriteText(IMPORTS_FILE, JSON.stringify(importsReg, null, 2))) {
+      log('动态壁纸登记表写入失败：磁盘写入未成功（详见日志）');
+    }
   } catch (e) { log(`动态壁纸登记表写入失败：${e?.message ?? e}`); }
 }
 async function dynHashOf(id) {
@@ -116,6 +143,16 @@ function stateLoad() {
   } catch { return null; }
 }
 
+// 「主动关闭」墓碑：扛 SSE 丢包。只删状态文件时，前端 wpPullState 分不清
+// "机器人刚关掉" 与 "从未同步过"，会把自己刚被关掉的壁纸原样推回（R14 P2）。
+const OFF_TOMBSTONE = path.join(DATA_DIR, 'wallpaper-state.off.json');
+function stateOffAt() {
+  try {
+    const j = JSON.parse(fs.readFileSync(OFF_TOMBSTONE, 'utf8'));
+    return j && j.at ? String(j.at) : '';
+  } catch { return ''; }
+}
+
 // 壁纸 id 校验（2026-10-27 放宽为 Unicode 感知）：
 // id 由本模块扫描生成 = "w/m" + WE 库目录名。工坊目录是数字 id 没问题；
 // 本地导入（myprojects）的目录名**经常是中文** —— 旧正则 [a-zA-Z0-9._-]
@@ -124,7 +161,16 @@ function stateLoad() {
 // 兜底恢复腿随之失效。id 只用作 fileMap 的 Map 键和 URL 查询参数，
 // 从不参与拼路径（文件定位一律查登记表里的绝对路径），放宽到
 // Unicode 字母/数字不引入路径穿越面；仍排除控制字符与路径分隔符。
-const ID_RE = /^[wm][\p{L}\p{N}._-]{0,120}$/u;
+// 2026-11-25 修（P1）：旧字符类漏了**空格**等合法文件名字符 —— WE 本地项目
+// 目录名含空格极常见（"My Scene 2"、"初音 未来"），扫描时 id 正常生成，
+// 但 file()/setWallpaper 的 ID_RE 校验恒失败 → 预览图 404、动态背景铺不出来、
+// 导入也拒绝。补入空格与常见标点（& + , ' ( )），仍然不含 / \\ 与控制字符。
+// 2026-11-26 修（白板第七轮）：仍漏了 Windows 目录名合法且常见的 [ ] { } # @ ! ~ = %。
+// 例如 myprojects 下的 "My Scene [HD]" / "壁纸 #2" 扫描时 id 正常生成，
+// 但 file()/import 的 ID_RE 校验失败 → 预览 404、动态导入直接拒绝。
+// id 只作 Map 键与 encodeURIComponent 后的查询参数，不参与拼路径，放宽不引入穿越面。
+// 仍然排除 / \\ : * ? " < > | 与控制字符（Windows 非法文件名字符）。
+const ID_RE = /^[wm][\p{L}\p{N}._ ()&+,'\[\]{}#@!~=%$^;`-]{0,120}$/u;
 
 function canonicalize(cfg) {
   if (!cfg || typeof cfg !== 'object') return null;
@@ -138,7 +184,7 @@ function canonicalize(cfg) {
     dim: Math.max(0, Math.min(0.7, Number(cfg.dim ?? 0.25) || 0)),
     monet: cfg.monet !== false,
     fit: ['cover', 'contain', 'smart'].includes(cfg.fit) ? cfg.fit : 'smart',
-    panel: Math.max(0.1, Math.min(1, Number(cfg.panel ?? 0.46) || 0.46)),
+    panel: Math.max(0.1, Math.min(1, Number(cfg.panel ?? 1) || 1)),
     text: ['theme', 'white', 'black', 'blue', 'yellow', 'green', 'pink', 'purple'].includes(cfg.text) ? cfg.text : 'theme',
     updatedAt: Date.now()
   };
@@ -148,8 +194,18 @@ function stateSave(cfg) {
   const c = canonicalize(cfg);
   try {
     const file = path.join(DATA_DIR, 'wallpaper-state.json');
-    if (!c) fs.rmSync(file, { force: true });
-    else fs.writeFileSync(file, JSON.stringify(c, null, 2));
+    if (!c) {
+      fs.rmSync(file, { force: true });
+      // 2026-11-19 修（第五轮 P3）：状态镜像与墓碑改走 atomic-write（同 importsSave）
+      if (!atomicWriteText(OFF_TOMBSTONE, JSON.stringify({ at: new Date().toISOString() }))) {
+        log('壁纸关闭墓碑写入失败：磁盘写入未成功（详见日志）');
+      }
+    } else {
+      if (!atomicWriteText(file, JSON.stringify(c, null, 2))) {
+        log('壁纸状态镜像写入失败：磁盘写入未成功（详见日志）');
+      }
+      fs.rmSync(OFF_TOMBSTONE, { force: true });
+    }
   } catch (e) {
     log(`壁纸状态写入失败（不影响控制台本地使用）：${e?.message ?? e}`);
   }
@@ -268,12 +324,12 @@ async function scan() {
       if (!proj || !proj.title && !proj.type && !proj.file) continue;
       const title = String(proj.title || name).trim() || name;
       const type = String(proj.type || '').toLowerCase();
-      const previewAbs = proj.preview ? path.join(dir, String(proj.preview)) : '';
+      const previewAbs = proj.preview ? safeJoinInside(dir, proj.preview) : '';
       const hasPreview = !!(previewAbs
         && fs.existsSync(previewAbs)
         && IMAGE_EXT.has(path.extname(previewAbs).toLowerCase()));
       const mediaRel = String(proj.file || '').trim();
-      const mediaAbs = mediaRel ? path.join(dir, mediaRel) : '';
+      const mediaAbs = mediaRel ? safeJoinInside(dir, mediaRel) : '';
       const mediaExt = mediaAbs ? path.extname(mediaAbs).toLowerCase() : '';
       const mediaExists = !!(mediaAbs && fs.existsSync(mediaAbs));
       // kind 只有两种：video（返回媒体文件做动态背景）/ still（返回预览图做静态背景）
@@ -357,7 +413,7 @@ export const providers = {
   // 文件定位（/api/wallpaper/file 能力中介）；只按 id 查登记过的路径
   'wallpaper.file': ({ id, kind } = {}) => file({ id, kind }),
   // 当前壁纸状态读写（/api/wallpaper/state 路由 + wallpaper-chat 技能共用）
-  'wallpaper.state.get': () => ({ ok: true, cfg: stateLoad() }),
+  'wallpaper.state.get': () => ({ ok: true, cfg: stateLoad(), offAt: stateOffAt() }),
   'wallpaper.state.set': async ({ cfg } = {}) => {
     const saved = stateSave(cfg);
     return { ok: true, cfg: saved };
@@ -386,15 +442,29 @@ export const providers = {
     );
     if (!r.ok) return r;
     // 任务结束后落登记表 + 扫描缓存失效（新列表里它就是动态的了）
-    const watch = setInterval(async () => {
-      const job = lib.jobOf(r.job);
-      if (!job || !job.done) return;
-      clearInterval(watch);
-      if (job.hash) {
-        importsLoad()[key] = { hash: job.hash, at: Date.now() };
-        importsSave();
-        cache = { at: 0, result: null };
-      }
+    // 2026-11-19 修（第六轮 P3）：async 回调包 catch —— 这是全仓唯一一处
+    // setInterval(async …)。当前函数体实际抛不出来（jobOf 纯查表、importsSave
+    // 自带 try），但 Node 15+ 的 unhandledRejection 默认杀进程，不能靠"现在
+    // 抛不出来"赌将来。
+    const watchStartedAt = Date.now();
+    const watch = setInterval(() => {
+      void (async () => {
+        const job = lib.jobOf(r.job);
+        // 2026-11-27 修（P3）：job 被清掉（重启/失败/超过 20 条被裁）时旧实现
+        // 直接 return，500ms 定时器永远不 clear —— 每次失败的导入都留下一个
+        // 永久空转的 interval。job 消失或超过 30 分钟都按“结束”处理。
+        // 2026-11-29：时钟回拨时裸减法为负、超时永不触发，interval 会空转到时间追平。
+        // withinWindow 对未来时间戳返回 false（视为已超时），正常时间下与减法等价。
+        const expired = !withinWindow(watchStartedAt, 30 * 60 * 1000);
+        if (!job || expired) { clearInterval(watch); return; }
+        if (!job.done) return;
+        clearInterval(watch);
+        if (job.hash) {
+          importsLoad()[key] = { hash: job.hash, at: Date.now() };
+          importsSave();
+          cache = { at: 0, result: null };
+        }
+      })().catch(() => { /* 异常不冒泡成 unhandledRejection */ });
     }, 500);
     watch.unref?.();
     return { ok: true, job: r.job };
@@ -417,7 +487,9 @@ export const providers = {
     const lib = await loadDynLib();
     const reg = importsLoad()[key];
     let removed = false;
-    if (reg?.hash) {
+    // 双保险：importsLoad 已按 DYN_HASH_RE 过滤，这里再校验一次 —— 内存中被
+    // 动态写入的条目不经过读取入口（防 hash 逃出 dynRoot 的 rmSync）。
+    if (reg?.hash && DYN_HASH_RE.test(String(reg.hash))) {
       try {
         fs.rmSync(path.join(lib.dynRoot(DATA_DIR), reg.hash), { recursive: true, force: true });
         removed = true;

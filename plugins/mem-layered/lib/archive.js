@@ -3,8 +3,24 @@
 // 这是"长时块可以放心压缩、放心淘汰"的前提：块文件删掉了也不丢信息，
 // 真相源始终是 data/messages。所以遗忘只影响"自动想起来"的概率，
 // 不影响"用户明确要查某天"的能力。
+import fs from 'node:fs';
+import path from 'node:path';
+import { withinWindow } from '../../../src/elapsed.js';
 import { loadMessages } from './consolidate.js';
-import { dayKeyOf, hourKeyOf, formatWhen } from './util.js';
+import { dayKeyOf, hourKeyOf, formatWhen, safeName } from './util.js';
+
+// 2026-11-25 修（历轮暂缓项复核）：#all 每次都整档 readFileSync + JSON.parse，
+// 翻 N 页付 N 次（大群数百 ms~秒级同步卡顿）。这里只缓存**解析结果**：
+// · 每次先用 statSync 的 size+mtimeMs 校验，文件一变即失效（归档是只读真相源，
+//   追加消息必然改 size/mtime），不会读到旧内容；
+// · LRU 最多 8 个档案 + 2 分钟 TTL，避免"20 万条对象常驻内存"的代价；
+// · 缓存里的数组调用方一律 filter/slice/sort 生成新数组，不就地改，安全。
+const ARCHIVE_CACHE_MAX = 8;
+const ARCHIVE_CACHE_TTL_MS = 120000;
+
+function archiveFile(messagesDir, chatKey) {
+  return path.join(messagesDir, `${safeName(chatKey)}.json`);
+}
 
 function fmtLine(m) {
   const text = String(m.text || '').replace(/\s+/g, ' ').trim();
@@ -21,15 +37,42 @@ function fmtLine(m) {
 }
 
 export class ArchiveReader {
-  constructor({ messagesDir, batchMax = 20000 }) {
+  // 2026-11-18 修（P2）：默认只读尾部 20000 条，长跑群的"完整归档"其实读不到更早的日期
+  // （工具描述写的是"打开完整聊天存档"，memory.search 命中老日块后调它会得到"这一天没有"）。
+  // 读文件本身是一次性的全量解析，把窗口放大到 20 万条不会增加 IO，只是保留更多对象。
+  constructor({ messagesDir, batchMax = 200000 }) {
     this.messagesDir = messagesDir;
     this.batchMax = batchMax;
+    // 2026-11-25：解析结果缓存，chatKey → { size, mtimeMs, msgs, at }
+    this._cache = new Map();
   }
 
   #all(chatKey) {
     // 归档要的是"最近的记录"，所以走 tail 读法（取文件末尾一批）。
     // 巩固走的是另一条路（按 id 分页往前推），见 consolidate.js 的 loadMessages 注释。
-    return loadMessages(this.messagesDir, chatKey, { batchMax: this.batchMax, tail: true });
+    // 2026-11-25：整档解析结果加有界缓存，翻页不再重复读盘+parse（见文件头注释）。
+    let st = null;
+    try { st = fs.statSync(archiveFile(this.messagesDir, chatKey)); } catch { /* 读不到交给 loadMessages 兜底 */ }
+    if (st) {
+      const hit = this._cache.get(chatKey);
+      // 2026-11-27：TTL 用 withinWindow。未来时间戳（时钟回拨/备份恢复）判
+      // 不在窗口内 → 重新解析，而不是让负差值恒小于 TTL、缓存一直“新鲜”。
+      if (hit && hit.size === st.size && hit.mtimeMs === st.mtimeMs
+          && withinWindow(hit.at, ARCHIVE_CACHE_TTL_MS)) {
+        this._cache.delete(chatKey);   // touch 到 LRU 末尾
+        this._cache.set(chatKey, hit);
+        return hit.msgs;
+      }
+    }
+    const msgs = loadMessages(this.messagesDir, chatKey, { batchMax: this.batchMax, tail: true });
+    if (st) {
+      this._cache.delete(chatKey);
+      this._cache.set(chatKey, { size: st.size, mtimeMs: st.mtimeMs, msgs, at: Date.now() });
+      while (this._cache.size > ARCHIVE_CACHE_MAX) {
+        this._cache.delete(this._cache.keys().next().value);
+      }
+    }
+    return msgs;
   }
 
   /** 该会话有哪些天（从原始消息扫，比索引全）。 */
@@ -84,9 +127,12 @@ export class ArchiveReader {
       const end = Math.max(0, total - offset);
       const start = Math.max(0, end - limit);
       const page = msgs.slice(start, end).reverse().map(fmtLine);
+      // 2026-11-23 修（P3）：desc 下 offset 语义是"已从末尾消费多少条"。
+      // 原实现返回 nextOffset:end(=total-offset)，第二页传回后 end=total-(total)=0 →
+      // 恒空。改为与 asc 一致的 offset+page.length。
       return {
         ok: true, chatKey, day: hour || day || null, total, offset, limit, direction,
-        returned: page.length, nextOffset: end, hasMore: start > 0,
+        returned: page.length, nextOffset: offset + page.length, hasMore: start > 0,
         note: total === 0 ? '这一天/这段时间没有存档。' : '原始存档切片（不是摘要）；翻更早用 nextOffset。',
         lines: page
       };
@@ -132,10 +178,23 @@ export class ArchiveReader {
     const end = Math.min(msgs.length, idx + 1 + Math.max(1, Number(after) || 8));
     let chars = 0;
     const lines = [];
+    // 2026-11-24 修（第五轮 P3）：预算原先从窗口头部起算、耗尽即 break —— 命中点前
+    //   几条 ≈300 字长消息就能烧满 maxChars，返回结果里 ◄命中行自身被截掉，模型拿到
+    //   的上下文缺了命中那句，答非所问且无提示。改为按命中行长度预留预算：
+    //   before 段只许用「总预算 − 命中行」，只跳过更早的长消息不 break；命中行无条件保留。
+    const fHit = fmtLine(msgs[idx]);
+    // 2026-11-25 复核：hitLen 比下方入账的 line.length 多 4 字符（" ◄命中"标记），
+    // 是刻意预留，实际输出含标记后总长不超 maxChars；口径差 4 属无害，说明留档。
+    const hitLen = `${fHit.when.slice(5)} ${fHit.self ? '我' : fHit.who}: ${fHit.text} ◄命中`.length;
+    const beforeBudget = Math.max(0, maxChars - hitLen);
     for (let i = start; i < end; i += 1) {
       const f = fmtLine(msgs[i]);
       const line = `${f.when.slice(5)} ${f.self ? '我' : f.who}: ${f.text}`;
-      if (chars + line.length > maxChars) break;
+      if (i < idx) {
+        if (chars + line.length > beforeBudget) continue;
+      } else if (i !== idx && chars + line.length > maxChars) {
+        break;
+      }
       chars += line.length;
       lines.push(i === idx ? `${line} ◄命中` : line);
     }

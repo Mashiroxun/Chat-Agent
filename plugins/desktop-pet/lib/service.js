@@ -195,6 +195,9 @@ export function createDesktopPetService(deps) {
   const store = new ModelStore(path.join(root, 'models'), deps.modelStoreOptions);
   let state = emptyState();
   let persistenceError = '';
+  // 落盘节流锚点必须在这里声明：上方恢复路径（:209）就会调 persist()，声明放
+  // 到 persist 定义处会因 TDZ 在启动时炸掉（2026-11-19 修）。
+  let lastPersistAt = 0;
   if (fs.existsSync(stateFile)) {
     let restored;
     try { restored = restoreState(JSON.parse(fs.readFileSync(stateFile, 'utf8'))); }
@@ -214,11 +217,45 @@ export function createDesktopPetService(deps) {
   const runtime = { observing: false, lastError: persistenceError, lastReply: '', lastScene: '', backoffUntil: 0, pausedReason: '', modelError: '', modelLoaded: false };
   const hostAvailable = () => Boolean(host && host.available !== false);
   const assertActive = () => { if (!active) throw new Error('桌宠插件未启用'); if (!hostAvailable()) throw new Error('桌宠需要通过 QQ Agent 桌面程序运行，当前桌面窗口未连接'); };
+  // ── 落盘（2026-11-19 修，第七轮 P2）────────────────────────────────────
+  // persist 原来零异常保护 + 固定名 tmp + renameSync，而 tick() 每 5 秒调用一次
+  // （桌宠可见 + 宿主可用 = 正常使用状态）—— Windows 上杀软实时扫描 / 网盘同步 /
+  // 备份软件短暂独占 state.json 就能让 renameSync 抛 EPERM/EBUSY；tick 是
+  // setTimeout 回调没有调用方接住，异常直冲 electron 主进程的 uncaughtException
+  // → 弹"程序遇到无法恢复的错误"退出。用户完全无法把"机器人退出"和"桌宠写了
+  // 个 state.json"联系起来。对照 cache-guard 的 flushNow（try/catch + 带 pid 临时名）
+  // 是同仓正确范式。现在：
+  //   ① writeStateFile 全程 try/catch，失败记 persistenceError 并返回 false，绝不外抛；
+  //   ② 临时名带 pid + randomUUID，防多进程/重入互踩；
+  //   ③ tick 的统计累积改为 persistStatsSoon：距上次落盘 ≥60s 才真正写
+  //      （activeSeconds 是秒级统计，60s 窗口内的损失可忽略；用户操作/回复完成
+  //      仍走 persist() 立即写，语义不变）。
+  function writeStateFile() {
+    const tmp = `${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.mkdirSync(root, { recursive: true });
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, stateFile);
+      return true;
+    } catch (error) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      // persistenceError 在本函数定义之前声明（启动恢复路径也会走到这里），不能引用 runtime
+      persistenceError = `桌宠状态落盘失败：${String(error?.message ?? error).slice(0, 300)}`;
+      return false;
+    }
+  }
   function persist() {
-    fs.mkdirSync(root, { recursive: true });
-    const tmp = `${stateFile}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, stateFile);
+    // 2026-11-23 修（P3）：lastPersistAt 只在写盘成功后更新。原实现先更新时间戳
+    // 再写盘，一次失败会让 persistStatsSoon 误判"刚落过盘"，60s 内不再补写，
+    // 延长统计丢失窗口。
+    // 注意：不能在失败分支直接写 runtime.lastError —— 启动恢复路径（:212）在
+    // const runtime（:217）初始化前就会调用 persist()，此处引用会触发 TDZ
+    // ReferenceError 让桌宠初始化崩溃。错误改由 getState() 合并暴露。
+    const ok = writeStateFile();
+    if (ok) lastPersistAt = now();
+  }
+  function persistStatsSoon() {
+    if (now() - lastPersistAt >= 60000) persist();
   }
   function safeError(error) {
     let s = String(error?.message ?? error ?? '未知错误');
@@ -294,7 +331,14 @@ export function createDesktopPetService(deps) {
     // 主进程会主动跳过建窗（否则整个界面崩），原来界面只会笼统说"请通过桌面程序
     // 打开桌宠"，是错的。现在把真实原因带出去，界面据此显示原因 + 一键兼容模式按钮。
     const hostReason = String(host?.unavailableReason || '');
-    return { ok: true, enabled: active, settings: clone(state.settings), models: state.models.map((m) => store.publicModel(m)), activeModel: store.publicModel(selected), stats: { ...clone(state.stats), days: state.stats.days.length, today: { date: dateParts(now()).day, calls: todayCalls(), autoCalls: todayCalls(state.stats.autoCalls) } }, achievements: achievements(), history: clone(state.history.slice(-100)).reverse(), runtime: { ...runtime, active, hostAvailable: available, hostUnavailableReason: hostReason, canEnableCompatMode: Boolean(hostReason), pausedReason: !active ? '插件未启用' : !available ? (hostReason ? '桌宠窗口未创建（可点「开启兼容模式」修复）' : '请通过 QQ Agent 桌面程序打开桌宠') : runtime.pausedReason }, aiModels: aiModels(), defaultAi, displays };
+    // 2026-11-23：渲染进程二次崩溃后 host 会 close，available 变 false 且没有
+    // hostReason（不是兼容模式跳过）。这时给出 canReopen，界面据此显示重开按钮。
+    const canReopen = !available && !hostReason && typeof host?.reopen === 'function';
+    // 2026-11-23 修（P3）：运行期写盘失败的 persistenceError 此前只在局部变量里，
+    // 界面 runtime.lastError 看不到。这里合并暴露：优先显示 runtime.lastError（模型/
+    // 回复等真实错误），仅在它为空时回退到落盘错误，避免落盘提示掩盖真实故障。
+    const visibleLastError = runtime.lastError || persistenceError;
+    return { ok: true, enabled: active, settings: clone(state.settings), models: state.models.map((m) => store.publicModel(m)), activeModel: store.publicModel(selected), stats: { ...clone(state.stats), days: state.stats.days.length, today: { date: dateParts(now()).day, calls: todayCalls(), autoCalls: todayCalls(state.stats.autoCalls) } }, achievements: achievements(), history: clone(state.history.slice(-100)).reverse(), runtime: { ...runtime, lastError: visibleLastError, active, hostAvailable: available, hostUnavailableReason: hostReason, canEnableCompatMode: Boolean(hostReason), canReopen, pausedReason: !active ? '插件未启用' : !available ? (hostReason ? '桌宠窗口未创建（可点「开启兼容模式」修复）' : (canReopen ? '桌宠窗口已关闭（可点「重新打开桌宠」）' : '请通过 QQ Agent 桌面程序打开桌宠')) : runtime.pausedReason }, aiModels: aiModels(), defaultAi, displays };
   }
   function sync() {
     const data = getState();
@@ -347,7 +391,10 @@ export function createDesktopPetService(deps) {
     if (!active || !state.settings.visible || !hostAvailable()) return;
     const at = now();
     if (kind === 'click' && at - lastClick < state.settings.motion.clickCooldownSeconds * 1000) return;
-    lastClick = at;
+    // 2026-11-25 修（P3）：lastClick 语义是"上次点击时间"，旧实现任何 kind
+    // （pet/interact 等）都刷新它 —— 一次非点击交互后立刻点击会被误判在冷却期内
+    // 而丢弃。只有 click 才更新冷却起点。
+    if (kind === 'click') lastClick = at;
     state.stats.interactions += 1;
     unlock(); persist(); sync();
   }
@@ -360,7 +407,13 @@ export function createDesktopPetService(deps) {
       const minutes = Math.max(1, Math.ceil((retryAt - at) / 60000));
       return { reason: `已达到今日自动观察调用上限（${daily}/${c.maxPerDay} 次），约 ${minutes} 分钟后恢复：北京时间 ${dateParts(retryAt).day} 00:00。手动“看看屏幕”仍可使用。`, retryAt };
     }
-    const recent = state.stats.autoCalls.filter((t) => at - t < 3600000).sort((a, b) => a - b);
+    // 2026-11-26 终审（P2）：时钟回拨防护。NTP 校正、手动改系统时间、从备份恢复
+    //   都会让墙钟倒退，而这里的小时配额原来是裸减法 `at - t < 3600000` ——
+    //   回拨后所有历史记录（t > at）的差值都是负数，恒小于 1 小时，于是
+    //   "最近一小时调用数"被永久判满，自动观察静默停用且日志无任何提示。
+    //   修法：时间戳落在"未来"的记录一律不计入配额（它不可能属于当前这一小时）。
+    //   不删数据 —— 墙钟追回后它们仍是正常记录，删了会少算今日次数。
+    const recent = state.stats.autoCalls.filter((t) => t <= at && at - t < 3600000).sort((a, b) => a - b);
     if (recent.length >= c.maxPerHour) {
       // If the limit was lowered, several older reservations must expire before
       // one request is available; the oldest reservation alone is insufficient.
@@ -473,15 +526,35 @@ export function createDesktopPetService(deps) {
     if (timer) unschedule(timer);
     timer = null;
     const at = now();
+    // 2026-11-26 终审（P2）：时钟回拨检测。下面的自动观察间隔是裸减法
+    //   `at - lastAuto >= intervalSeconds*1000`，回拨后差值恒为负 → 自动屏幕陪伴
+    //   **静默永久停摆**（要等墙钟追回被回拨的时长，可能几小时到几天）。
+    //   检测到回拨就把计时基准拉回当前时间：等于"重新开始等一个间隔"，
+    //   不会因此立刻触发一次调用（差值 0 不满足 >= interval），避免回拨瞬间连发。
+    //   顺带把落在未来的退避时间解除，否则退避也会一起卡住。
+    const rewound = at < lastTick - 5000;
     const elapsed = Math.max(0, Math.min(10, (at - lastTick) / 1000)); lastTick = at;
-    let idle = Infinity;
-    try { idle = Number(host?.getIdleSeconds?.() ?? Infinity); } catch { /* 拿不到空闲时长就按"一直空闲"处理，不暂停观察 */ }
+    if (rewound) {
+      lastAuto = at;
+      if (Number(runtime.backoffUntil) > at) runtime.backoffUntil = at;
+    }
+    // 2026-11-29（P3-10）：兜底必须是 0 —— 注释说"一直空闲、不暂停观察"，
+    // 但 Infinity >= idlePauseSeconds 会命中下面的暂停分支，宿主降级时自动陪伴
+    // 静默停摆且 pausedReason 错报"用户暂时离开"。拿不到/非有限值都按 0 处理。
+    let idle = 0;
+    try {
+      const v = Number(host?.getIdleSeconds?.() ?? 0);
+      idle = Number.isFinite(v) ? v : 0;
+    } catch { idle = 0; }
     if (hostAvailable() && state.settings.visible && idle < state.settings.companion.idlePauseSeconds) {
       const { day, hour } = dateParts(at);
       if (!state.stats.days.includes(day)) state.stats.days.push(day);
       if (hour < 5 && !state.stats.nightDays.includes(day)) state.stats.nightDays.push(day);
       state.stats.activeSeconds += elapsed; state.stats.hourCounts[hour] += elapsed;
-      unlock(); persist();
+      // 2026-11-19 修（第七轮 P2③）：tick 每 5 秒一次的全量落盘改为 ≥60s 才写
+      // （统计是秒级计数，窗口损失可忽略）—— 同时把"每 5 秒重命名 state.json"
+      // 这个 IO 噪音源与杀软/网盘的撞锁概率一起降下来。
+      unlock(); persistStatsSoon();
     }
     if (state.settings.companion.enabled && state.settings.visible && hostAvailable() && !flight && at - lastAuto >= state.settings.companion.intervalSeconds * 1000 && at >= runtime.backoffUntil) {
       lastAuto = at;
@@ -495,6 +568,9 @@ export function createDesktopPetService(deps) {
     active = false; abortObservation('桌宠插件已停用');
     if (timer) unschedule(timer); timer = null;
     sessions.clear();
+    // 2026-11-19 复核补充：tick 落盘改 ≥60s 节流后，停用/退出前必须强制落一次盘，
+    // 否则最后不到 60 秒的统计（activeSeconds 等）随进程退出丢失。
+    persist();
     sync();
     // A host can rebind a newly hot-reloaded service without closing the app.
     host = null;

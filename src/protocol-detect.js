@@ -177,6 +177,9 @@ function hostOf(server) {
   const h = String(server?.host || '127.0.0.1').trim();
   // 监听 0.0.0.0 / :: 的实例，本机连回环即可
   if (!h || h === '0.0.0.0' || h === '::' || h === '[::]') return '127.0.0.1';
+  // 2026-11-25 修（P3）：IPv6 字面地址（如 ::1）拼进 ws://host:port 必须带方括号，
+  // 否则 new URL() 会抛、连接失败。已带括号或普通 IPv4/主机名原样返回。
+  if (h.includes(':') && !h.startsWith('[')) return `[${h}]`;
   return h;
 }
 
@@ -292,7 +295,10 @@ export async function detectProtocol({ dir = '', isPortOpen = null } = {}) {
 
   // 挑账号：端口在监听 > 文件最新
   if (typeof isPortOpen === 'function') {
-    const ports = [...new Set(accounts.map((a) => a.wsPort).filter(Boolean))].slice(0, 6);
+    // 2026-11-29（静默失败专项）：原来只探前 6 个端口，第 7 个起一律被标成
+    //   portOpen:false —— 账号多时可能把真正在监听的那个排到后面，选错端点。
+    //   端口探测开销极小，全部探（唯一化后通常也就个位数）。
+    const ports = [...new Set(accounts.map((a) => a.wsPort).filter(Boolean))];
     const states = await Promise.all(ports.map((p) => isPortOpen('127.0.0.1', p).catch(() => false)));
     const openSet = new Set(ports.filter((_, i) => states[i]));
     for (const a of accounts) a.portOpen = openSet.has(a.wsPort);

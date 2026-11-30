@@ -363,8 +363,13 @@
    .usage-view-note 与左栏 .usage-details 都用 margin-top:auto，这段差值被
    吸收成上方空白，于是右栏读数与数值表整体上下漂。
    ⚠️ 折线图 height（renderUsageCharts 传给 usageLineChart 的第 4 参数）与本
-      token 必须同步复算：token 要 >= 四个视图里最高的内容高，min-height 才主导。 */
-.usage-wrap { --usage-panel-h: 400px; }
+      token 必须同步复算：token 要 >= 四个视图里最高的内容高，min-height 才主导。
+   2026-11-20（用户反馈「切到近 30 天 / 近 7 天卡片高度不一致」）：
+   400 已不够 —— 近 7 天的右栏注解比其它范围长，把右栏撑到约 450px，
+   按天视图外框跟着变成约 450；今日 / 近 30 天仍是 400，切范围时底边会跳。
+   把 token 提到 460，覆盖「四个维度 × 四个时间范围」里最高的内容；
+   多出来的高度落到左栏列表/图表的弹性区，外框底边在切范围时保持不动。 */
+.usage-wrap { --usage-panel-h: 460px; }
 .usage-main .usage-insight {
   margin: 0; display: grid; grid-template-columns: 1fr;
   grid-auto-rows: minmax(140px, 175px); align-content: start; gap: 10px;
@@ -1491,6 +1496,12 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
   --layer-1: #1c0b30;
   --layer-2: #261040;
   --layer-3: #33155a;
+  /* 2026-11-25 修（P2）：glass 读取的是 --card/--card-hi/--field-bg，而不是
+     --layer-*；「?」主题只覆盖了 layer，调透明度时会用默认深灰重写面板。
+     把这三个令牌补齐到同一套紫色。 */
+  --card: #1c0b30;
+  --card-hi: #261040;
+  --field-bg: #1a0a2d;
 
   --bg: var(--layer-0);
   --bg-2: var(--layer-1);
@@ -1780,6 +1791,87 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
   margin: 26px 0 6px auto;   /* 靠右收尾：上面是最后一个设置项，别居中挡视线 */
 }
 
+/* ── 技能/插件页搜索框（2026-11-29）：插件多了以后靠两排筛选仍然找不到，
+   加一个常驻搜索框，按名称 / id / 说明 / 目录 / 工具 id / 加载错误过滤。 */
+.mod-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 0 0 10px;
+}
+.mod-search-inline {
+  /* 状态筛选同一行的右侧：吃掉按钮行剩下的宽度，窄屏时自然换行到下一行。 */
+  margin: 0 0 0 auto;
+  flex: 1 1 240px;
+  max-width: 640px;
+}
+@media (max-width: 720px) {
+  .mod-search-inline { margin-left: 0; flex-basis: 100%; max-width: none; }
+}
+/* 包住放大镜 + 输入框：图标绝对定位，输入框用左内边距让位 */
+.mod-search-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.mod-search-ico {
+  position: absolute;
+  left: 11px;
+  top: 50%;
+  width: 15px;
+  height: 15px;
+  transform: translateY(-50%);
+  color: var(--fg-mute);
+  pointer-events: none;
+}
+.mod-search-ico circle,
+.mod-search-ico path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+}
+.mod-search-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 30px 0 34px;
+  border: 1px solid color-mix(in srgb, var(--border) 55%, var(--fg-mute));
+  border-radius: 9px;
+  background: var(--layer-2);
+  color: var(--fg);
+  font-size: 13px;
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #fff 6%, transparent), 0 1px 2px rgba(0, 0, 0, .08);
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+.mod-search-input::placeholder {
+  color: color-mix(in srgb, var(--fg-mute) 80%, var(--fg));
+  opacity: 1;
+}
+/* 有搜索词时我们自己给「清空」按钮，别和 Chromium 原生那颗 × 叠在一起 */
+.mod-search-input::-webkit-search-cancel-button,
+.mod-search-input::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+.mod-search-input:hover {
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--border));
+}
+.mod-search-box:focus-within .mod-search-ico { color: var(--accent); }
+.mod-search-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--layer-2);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.mod-search-count {
+  font-size: 11.5px;
+  color: var(--fg-mute);
+  white-space: nowrap;
+}
+
 /* ── 技能/插件卡片（2026-09-20 改版）：半宽两列 + 拖拽排序 ──
    一整行大卡太长（一屏放不下几个），改成一行两个：手柄 | 名称/版本/状态 + 简介 + 目录 | 设置钮 + 滑块开关。
    分类图标/分类标签已按用户要求取消；状态由左边框颜色表达（mcard-on/off/broken/dep）。 */
@@ -1857,15 +1949,16 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
    margin-left:auto —— 两个 auto 会把剩余空间均分出一条大缝，所以徽章压成 0，
    由真正的状态标签负责靠右。颜色用橙：熔断是"临时止血"不是"坏了"（红）。 */
 .mcard-state.mcard-brk { margin-left: 0; margin-right: 2px; color: var(--orange); }
-/* 半宽卡的地方有限：简介最多两行、目录单行省略，别把卡撑成"半个大卡" */
+/* 半宽卡的地方有限：简介最多三行、目录单行省略，别把卡撑成"半个大卡" */
 .mcard-desc {
   font-size: 12px; color: var(--muted); line-height: 1.5; margin-top: 4px;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
   overflow: hidden;
-  /* r62：固定占两行高（line-height 1.5 × 12px × 2 = 3em）。简介只有一行的卡也占满两行，
+  /* r62：固定占三行高（line-height 1.5 × 12px × 3 = 4.5em）。简介只有一两行的卡也占满三行，
      于是"标题 + 简介 + 目录"的内容高度对每张卡都一样 —— 靠内容等长就能让
-     技能页 / 插件页的卡片完全一样高，不必再用 grid-auto-rows 去拉行（见 7147 行）。 */
-  min-height: 3em;
+     技能页 / 插件页的卡片完全一样高，不必再用 grid-auto-rows 去拉行（见 7147 行）。
+     2026-11-26 用户反馈"内容显示不全"：2 行 → 3 行，卡片整体高约 18px。 */
+  min-height: 4.5em;
 }
 .mcard-dir {
   display: block; font-size: 11px; color: var(--muted); opacity: .7; margin-top: 3px; font-family: var(--mono);
@@ -1874,7 +1967,7 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
 .mcard-err { display: block; padding: 0 13px 9px 30px; font-size: 11px; color: var(--red); }
 /* err 出现在 flex 行后面：把卡片改成可换行容器 */
 .mcard-big { flex-wrap: wrap; }
-.mcard-big .mcard-err { width: 100%; padding-left: 30px; }
+.mcard-big .mcard-err { width: 100%; padding-left: 30px; padding-right: 80px; }
 
 /* 「信任并重试」按钮（2026-10-07 新增）
    只在因高危能力被拦的卡片上出现 —— 那是用户需要做决定的时刻，
@@ -1945,9 +2038,12 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
   background: color-mix(in srgb, var(--accent) 8%, var(--inset-bg)) !important;
 }
 
-/* 设置钮：滑块线性图标（齿轮 ⚙ 是文本字形，各平台渲染粗细不一，与整体风格不搭）。
-   点它打开设置弹窗，不触发整卡开关。 */
-.mcard-gear {
+/* 设置钮 / 文件夹钮：滑块线性图标（齿轮 ⚙ 是文本字形，各平台渲染粗细不一，与整体风格不搭）。
+   点设置打开设置弹窗，点文件夹在系统文件管理器里打开这个模块自己的目录；都不触发整卡开关。
+   文件夹钮 2026-11-26 新增；与齿轮共用尺寸/配色，但**不放进动作区**（会挤描述和名称），
+   固定在右下角删除钮左侧，见下方 .mcard-folder 定位。 */
+.mcard-gear,
+.mcard-folder {
   flex-shrink: 0;
   width: 30px; height: 30px;
   border-radius: 10px;
@@ -1958,11 +2054,22 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
   transition: background-color var(--dur-fast) var(--ease-in-out), color var(--dur-fast) var(--ease-in-out),
               transform var(--dur-fast) var(--ease-out-quart);
 }
-.mcard-gear svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
-.mcard-gear:hover { background: var(--accent); color: var(--on-accent); }
+.mcard-gear svg,
+.mcard-folder svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+.mcard-gear:hover,
+.mcard-folder:hover { background: var(--accent); color: var(--on-accent); }
 /* 按下：齿轮/删除这类"卡片角上的小图标"没有文案变化可依靠，
    唯一的确认信号就是手感的缩放（与 .btn 的 .955 同语言，30px 小目标略深一档）。 */
-.mcard-gear:active { transform: scale(.94); }
+.mcard-gear:active,
+.mcard-folder:active { transform: scale(.94); }
+
+/* 文件夹钮：固定在右下角、删除钮左边（2026-11-26 用户反馈：放动作区会遮挡描述/名称）。
+   删除钮 right:8 + 宽 30 + 间距 8 → 文件夹钮 right:46。 */
+.mcard-folder {
+  position: absolute;
+  right: 46px; bottom: 8px;
+  z-index: 2;
+}
 
 /* 删除钮：固定在卡片**右下角**（用户要求）。脱离操作区绝对定位，
    hover 变红 —— 破坏性操作要一眼可辨。
@@ -1985,8 +2092,9 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
 .mcard-del:active:not(:disabled) { transform: scale(.94); }
 .mcard-del:disabled { opacity: .45; cursor: not-allowed; }
 .mcard-del:disabled:hover { background: var(--layer-2); color: var(--muted); }
-/* 右下角按钮会压到最后一行的「目录」文本：给它留出右侧空间 */
-.mcard-big .mcard-dir { padding-right: 34px; }
+/* 右下角两颗按钮（文件夹 + 删除）会压到最后一行的「目录」文本：留出右侧空间。
+   80px = 删除钮/文件夹钮占位（right 8 + 30 + 8 + 30）再多 4px 呼吸位。 */
+.mcard-big .mcard-dir { padding-right: 80px; }
 
 /* ── 市场功能（2026-09-19）：添加模态框 / 口令安装行 / 账号选择 ──
    卡片上的 ⬆ 上传钮已收进「设置」弹窗（低频动作不与开关平级常驻）。 */
@@ -2303,6 +2411,40 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 6px; }
   align-self: start;
   min-height: calc(var(--usage-panel-h) - 46px);
   justify-content: flex-start;
+}
+
+/* ══════════════════════════════════════════════════════════════════════════
+   2026-11-20（用户反馈「很多界面底下大卡大小不一致」）
+   只靠 min-height 不够：按插件 11 项、按模型十几行会把外框撑到 600+，
+   四个维度 / 四个时间范围仍然不等高。桌面宽度下把底部大卡锁到
+   --usage-panel-h：
+     · 按天面板、按会话/模型/插件面板统一固定高度；
+     · 归因视图的列表在 .usage-chart 内部滚动，标题与「数值表」页脚固定；
+     · 右栏读数超出时自己滚动；
+     · <1000px 单栏布局不锁高度（堆叠时固定高度会挤成两个滚动区）。
+   ══════════════════════════════════════════════════════════════════════════ */
+@media (min-width: 1001px) {
+  #usage-page .usage-wrap > .usage-main,
+  #usage-page[data-udim="chats"] .usage-wrap > .usage-attrib,
+  #usage-page[data-udim="models"] .usage-wrap > .usage-attrib,
+  #usage-page[data-udim="plugins"] .usage-wrap > .usage-attrib,
+  #usage-page .usage-wrap > .usage-main > [data-block="days"].usage-card-panel {
+    height: var(--usage-panel-h);
+    max-height: var(--usage-panel-h);
+  }
+  #usage-page[data-udim="chats"] .usage-wrap > .usage-attrib .usage-chart,
+  #usage-page[data-udim="models"] .usage-wrap > .usage-attrib .usage-chart,
+  #usage-page[data-udim="plugins"] .usage-wrap > .usage-attrib .usage-chart,
+  #usage-page .usage-wrap .usage-side {
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  /* 展开「数值表」时不能把已锁高的卡片撑破：表格在详情区内自己滚，
+     表头 sticky 仍然可用；收起后恢复原高度。 */
+  #usage-page .usage-wrap .usage-details[open] {
+    max-height: 300px;
+    overflow-y: auto;
+  }
 }
 
 

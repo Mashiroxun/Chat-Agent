@@ -7,8 +7,13 @@ import { fileURLToPath } from 'node:url';
 // 现在与核心其它模块同源：优先 QQ_AGENT_DATA_DIR，回退按模块自身位置推 app 根。
 const _here = path.dirname(fileURLToPath(import.meta.url));
 const _appRoot = path.resolve(_here, '..', '..');        // skills/random-image -> app 根
+// 与 src/profile.js / src/config.js 同一口径：显式 QQ_AGENT_DATA_DIR 优先，
+// 其次是 QQ_AGENT_PROFILE 数字实例后缀（data-2/、data-3/），最后才是 data/。
+// 缺后缀会让多实例的 setu-dedup.json / setu-tmp 串写到主实例目录。
+const _profile = String(process.env.QQ_AGENT_PROFILE ?? '').trim();
+const _suffix = /^\d+$/.test(_profile) ? `-${_profile}` : '';
 const DATA_DIR = String(process.env.QQ_AGENT_DATA_DIR || '').trim()
-  || path.join(_appRoot, 'data');
+  || path.join(_appRoot, `data${_suffix}`);
 
 // ── 路径与超时 ──────────────────────────────────────────────────
 export const TMP_DIR = path.join(DATA_DIR, 'setu-tmp');
@@ -30,6 +35,10 @@ export const PIXIV_HEADERS = {
 export const PXIMG_MIRRORS = ['ext.pximg.net', 'p1.pximg.net', 'p2.pximg.net', 'ext-tl.pximg.net'];
 export const PXIMG_BAD_TTL_MS = 30 * 60 * 1000;
 export const PROXY_DOWN_COOLDOWN_MS = 60_000;
+// 2026-11-24 修（P2）：PXVE 默认 baseUrl 从 pixiv.js 抽到这里 —— 搜索侧（pixivCfg）与
+//   下载侧（downloader 的 pxveOrigin）必须同源；downloader 不能反向 import pixiv.js
+//   （pixiv.js 依赖 downloader 的 fetchWithProxyFallback，反向会成环）。
+export const PXVE_DEFAULT_BASE = 'https://api.cocomi.eu.org/api/pixiv';
 
 // ── 搜索缓存 ──────────────────────────────────────────────────
 export const PIXIV_PAGE_SIZE = 30;

@@ -32,9 +32,10 @@ export function handoverPath(dataDir) {
  * @param {string} reason 重启原因（进入日志文案与标记内容）。
  * @param {number} [now] 注入的时间戳；不传则在 mkdir 之后取 Date.now()。
  * @param {number} [pid] 注入的进程号；不传则取 process.pid。
+ * @param {object} [extra] 额外字段（重启接收方会写 { owner: 'child' }）。
  * @returns {void}
  */
-export function writeHandover(dataDir, reason, now, pid = process.pid) {
+export function writeHandover(dataDir, reason, now, pid = process.pid, extra = {}) {
   const file = handoverPath(dataDir);
   if (!file) {
     console.log(`[relaunch] 交接标记跳过（${reason}）：数据目录未就绪`);
@@ -43,11 +44,18 @@ export function writeHandover(dataDir, reason, now, pid = process.pid) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const at = typeof now === 'number' ? now : Date.now();
-    fs.writeFileSync(file, JSON.stringify({ pid, at, reason }));
+    fs.writeFileSync(file, JSON.stringify({ pid, at, reason, ...(extra && typeof extra === 'object' ? extra : {}) }));
     console.log(`[relaunch] 已写交接标记（${reason}）→ ${file}`);
   } catch (error) {
     console.log(`[relaunch] 交接标记写入失败（${reason}）：${error?.message ?? error}`);
   }
+}
+
+/** 默认的 PID 存活判断（只在 owner=child 的标记上使用）。 */
+function defaultPidAlive(pid) {
+  const n = Number(pid);
+  if (!Number.isFinite(n) || n <= 0) return false;
+  try { process.kill(n, 0); return true; } catch { return false; }
 }
 
 /**
@@ -56,13 +64,13 @@ export function writeHandover(dataDir, reason, now, pid = process.pid) {
  *   ② isRelaunchChild 为 true 时它就是交接接收方，标记是通行证不是路障。
  * 坏 JSON / 文件不存在 / 任何读取异常一律返回 null（不抛）。
  * @param {string} dataDir 数据目录。
- * @param {{ isRelaunchChild?: boolean, now?: number, maxAgeMs?: number }} [options]
- *   显式注入的判定输入：子进程身份、当前时间、新鲜度上限。真实调用点**不传
+ * @param {{ isRelaunchChild?: boolean, now?: number, maxAgeMs?: number, isPidAlive?: Function }} [options]
+ *   显式注入的判定输入：子进程身份、当前时间、新鲜度上限、PID 存活判断。真实调用点**不传
  *   now**；仅单测注入 now 来钉死新鲜度，避免依赖真实时钟。
  * @returns {object|null} 有效的标记对象，或 null。
  */
 export function readHandover(dataDir, options = {}) {
-  const { isRelaunchChild = false, now, maxAgeMs = RELAUNCH_HANDOVER_MS } = options ?? {};
+  const { isRelaunchChild = false, now, maxAgeMs = RELAUNCH_HANDOVER_MS, isPidAlive = defaultPidAlive } = options ?? {};
   if (isRelaunchChild) return null;
   const file = handoverPath(dataDir);
   if (!file) return null;
@@ -74,7 +82,23 @@ export function readHandover(dataDir, options = {}) {
     // tests/boot-state.test.mjs 的「取样点护栏」用例。
     const effectiveNow = typeof now === 'number' ? now : Date.now();
     const at = Number(obj?.at) || 0;
-    if (!at || effectiveNow - at > maxAgeMs) return null;
+    // 2026-11-27 修（P1）：时钟回拨 / 备份恢复让 at 落在未来时，裸减法得到负数，
+    // 恒不判过期 → 标记永远"新鲜" → 每次启动都让路 app.quit()，而清标记只在建窗后，
+    // 让路进程永远不建窗 → 程序永久打不开、无自愈。未来时间戳按不可信=过期处理。
+    // 本模块保持零项目内依赖（见文件头），故内联等价判据，不 import elapsed.js。
+    const age = effectiveNow - at;
+    if (!at || !Number.isFinite(age) || age < 0 || age > maxAgeMs) return null;
+    // 2026-11-23 修（P2）：重启接收方会把 owner 改成 'child' 并写入自己的 pid。
+    //   若该子进程已经夭折，标记应立即视为残留 —— 不再让用户白等最多 15 秒。
+    //   父进程写的标记没有 owner（此时旧 pid 本来就要退出），仍按时间判定。
+    if (obj?.owner === 'child') {
+      const childPid = Number(obj?.pid) || 0;
+      const alive = typeof isPidAlive === 'function' ? isPidAlive(childPid, obj) : true;
+      if (!childPid || !alive) {
+        console.log(`[relaunch] 交接标记的子进程（pid=${childPid || '?'}）已退出，按残留处理`);
+        return null;
+      }
+    }
     console.log(`[relaunch] 读到交接标记（${obj?.reason || '未知'}，${effectiveNow - at}ms 前）：本进程让路`);
     return obj;
   } catch { return null; }

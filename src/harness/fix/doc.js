@@ -374,7 +374,22 @@ export function grepLogs(logsDir, keywords, { maxFiles = 3, maxLines = 40 } = {}
   const res = keywords.filter(Boolean).map((k) => String(k).slice(0, 60));
   for (const n of names) {
     let text = '';
-    try { text = fs.readFileSync(path.join(logsDir, n), 'utf8'); } catch { continue; }
+    try {
+      // 2026-11-18 修：日志轮转前单文件可能有几十上百 MB，整份读 + split 会顶爆主进程。
+      // 超过 4MB 只读尾部窗口（导出报告是同步路径，卡住的是整个界面）。
+      const p = path.join(logsDir, n);
+      const st = fs.statSync(p);
+      if (st.size > 4 * 1024 * 1024) {
+        const fd = fs.openSync(p, 'r');
+        try {
+          const buf = Buffer.alloc(4 * 1024 * 1024);
+          fs.readSync(fd, buf, 0, buf.length, st.size - buf.length);
+          text = buf.toString('utf8');
+        } finally { fs.closeSync(fd); }
+      } else {
+        text = fs.readFileSync(p, 'utf8');
+      }
+    } catch { continue; }
     const lines = text.split('\n');
     const hits = [];
     for (let i = 0; i < lines.length && hits.length < maxLines; i++) {

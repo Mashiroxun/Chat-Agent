@@ -31,8 +31,10 @@
  * 1. **父目录自动创建**（recursive）
  * 2. **临时文件名带 pid**，同机多进程并发安全
  * 3. **失败时清理临时文件**，不在磁盘上留垃圾
- * 4. rename 在同一文件系统内是原子操作 → 读者要么看到旧内容、要么看到新内容，
- *    永远不会读到写了一半的文件
+ * 4. rename 在同一文件系统内是原子操作 → 读者读到的是完整旧文件 or 完整新文件，
+ *    永远不会读到写了一半的文件，也不会因为补偿而读到「文件不存在」的窗口。
+ *    Windows 上覆盖被锁目标只做短退避重试，仍失败就原样保留旧档并返回 false；
+ *    绝不通过先删/先移走旧档去赌第二次 rename
  *
  * ## 注意事项
  *
@@ -44,6 +46,14 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EEXIST']);
+const RENAME_RETRY_DELAYS_MS = [0, 10, 30, 60];
+
+function sleepSync(ms) {
+  if (!ms) return;
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* 不支持则跳过退避 */ }
+}
 
 /**
  * 原子写文本。写 `<file>.<pid>.tmp` 后 rename 覆盖目标。
@@ -57,10 +67,25 @@ export function atomicWriteText(file, content) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, file);
+    let lastError = null;
+    // 2026-11-17 修（H6）：Windows 上杀毒实时扫描 / 索引器 / 编辑器会短暂独占
+    // 目标文件，rename 覆盖抛 EPERM/EBUSY。只做短退避重试；绝不先 rm/rotate
+    // 旧档 —— 那会让读者撞上「文件不存在」窗口，且第二次 rename 失败就丢数据。
+    for (let i = 0; i < RENAME_RETRY_DELAYS_MS.length; i += 1) {
+      try {
+        fs.renameSync(tmp, file);
+        lastError = null;
+        break;
+      } catch (e) {
+        lastError = e;
+        if (!RENAME_RETRY_CODES.has(e?.code)) break;
+        if (i < RENAME_RETRY_DELAYS_MS.length - 1) sleepSync(RENAME_RETRY_DELAYS_MS[i]);
+      }
+    }
+    if (lastError) throw lastError;
     return true;
   } catch (e) {
-    // 失败时清掉临时文件，避免堆积。清不掉也不掩盖原始错误。
+    // 失败时清掉临时文件，避免堆积；旧档从头到尾没被碰过。
     try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
     // 2026-10-28 审计修：这里原来是 `throw e`，与本文档（以及 src/store.js 里
     // "失败返回 false，不抛" 的注释）互相矛盾 —— 后果是 `if (!atomicWriteJson(...))
@@ -81,7 +106,17 @@ export function atomicWriteText(file, content) {
  * @returns {boolean}
  */
 export function atomicWriteJson(file, value, indent = 2) {
-  return atomicWriteText(file, JSON.stringify(value, null, indent));
+  // r12 修：JSON.stringify 在实参求值阶段执行，早于 atomicWriteText 的 try/catch，
+  // 循环引用 / BigInt / toJSON 抛错时异常会穿透，与"失败返回 false 不抛"的契约矛盾。
+  // 这里补一层序列化捕获，口径与 atomicWriteText 完全一致。
+  let text;
+  try {
+    text = JSON.stringify(value, null, indent);
+  } catch (e) {
+    console.error(`[atomic-write] JSON 序列化失败（${e?.name || '未知错误'}）：${file} — ${e?.message || e}`);
+    return false;
+  }
+  return atomicWriteText(file, text);
 }
 
 export default { atomicWriteText, atomicWriteJson };

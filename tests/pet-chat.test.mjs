@@ -28,7 +28,7 @@ function makeStore(rows = []) {
     _rows: rows,
     _appended: [],
     _appendedSelf: [],
-    listChats() { return ['group:918273655', 'group:918273645']; },
+    listChats() { return ['group:100000002', 'group:100000001']; },
     getChatMeta() { return { total: 0, unread: 0, lastTs: 0 }; },
     recent() { return this._rows.slice(-60); },
     appendIncoming(k, entry) {
@@ -209,7 +209,7 @@ test('并发：第二条要等第一条回来', async () => {
 
 test('v1 旧状态迁移：原来选了群的，一律改回主人专属会话', async () => {
   const file = path.join(TMP, 'pet-chat-legacy.json');
-  fs.writeFileSync(file, JSON.stringify({ chatKey: 'group:918273655' }), 'utf8');
+  fs.writeFileSync(file, JSON.stringify({ chatKey: 'group:100000002' }), 'utf8');
   const chat = createPetChat({
     deps: { orchestrator: makeOrchestrator(), store: makeStore(), stateFile: file, catalog: () => [], image: async () => '' }
   });

@@ -27,6 +27,11 @@
 // 2026-11-12：instance-lock.js 与 src/self-update.js 的助手锁复用同一份
 // （都是"PID 被复用"问题，见 self-update.js 的 isHelperLive 注释）。
 // **不要再写第二份实现**：两份判定迟早漂移。
+//
+// 2026-11-29（MULTI-2）：新增 processCreationMs() —— 只比镜像名更硬的身份证据。
+// 助手被强杀后 PID 可在 10 分钟内心跳仍"新鲜"时被同镜像进程复用，光靠镜像名
+// 对不上已经不够（复用进程恰好也是 QQ Agent.exe / node.exe）。进程创建时刻是
+// PID 复用时必然改变的维度。同样只依赖 node: 内置模块，零项目内依赖。
 import { execFileSync } from 'node:child_process';
 
 export function processImageName(pid) {
@@ -39,6 +44,30 @@ export function processImageName(pid) {
     // 未命中时 tasklist 输出的是本地化的"没有运行的任务…"提示，正则自然不匹配。
     const m = String(out).match(/"([^"]+)"/);
     return m ? m[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 查进程的创建时刻（Unix 毫秒）。Windows 走 CIM；查不到 / 超时 / 非 Windows 返回 null。
+ * 调用方据此判断"锁里记的创建时刻"与"当前占用该 PID 的进程创建时刻"是否一致 ——
+ * 不一致即 PID 被复用，锁是上一位持有者的残留。
+ *
+ * 为什么不用 tasklist：tasklist 不给创建时刻，只有 CIM（Win32_Process.CreationDate）有。
+ * 这里与 instance-lock.js 的 processIdentity 同口径（同一条 CIM 查询），只是拆成
+ * 零依赖版本供 self-update.js 复用，避免它 import instance-lock.js 而拖入 config.js。
+ */
+export function processCreationMs(pid) {
+  if (process.platform !== 'win32') return null;
+  try {
+    const out = execFileSync('powershell.exe', [
+      '-NoProfile', '-NonInteractive', '-Command',
+      `Get-CimInstance Win32_Process -Filter "ProcessId = ${Number(pid)}" | ForEach-Object { ([DateTimeOffset]::new($_.CreationDate).ToUnixTimeMilliseconds()) }`
+    ], { timeout: 2500, windowsHide: true, encoding: 'utf8' });
+    const line = String(out).trim().split(/\r?\n/)[0] || '';
+    const ms = Number(line);
+    return Number.isFinite(ms) && ms > 0 ? ms : null;
   } catch {
     return null;
   }

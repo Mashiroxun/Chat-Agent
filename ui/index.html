@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>洛版 QQ Agent v0.4.9.4</title>
+  <title>洛版 QQ Agent v0.4.9.6</title>
   <!-- 内容安全策略：控制台只应加载本机资源。
        script-src 仅 'self'：首屏主题预置走**外链**同步脚本（/theme-boot.js，见下方），
        既不用内联、也不需要维护 sha256 hash —— 页面多处 innerHTML 拼接，一旦任何
@@ -225,12 +225,34 @@
              ⚠️ id 与 class(.list-pane) 全部保留：16 个渲染器文件按 id 灌数据，
                 靠 id 与类名定位，搬家不影响。 -->
         <aside id="chat-list" class="list-pane side-pane" hidden>
-          <div class="list-head muted">消息存档</div>
+          <div class="list-head muted">
+            <div class="list-head-row">
+              <span>消息存档</span>
+              <span class="list-filter-count" id="chat-filter-count"></span>
+            </div>
+            <div class="list-filter" id="chat-filter">
+              <input type="text" id="chat-q" class="list-search" placeholder="搜群名 / 群号 / 消息…" autocomplete="off" aria-label="搜索消息存档" />
+              <label class="list-check"><input type="checkbox" id="chat-unread-only" /> 只看未读</label>
+            </div>
+          </div>
           <div id="chat-items"></div>
         </aside>
 
         <aside id="memory-list" class="list-pane side-pane" hidden>
-          <div class="list-head muted">记忆</div>
+          <div class="list-head muted">
+            <div class="list-head-row">
+              <span>记忆</span>
+              <span class="list-filter-count" id="memory-filter-count"></span>
+            </div>
+            <div class="list-filter" id="memory-filter">
+              <input type="text" id="memory-q" class="list-search" placeholder="搜群名 / 群号…" autocomplete="off" aria-label="搜索记忆" />
+              <div class="filter-chips" role="group" aria-label="筛选记忆">
+                <button type="button" class="filter-chip on" data-memory-filter="all">全部</button>
+                <button type="button" class="filter-chip" data-memory-filter="has">有印象</button>
+                <button type="button" class="filter-chip" data-memory-filter="busy">整理中</button>
+              </div>
+            </div>
+          </div>
           <div id="memory-items"></div>
         </aside>
 

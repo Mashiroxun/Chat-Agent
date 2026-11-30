@@ -12,6 +12,7 @@
 //   logger.setLevel('debug');
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { DATA_DIR } from './config.js';
 
 const LEVELS = { debug: 10, info: 20, warn: 30, error: 40 };
@@ -69,15 +70,23 @@ const REDACT_RULES = [
   // key / token / password / cookie 等键名后跟的值（JSON、URL query、日志文本三种形态都覆盖）
   [/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|authorization|token|secret|client[_-]?secret|password|passwd|pwd|cookie|sessdata|psk|credential)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]{8,})/gi, '$1***'],
   // URL query 里的敏感参数（?access_token=… / &key=… / &sign=…）
-  [/([?&](?:access_token|refresh_token|id_token|api[_-]?key|apikey|key|token|secret|password|passwd|signature|sig|sign|credential)=)([^&\s"'#]{6,})/gi, '$1***']
+  [/([?&](?:access_token|refresh_token|id_token|api[_-]?key|apikey|key|token|secret|password|passwd|signature|sig|sign|credential)=)([^&\s"'#]{6,})/gi, '$1***'],
+  // 2026-11-27 BUGHUNT-T1 BUG-2：个人标识类（用户红线：日志不得带 QQ 号/昵称/手机号/邮箱/用户目录）。
+  // 用稳定假 ID 而非纯删除，保留"同一 ID 跨日志可关联"的排障能力。
+  [/\b1[3-9]\d{9}\b/g, '[手机号]'],
+  [/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]'],
+  [/\b([1-9]\d{4,11})\b/g, (_m, id) => `uid_${crypto.createHash('sha1').update(String(id)).digest('hex').slice(0, 8)}`],
+  [/(?:[A-Za-z]:\\Users\\[^\\\s]+|\/Users\/[^\/\s]+)/g, '[用户目录]']
 ];
 
 // 热路径快速返回：上面每条规则都要求文本里出现 `[:=]` 或某个密钥前缀，
 // 没有这些特征就一定匹配不到 —— 省掉逐条 replace 的整串扫描。
 // （日志是热路径，启动期一次能刷几百条，见文件头 r92 注释的同类取舍。）
-const REDACT_HINT = /[:=]|sk-|bearer|gh[pousr]_|AKIA|ASIA|xox/i;
+// 2026-11-27 补：裸数字 QQ 号/手机号、邮箱、用户目录不含 [:=]，若不加特征会被
+// 快速返回跳过（BUG-2 探针实测的根因之一）。\d{5,} 覆盖 QQ/群号，@ 覆盖邮箱。
+const REDACT_HINT = /[:=]|sk-|bearer|gh[pousr]_|AKIA|ASIA|xox|@|Users[\\\/]|\d{5,}/i;
 
-function redact(text) {
+export function redact(text) {   // 2026-11-27：导出供 early-boot fallbackLog 复用（BUG-3）
   if (!text) return text;
   const s = String(text);
   if (!REDACT_HINT.test(s)) return s;
@@ -183,6 +192,20 @@ class Logger {
   warn(module, ...args) { this.#write('warn', module, args); }
   error(module, ...args) { this.#write('error', module, args); }
 
+  /**
+   * 启动定时清理（默认每小时一次）。
+   * 2026-11-26 修（P2）：原来 prune() 只在 app.js 启动时调用一次（全项目唯一调用点），
+   * 而机器人常连跑数周不重启 —— 于是 KEEP_DAYS=7 形同虚设，当天日志超过 256MB
+   * 后的截断保护也再也不会执行（曾经出过单文件 15GB 的事故）。
+   * unref 保证这个定时器不阻止进程退出；重复调用不会叠加。
+   */
+  startAutoPrune(intervalMs = 3600000) {
+    if (this._autoPruneTimer) return;
+    const ms = Math.max(60000, Number(intervalMs) || 3600000);
+    this._autoPruneTimer = setInterval(() => { this.prune(); }, ms);
+    try { this._autoPruneTimer.unref?.(); } catch { /* 某些运行时不支持 */ }
+  }
+
   /** 清理超过 KEEP_DAYS 的旧日志文件；同时给单个日志文件设上限（防爆盘）。 */
   prune() {
     try {
@@ -204,8 +227,14 @@ class Logger {
             const buf = Buffer.alloc(keep);
             fs.readSync(fd, buf, 0, keep, st.size - keep);
             fs.closeSync(fd);
+            // 2026-11-28 修（审查 P3）：读取起点可能落在多字节 UTF-8 字符/行的
+            // 中间 —— 直接 toString 头部会出现乱码 + 一条残行。跳过首个不完整行
+            // （从首个换行之后开始取）；若 16MB 里连一个换行都没有才原样保留。
+            let text = buf.toString('utf8');
+            const nl = text.indexOf('\n');
+            if (nl >= 0 && nl < text.length - 1) text = text.slice(nl + 1);
             const head = `（日志异常膨胀，已截断：原 ${(st.size / 1024 / 1024 / 1024).toFixed(2)}GB，保留尾部 16MB）\n`;
-            fs.writeFileSync(fp, head + buf.toString('utf8'), 'utf8');
+            fs.writeFileSync(fp, head + text, 'utf8');
           }
         } catch { /* ignore */ }
       }

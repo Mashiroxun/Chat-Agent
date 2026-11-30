@@ -6,16 +6,33 @@
 //    safe-fetch 会拒绝解析到内网的地址，而"搜索接口部署在自家内网/反代后"是
 //    合法配置。真正的远程输入（模型传进来的 query）已由 sanitizeQuery 清洗。
 import { getConfig } from './config.js';
-import { safeFetch } from './safe-fetch.js';
+import { safeFetch, validateFetchUrl } from './safe-fetch.js';
+import { safeSlice } from './util.js';
 
-/** 查询词清洗：去 CQ 码、控制字符、超长截断。 */
+/**
+ * 搜索端点安全校验。
+ *
+ * 2026-11-23 修（P2）：Bing/各搜索 API 的 baseUrl 来自配置，原来直接裸 fetch，
+ * 可指向内网/环回；POST 类还跟随 30x 跳到内网。这里统一先过 validateFetchUrl，
+ * 并允许用 webSearch.allowPrivateEndpoints / allowLoopbackEndpoints 显式放行
+ * 自建搜索服务（默认关闭）。POST 请求本身保留 body，但加 redirect:'error'。
+ */
+async function safeSearchEndpoint(raw) {
+  const cfg = getConfig().webSearch || {};
+  const { url } = await validateFetchUrl(String(raw ?? ''), {
+    allowPrivate: cfg.allowPrivateEndpoints === true,
+    allowLoopback: cfg.allowLoopbackEndpoints === true
+  });
+  return url.toString();
+}
+
+/** 查询词清洗：去 CQ 码、控制字符、超长截断（按码点截，不劈开 emoji）。 */
 export function sanitizeQuery(query) {
-  return String(query ?? '')
+  return safeSlice(String(query ?? '')
     .replace(/\[CQ:[^\]]*\]/gi, ' ')
     .replace(/[\u0000-\u001f\u007f]/g, ' ')
     .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 120);
+    .trim(), 120);
 }
 
 /**
@@ -25,7 +42,10 @@ export function sanitizeQuery(query) {
 export function simplifyQuery(query) {
   return String(query ?? '')
     .replace(/(帮我|麻烦|请)?\s*(搜一下|搜索一下|搜索|搜搜|查一下|查询一下|查询|找一下|找找|搜|查)/g, ' ')
-    .replace(/(今日|今天|昨日|昨天|明天|明日|最新|最近|近期)/g, ' ')
+    // 2026-11-27：时间词后面常跟“的”（“查一下最近的原神攻略”），
+    // 只删时间词会留下孤零零的“的”。把“最近的”当一个整体删掉；
+    // 但“的士 / 的哥 / 的确 / 的话”里的“的”是词的一部分，负向断言保留。
+    .replace(/(今日|今天|昨日|昨天|明天|明日|最新|最近|近期)\s*的?(?!(?:士|哥|姐|确|话|黎波里))/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -44,15 +64,55 @@ export function queryKeywords(query) {
   return { latin, bigrams };
 }
 
+// 2026-11-28 加（审查 P3）：POST provider 的响应体原来裸 res.json() —— 只有
+// 超时没有体积防线（safe-fetch 的限量只覆盖 Bing GET 与图搜）。端点异常返回
+// 超大 body 时无内存护栏。读流限量（默认 8MB）后手动 JSON.parse。
+async function readJsonCapped(res, { maxBytes = 8 * 1024 * 1024 } = {}) {
+  const reader = res.body?.getReader?.();
+  if (!reader) {
+    const text = await res.text();
+    return JSON.parse(text);
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw new Error(`搜索响应超过体积上限（${Math.round(maxBytes / 1048576)}MB），已中止`);
+    }
+    chunks.push(value);
+  }
+  const totalLen = chunks.reduce((n, c) => n + c.length, 0);
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+  return JSON.parse(new TextDecoder().decode(merged));
+}
+
 function decodeHtml(s) {
+  // 2026-11-28 修（审查 P3）：① 不解码数字实体（&#20013; 之类原样残留，中文
+  // 结果页对非 ASCII 常用数字实体）；② 命名实体先于 &amp; 解码造成双重解码
+  // （&amp;lt; → &lt;）。与 tools.js 的 decodeAnnouncementText 同口径：
+  // 先解数字/命名实体，**最后**解 &amp;。
+  // 2026-11-29 补：第三方页面可能带越界码点（&#x110000; / &#99999999;），
+  // 裸 fromCodePoint 会抛 RangeError 打断整次搜索；越界/非字符实体保留原文。
+  const numericEntity = (n, raw) => {
+    if (!Number.isInteger(n) || n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF)) return raw;
+    try { return String.fromCodePoint(n); } catch { return raw; }
+  };
   return String(s ?? '')
     .replace(/<[^>]+>/g, ' ')
-    .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-f]+);/gi, (raw, h) => numericEntity(parseInt(h, 16), raw))
+    .replace(/&#(\d+);/g, (raw, d) => numericEntity(Number(d), raw))
     .replace(/&lt;/g, '<')
     .replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&nbsp;/g, ' ')
+    .replace(/&amp;/g, '&')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -66,30 +126,48 @@ function decodeHtml(s) {
 async function fetchBingoResults(searchUrl, query, maxResults) {
   const url = new URL(searchUrl);
   url.searchParams.set('q', query);
-  const res = await fetch(url, {
+  const cfg = getConfig().webSearch || {};
+  const target = await safeSearchEndpoint(url.toString());
+  const res = await safeFetch(target, {
     headers: {
       'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
       'accept-language': 'zh-CN,zh;q=0.9'
     },
-    signal: AbortSignal.timeout(15000)
+    timeoutMs: 15000,
+    maxBytes: 2 * 1024 * 1024,
+    allowPrivate: cfg.allowPrivateEndpoints === true,
+    allowLoopback: cfg.allowLoopbackEndpoints === true
   });
-  if (!res.ok) throw new Error(`搜索服务 HTTP ${res.status}`);
-  const html = await res.text();
-  return parseBingResults(html, maxResults);
+  if (res.statusCode !== 200) throw new Error(`搜索服务 HTTP ${res.statusCode}`);
+  // 2026-11-28：把"页面里有没有 b_results 结果容器"一并带回 —— 调用方据此区分
+  // "真的没有结果"（返回空数组，走友好分支）与"页面结构改版"（抛错）。
+  const hasContainer = /class="[^"]*b_results/i.test(String(res.body || ''));
+  return { results: parseBingResults(res.body, maxResults), hasContainer };
 }
 
 /** 从 Bing HTML 里解析 b_algo 块（纯函数，测试可直接驱动）。 */
 export function parseBingResults(html, maxResults = 6) {
   const results = [];
+  const seen = new Set();
   for (const block of String(html ?? '').split('<li class="b_algo"').slice(1)) {
-    const hrefMatch = block.match(/<a[^>]+href="(https?:\/\/[^"]+)"/i);
+    // 2026-11-28 修（审查 P3）：标题链接优先从 <h2> 里取 —— 原来"块内第一个
+    // <a href>"，Bing 块内出现来源链接/广告位时整块错位。
+    const h2 = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+    const hrefMatch = (h2 && h2[1].match(/<a[^>]+href="(https?:\/\/[^"]+)"/i))
+      || block.match(/<a[^>]+href="(https?:\/\/[^"]+)"/i);
     if (!hrefMatch) continue;
     const urlStr = decodeHtml(hrefMatch[1]);
-    const titleMatch = block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
+    // 2026-11-28 修（审查 P3）：同一 URL 去重（原来同一链接两条都进结果）。
+    const dedupeKey = urlStr.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    const titleMatch = h2 || block.match(/<h2[^>]*>([\s\S]*?)<\/h2>/i);
     const title = titleMatch ? decodeHtml(titleMatch[1]) : '';
     const snippetMatch = block.match(/<p[^>]*>([\s\S]*?)<\/p>/i);
     const snippet = snippetMatch ? decodeHtml(snippetMatch[1]) : '';
-    if (urlStr && title) results.push({ title, url: urlStr, snippet });
+    if (urlStr && title) {
+      seen.add(dedupeKey);
+      results.push({ title, url: urlStr, snippet });
+    }
     if (results.length >= maxResults) break;
   }
   return results;
@@ -100,8 +178,15 @@ export async function bingSearch(query) {
   const cfg = getConfig().webSearch ?? {};
   const searchUrl = String(cfg.searchUrl || 'https://cn.bing.com/search');
   const maxResults = Math.max(1, Math.min(10, Number(cfg.maxResults) || 6));
-  const results = await fetchBingoResults(searchUrl, sanitizeQuery(query), maxResults);
-  if (!results.length) throw new Error('搜索没有解析到结果（引擎页面结构可能已改版）');
+  // 2026-11-28 修（审查 P3）：区分"真的没有结果"与"页面结构改版" —— 原来两者
+  // 都抛"改版"，web_search 工具里"没有搜到结果，试试换关键词"的友好分支对
+  // 默认 bing provider 永不可达，模型拿到误导性诊断。判据：页面里还有 b_algo
+  // 容器（b_results）但没解析出条目 → 无结果返回空数组；连容器都没有才算改版。
+  const { results, hasContainer } = await fetchBingoResults(searchUrl, sanitizeQuery(query), maxResults);
+  if (!results.length) {
+    if (hasContainer) return { query, results: [] };
+    throw new Error('搜索没有解析到结果（引擎页面结构可能已改版）');
+  }
   return { query, results };
 }
 
@@ -136,9 +221,11 @@ export async function deepSeekSearch(query) {
   if (!apiKey) throw new Error('DeepSeek 搜索需要 API Key（设置里填，或环境变量 DEEPSEEK_API_KEY）');
   const baseUrl = String(cfg.baseUrl || 'https://api.deepseek.com/responses').replace(/\/+$/, '');
   const model = String(cfg.model || 'deepseek-v4-flash');
+  const safeBase = await safeSearchEndpoint(baseUrl);
 
-  const res = await fetch(baseUrl, {
+  const res = await fetch(safeBase, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${apiKey}`
@@ -155,7 +242,7 @@ export async function deepSeekSearch(query) {
     const text = await res.text().catch(() => '');
     throw new Error(`DeepSeek 搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('DeepSeek 搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('DeepSeek 搜索返回了无法解析的 JSON'); });
   const outputText = String(data?.output_text ?? '').trim();
   if (!outputText) {
     // 兼容不同字段位置
@@ -187,9 +274,11 @@ export async function zhipuSearch(query) {
   const endpoint = String(cfg.baseUrl || 'https://open.bigmodel.cn/api/paas/v4/web_search').replace(/\/+$/, '');
   const engine = String(cfg.engine || 'search_std');
   const count = Math.min(50, Math.max(1, Number(cfg.count) || 10));
+  const safeEndpoint = await safeSearchEndpoint(endpoint);
 
-  const res = await fetch(endpoint, {
+  const res = await fetch(safeEndpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${apiKey}`
@@ -201,7 +290,7 @@ export async function zhipuSearch(query) {
     const text = await res.text().catch(() => '');
     throw new Error(`智谱搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('智谱搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('智谱搜索返回了无法解析的 JSON'); });
   const arr = Array.isArray(data?.search_result) ? data.search_result : [];
   const results = arr
     .filter((r) => r?.link || r?.url)
@@ -222,9 +311,11 @@ export async function bochaSearch(query) {
   if (!apiKey) throw new Error('博查搜索需要 API Key（设置里填，或环境变量 BOCHA_API_KEY）');
   const endpoint = String(cfg.baseUrl || 'https://api.bochaai.com/v1/web-search').replace(/\/+$/, '');
   const count = Math.min(50, Math.max(1, Number(cfg.count) || 10));
+  const safeEndpoint = await safeSearchEndpoint(endpoint);
 
-  const res = await fetch(endpoint, {
+  const res = await fetch(safeEndpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${apiKey}`
@@ -236,7 +327,7 @@ export async function bochaSearch(query) {
     const text = await res.text().catch(() => '');
     throw new Error(`博查搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('博查搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('博查搜索返回了无法解析的 JSON'); });
   if (data?.code && Number(data.code) !== 200) {
     throw new Error(`博查搜索 API 错误（code ${data.code}）：${data.message || data.msg || '未知'}`);
   }
@@ -260,9 +351,11 @@ export async function baiduSearch(query) {
   if (!apiKey) throw new Error('百度搜索需要 API Key（设置里填，或环境变量 BAIDU_SEARCH_API_KEY）');
   const endpoint = String(cfg.baseUrl || 'https://qianfan.baidubce.com/v2/ai_search/web_search').replace(/\/+$/, '');
   const topK = Math.min(10, Math.max(1, Number(cfg.count) || 6));
+  const safeEndpoint = await safeSearchEndpoint(endpoint);
 
-  const res = await fetch(endpoint, {
+  const res = await fetch(safeEndpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       authorization: `Bearer ${apiKey}`
@@ -278,7 +371,7 @@ export async function baiduSearch(query) {
     const text = await res.text().catch(() => '');
     throw new Error(`百度搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('百度搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('百度搜索返回了无法解析的 JSON'); });
   if (data?.error_code && Number(data.error_code) !== 0) {
     throw new Error(`百度搜索 API 错误（code ${data.error_code}）：${data.error_msg || data.message || '未知'}`);
   }
@@ -300,9 +393,11 @@ export async function metasoSearch(query) {
   const cfg = getConfig().webSearch?.metaso ?? {};
   const apiKey = String(cfg.apiKey || process.env.METASO_API_KEY || '').trim();
   const endpoint = String(cfg.baseUrl || 'https://metaso.cn/api/open/v1/search').replace(/\/+$/, '');
+  const safeEndpoint = await safeSearchEndpoint(endpoint);
 
-  const res = await fetch(endpoint, {
+  const res = await fetch(safeEndpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
@@ -314,7 +409,7 @@ export async function metasoSearch(query) {
     const text = await res.text().catch(() => '');
     throw new Error(`秘塔搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('秘塔搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('秘塔搜索返回了无法解析的 JSON'); });
   const arr = Array.isArray(data?.results) ? data.results
     : Array.isArray(data?.data) ? data.data
     : Array.isArray(data?.sources) ? data.sources
@@ -369,6 +464,7 @@ export async function customSearch(query, providerId = null) {
   const apiKey = String(cfg.apiKey || '').trim();
   const model = String(cfg.model || '').trim();
   const topK = Math.min(10, Math.max(1, Number(cfg.count) || 6));
+  const safeEndpoint = await safeSearchEndpoint(endpoint);
 
   // 兼容多种请求体：优先 query / q，带 model 时额外附上 messages（Responses API 风格）
   const body = { query, q: query, top_k: topK, count: topK };
@@ -377,8 +473,9 @@ export async function customSearch(query, providerId = null) {
     body.messages = [{ role: 'user', content: query }];
   }
 
-  const res = await fetch(endpoint, {
+  const res = await fetch(safeEndpoint, {
     method: 'POST',
+    redirect: 'error',
     headers: {
       'content-type': 'application/json',
       ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {})
@@ -390,7 +487,7 @@ export async function customSearch(query, providerId = null) {
     const text = await res.text().catch(() => '');
     throw new Error(`自定义搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
   }
-  const data = await res.json().catch(() => { throw new Error('自定义搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res).catch(() => { throw new Error('自定义搜索返回了无法解析的 JSON'); });
 
   // 兜住各家字段名
   const arr = Array.isArray(data?.results) ? data.results
@@ -420,9 +517,15 @@ async function bingSearchWithUrl(query, searchUrl) {
   const cfg = getConfig().webSearch ?? {};
   const url = String(searchUrl || cfg.searchUrl || 'https://cn.bing.com/search');
   const maxResults = Math.max(1, Math.min(10, Number(cfg.maxResults) || 6));
-  const results = await fetchBingoResults(url, query, maxResults)
+  const { results, hasContainer } = await fetchBingoResults(url, query, maxResults)
     .catch((error) => { throw new Error(`自定义搜索（bing 类型）：${error?.message ?? error}`); });
-  if (!results.length) throw new Error('自定义搜索（bing 类型）没有解析到结果，请确认该引擎返回 b_algo 结构');
+  // 2026-11-29 修（回归复查 P3）：与主搜索 bingSearch 同款分流 —— 页面还有
+  // b_results 容器只是没解析出条目 = 真的没结果（返回空走友好分支），连容器
+  // 都没有才算引擎改版。原来"没搜到"被伪装成"改版"，工具的友好分支不可达。
+  if (!results.length) {
+    if (hasContainer) return { query, results: [] };
+    throw new Error('自定义搜索（bing 类型）没有解析到结果，请确认该引擎返回 b_algo 结构');
+  }
   return { query, results };
 }
 
@@ -515,10 +618,10 @@ export function extractPageDigest(html, _baseUrl = '', { maxChars = 6000, maxLin
     const href = String(m[1]).trim();
     if (!/^https?:\/\//i.test(href)) continue;
     const label = decodeHtml(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
-    if (label) links.push({ title: label.slice(0, 80), url: href });
+    if (label) links.push({ title: safeSlice(label, 80), url: href });
   }
   const cap = Math.max(200, Number(maxChars) || 6000);
-  return { text: text.length > cap ? `${text.slice(0, cap)}…（已截断）` : text, links, images: extractImageUrls(cleaned, _baseUrl, 10) };
+  return { text: text.length > cap ? `${safeSlice(text, cap)}…（已截断）` : text, links, images: extractImageUrls(cleaned, _baseUrl, 10) };
 }
 
 // ── 图片搜索 ──────────────────────────────────────────────────────────────

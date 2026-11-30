@@ -80,11 +80,9 @@ export async function setup(api) {
         }
         const prev = (await cap('wallpaper.state.get'))?.cfg || null;
         const r = await cap('wallpaper.state.set', {
-          cfg: {
-            id: chosen.id, title: chosen.title, kind: chosen.kind,
-            blur: Number(prev?.blur ?? 18), dim: Number(prev?.dim ?? 0.25),
-            monet: prev?.monet !== false, fit: prev?.fit || 'smart'
-          }
+          // 保留 prev 的 panel/text 等全部字段：原实现只挑 6 个，后端
+          // canonicalize 会把丢掉的 panel 补回默认 0.46 再写回前端（R14 P2）。
+          cfg: { ...(prev || {}), id: chosen.id, title: chosen.title, kind: chosen.kind }
         });
         if (!r?.ok) return err('壁纸状态写入失败');
         ctx.emit('wallpaper-changed', {});
@@ -117,7 +115,10 @@ export async function setup(api) {
         if (!cur?.id) return ok({ note: '当前没开壁纸，先换一张再调效果。' });
         const next = { ...cur };
         if (args.blur !== undefined) next.blur = Math.max(0, Math.min(40, Math.round(Number(args.blur))));
-        if (args.dim !== undefined) next.dim = Math.max(0, Math.min(70, Math.round(Number(args.dim))));
+        // N4 修：dim 存储口径是 0~0.7 小数（core.js:138 canonicalize），工具对外
+        // 声明的是 0~70 百分比。旧实现写 30 → canonicalize 的 Math.min(0.7,30)=0.7，
+        // 任何 ≥1 的输入都变成最大压暗。这里 /100 对齐存储口径。
+        if (args.dim !== undefined) next.dim = Math.max(0, Math.min(0.7, Math.round(Number(args.dim)) / 100));
         if (args.blur === undefined && args.dim === undefined) return err('blur 与 dim 至少给一个');
         const r = await cap('wallpaper.state.set', { cfg: next });
         if (!r?.ok) return err('壁纸状态写入失败');
@@ -141,7 +142,7 @@ export async function setup(api) {
         if (!allowed(ctx)) return ok({ not_allowed: true, note: DENY_NOTE });
         const r = await cap('wallpaper.state.set', { cfg: null });
         if (!r?.ok) return err('壁纸状态写入失败');
-        ctx.emit('wallpaper-changed', {});
+        ctx.emit('wallpaper-changed', { off: true, at: Date.now() });
         return ok({ done: true, note: '壁纸已关' });
       } catch (e) {
         return err(`关壁纸失败：${String(e?.message ?? e)}`);

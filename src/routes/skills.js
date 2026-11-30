@@ -6,16 +6,20 @@
 import { skillRuntimeContext } from './_shared.js';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getConfig, updateConfig, getConfigWriteBlock, deepMerge as deepMergeConfig, withTrustedPluginGrant } from '../config.js';
+import { getConfig, updateConfig, getConfigWriteBlock, getLastConfigPersist, getConfigVersion, deepMerge as deepMergeConfig, withTrustedPluginGrant } from '../config.js';
 import { initPriceFeed } from '../price-feed.js';
 import { effectiveVisionEnabled } from '../vision-scan.js';
 import { logger } from '../logger.js';
-import { skillManager } from '../skills/manager.js';
+import { skillManager, preserveMaskedSecrets } from '../skills/manager.js';
 import { getSkillConfig, setSkillConfig, setSkillEnabled, listConfiguredSkillIds } from '../skills/config.js';
 import { availabilityOf, listTools, CATEGORY_META } from '../tool-registry.js';
 import { FIXED_PRICE_FEED_URL } from '../community.js';
 import { importModules } from '../module-import.js';
 import { SKILLS_DIR, PLUGINS_DIR, isBuiltinModuleDir } from '../plugin-loader.js';
+import { onTelemetryEnabled } from '../telemetry.js';
+
+// 本地导入的进程内互斥（2026-11-18）：连点两次会装出两份同名扩展。
+let importInFlight = false;
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 
@@ -45,8 +49,16 @@ export function skillsRoutes(deps, shared) {
 
   return [
     {
+      // 2026-11-29（E2E BUG-5）：GET 返回配置时带一个**单调世代号** X-Config-Rev，
+      // 供多标签页乐观锁用。走响应头而非 body：GET /api/config 返回裸 config 对象
+      // （全项目 7 处按裸对象处理），往 body 塞字段会污染配置/破坏调用方。
+      // 版本来源是 config.js 的 configVersion（每次 updateConfig/setRuntimeConfig +1），
+      // 同一后端进程内所有标签页共享，正好用于跨标签冲突检测；重启后各页会重新 GET。
       method: 'GET', pattern: '/api/config',
-      handler: async ({ res, json }) => json(res, 200, sanitizeConfig(getConfig()))
+      handler: async ({ req, res, json }) => {
+        res.setHeader?.('X-Config-Rev', String(getConfigVersion()));
+        return json(res, 200, sanitizeConfig(getConfig()));
+      }
     },
     {
       // 完整系统提示词预览：按**当前**插件/技能/工具启用状态组装（没开的不出现），
@@ -213,6 +225,10 @@ export function skillsRoutes(deps, shared) {
       // 登记后立刻 reloadSkills()，用户点完就能看到结果，不用手动点刷新。
       method: 'POST', pattern: '/api/skills/trust',
       handler: async ({ req, res, json }) => {
+        // 2026-11-28 修（P1）：信任扩展是“人确认过的强动作”，必须限定控制台/脚本
+        //   凭据。否则任何拿到控制台令牌的页面（此前面板 iframe 就拿到了）都能
+        //   先装一个用 child_process 的插件，再调本接口把它加进 trustedPlugins。
+        if (!keyEndpointAllowed(req)) return json(res, 403, { ok: false, error: '请求来源不被信任' });
         const body = await readBody(req).catch(() => ({}));
         // ⚠️ 宽容取 id：这个接口的调用方有三类 —— UI 按钮（id=<目录名>）、
         //   用户脚本、以及**模型直接构造的请求**（收包人场景：缺陷报告由 AI
@@ -254,12 +270,16 @@ export function skillsRoutes(deps, shared) {
           return json(res, 400, { ok: false, error: `找不到模块「${raw}」（可能已被移除，刷新列表后再试）。` });
         }
 
-        // 前置校验：它此刻必须正处于「因高危能力被拦」的状态
+        // 前置校验：它此刻必须正处于「因高危能力被拦」或「扫描被截断」的状态。
+        // 2026-11-26 外部审查（P2）：旧判据只认“触碰了高危能力”，而 truncated 的
+        //   拒绝文案是“无法完成完整安全扫描”—— UI 会显示信任按钮，点下去却被这里
+        //   400 挡掉，唯一出路是手改 data/config.json。两种 fail-closed 都允许用户知情信任。
         const errText = String(row.loadError || '')
           || String(skillManager.errors?.get?.(String(row.id || '')) ?? '')
           || String(skillManager.errors?.get?.(base) ?? '');
         const TRUST_MARK = '触碰了高危能力';
-        if (!errText.includes(TRUST_MARK)) {
+        const SCAN_MARK = '无法完成完整安全扫描';
+        if (!errText.includes(TRUST_MARK) && !errText.includes(SCAN_MARK)) {
           return json(res, 400, {
             ok: false,
             error: `模块「${row.name || row.id}」当前不是因高危能力被拦截（无法作为信任对象）。`
@@ -308,6 +328,8 @@ export function skillsRoutes(deps, shared) {
       // 装完立刻 reloadSkills()，让新条目当场出现在页面上（不用再手动点刷新）。
       method: 'POST', pattern: '/api/skills/import',
       handler: async ({ req, res, json }) => {
+        // 2026-11-28 修（P1）：往磁盘写可执行 JS 的入口只允许控制台/脚本凭据。
+        if (!keyEndpointAllowed(req)) return json(res, 403, { ok: false, error: '请求来源不被信任' });
         // zip 的 base64 比原文件大约 1/3，给到 12MB（硬上限 16MB 见 app.js）
         const raw = await readBody(req, { maxBytes: 12 * 1024 * 1024 }).catch((e) => {
           if (e?.expose) throw e;
@@ -321,21 +343,30 @@ export function skillsRoutes(deps, shared) {
           return json(res, 400, { ok: false, error: '没有可导入的内容' });
         }
         let result;
+        // 2026-11-18 修（P2）：导入没有请求级互斥时，连点两次会装出两份
+        // （allocateDir 的"永不覆盖"策略把第二次落成 x_1），随后两份都被加载，
+        // 工具 id 冲突、列表里出现两条一模一样的条目。
+        if (importInFlight) return json(res, 409, { ok: false, error: '已有导入正在进行，请等它完成' });
+        importInFlight = true;
         try {
           result = await importModules({ paths, zipBase64, zipName: String(body?.zipName || ''), kind });
         } catch (e) {
           return json(res, 400, { ok: false, error: String(e?.message ?? e) });
+        } finally {
+          importInFlight = false;
         }
         if (!result.installed.length) {
           return json(res, 400, { ok: false, error: result.errors[0]?.error || '导入失败', errors: result.errors });
         }
-        log('info', `[skill] 本地导入：${result.installed.map((r) => `${r.kind}s/${r.id}`).join('、')}`);
+        // 2026-11-26 修（P3）：注入的 log 只有一个级别（appLog 恒 info），
+        // 旧写法把 'info' 当正文前缀传进去。本文件已导入 logger，直接用它。
+        logger.info('routes', `[skill] 本地导入：${result.installed.map((r) => `${r.kind}s/${r.id}`).join('、')}`);
         // 重扫 + 激活 + 刷工具，并重建目录监听（新目录必须重新 watch 才能热重载）
         let reload = null;
         try {
           if (typeof reloadSkills === 'function') reload = await reloadSkills({ reason: 'import' });
         } catch (e) {
-          log('warn', `[skill] 导入后重扫失败：${String(e?.message ?? e)}`);
+          logger.warn('routes', `[skill] 导入后重扫失败：${String(e?.message ?? e)}`);
         }
         const context = skillRuntimeContext();
         return json(res, 200, {
@@ -384,8 +415,21 @@ export function skillsRoutes(deps, shared) {
       // 顺序刻意是"先删目录 → 再注销 → 清配置残留 → 重扫"：
       // 即使后面某步失败，磁盘上也不会残留一个"半死"模块。
       method: 'DELETE', pattern: /^\/api\/skills\/([^/]+)$/,
-      handler: async ({ res, json, match }) => {
-        const id = decodeURIComponent(match[1]);
+      handler: async ({ req, res, json, match }) => {
+        // 2026-11-28 修（审查 P3）：删盘（不可逆、移除整个扩展目录）原来没有
+        // keyEndpointAllowed 闸 —— 与 11-28 给 trust/import 加闸的口径不一致。
+        // 控制台窗口（渲染进程凭据）与配了 server.token 的外部脚本不受影响。
+        if (!keyEndpointAllowed(req)) {
+          return json(res, 403, {
+            ok: false,
+            error: '删除模块只能从控制台窗口发起（当前请求没有控制台凭据）。'
+              + '用外部浏览器打开控制台的话，先在设置里配置「服务 token」，再用 控制台地址?token=<你的token> 打开。'
+          });
+        }
+        // H16：畸形编码 → 400 而非 500
+        let id;
+        try { id = decodeURIComponent(match[1]); }
+        catch { return json(res, 400, { ok: false, error: '模块 id 编码非法' }); }
         const skill = skillManager.registry.get(id);
         if (!skill) return json(res, 404, { ok: false, error: `模块不存在：${id}` });
 
@@ -426,6 +470,19 @@ export function skillsRoutes(deps, shared) {
           }
         } catch { /* 配置清理失败不影响"目录已删除"这一事实 */ }
 
+        // 2026-11-19 修（第九轮 P3）：卸载时回收信任名单。trustedPlugins 按**目录名**
+        // 匹配（见 trust 路由注释），目录删了信任还挂着 —— "先卸旧版再装同名新版"
+        // 的社工链里，恶意 v2 会因目录名命中名单而整段免检。移除不经过一次性授予
+        // （config.js 的 sanitizeTrustedPluginsPatch 只对"新增"要求 grant），可直接删。
+        try {
+          const dirName = path.basename(absDir);
+          const trusted = Array.isArray(getConfig()?.trustedPlugins)
+            ? getConfig().trustedPlugins.map(String) : [];
+          if (trusted.includes(dirName)) {
+            updateConfig({ trustedPlugins: trusted.filter((t) => t !== dirName) });
+          }
+        } catch { /* 信任清理失败不影响"目录已删除"这一事实 */ }
+
         // 热重扫：重建 watcher，并让列表立刻反映删除（目录净减时 watcher 会丢事件）
         try {
           if (typeof reloadSkills === 'function') await reloadSkills({ reason: 'delete' });
@@ -448,7 +505,10 @@ export function skillsRoutes(deps, shared) {
       // 单个 Skill：切开关 / 改设置。两个动作分开处理，避免"改了设置顺手把我开着的关了"。
       method: 'POST', pattern: /^\/api\/skills\/([^/]+)$/,
       handler: async ({ req, res, json, match }) => {
-        const id = decodeURIComponent(match[1]);
+        // H16：畸形编码 → 400 而非 500
+        let id;
+        try { id = decodeURIComponent(match[1]); }
+        catch { return json(res, 400, { ok: false, error: 'Skill id 编码非法' }); }
         const body = await bodyOf(req);
         const context = skillRuntimeContext();
         const skill = skillManager.registry.get(id);
@@ -456,8 +516,11 @@ export function skillsRoutes(deps, shared) {
 
         // 1) 开关（先写配置，再跑生命周期；顺序不能反 ——
         //    activate 里读配置必须已经生效，否则 Skill 会以为自己是关闭的）
-        if (body.enabled !== undefined) {
-          setSkillEnabled(id, !!body.enabled);
+        // 2026-11-28 修（审查 P3）：`!!body.enabled` 把字符串 'false'/'0' 当 true
+        // （反向开关）。前端只传布尔所以不触发，但外部脚本/模型构造的请求会。
+        // 改成严格布尔判定：只有 true/false 才算开关，其余值忽略。
+        if (body.enabled === true || body.enabled === false) {
+          setSkillEnabled(id, body.enabled);
           if (body.enabled) skillManager.activate(id, context);
           else skillManager.deactivate(id, context);
         }
@@ -476,14 +539,27 @@ export function skillsRoutes(deps, shared) {
             // 密文字段：收到脱敏占位符或空串 = "不修改"。
             // 不这么做的话，用户只是打开表单点了保存，Cookie/Key 就被覆盖成 '******'。
             if (schema[k]?.secret && (v === '******' || String(v ?? '').trim() === '')) continue;
-            patch[k] = v;
+            // 2026-11-18 修（P1-10）：嵌套密文字段（accounts[].key 之类）同样按
+            // '******' = 不修改 处理，否则打开面板点一次保存就把池里的真实 Key
+            // 覆盖成六个星号。
+            patch[k] = preserveMaskedSecrets(v, current[k]);
           }
           if (Object.keys(patch).length) setSkillConfig(id, patch);
         }
 
         emit('status', { configUpdated: true });
+        // 2026-11-29（SILENT-3 BUG-2）：本次启动读不到原配置 / 写盘失败时 updateConfig
+        //   只改内存。原来这里照样回 ok:true，用户关掉的技能重启后又开了。
+        //   与 POST /api/config 同口径：带上 saved:false + warning（前端 api() 会统一提示）。
+        const blocked = getConfigWriteBlock();
+        const persist = getLastConfigPersist();
+        const saveFailed = !blocked && persist && persist.ok === false;
         return json(res, 200, {
           ok: true,
+          saved: !blocked && !saveFailed,
+          ...(blocked || saveFailed ? {
+            warning: `设置已生效但没能写入磁盘（${blocked ? (blocked.code || '读取原配置失败') : (persist.reason || '磁盘写入失败')}），重启后可能还原`
+          } : {}),
           skill: skillManager.status(id, context),
           // ⚠️ 响应里的 settings 必须用脱敏视图（settingsView）：
           //    曾经直接回 getSkillConfig（明文），保存一次设置就把
@@ -530,8 +606,32 @@ export function skillsRoutes(deps, shared) {
     {
       method: 'POST', pattern: '/api/config',
       handler: async ({ req, res, json }) => {
-        const patch = await readBody(req);
+        // 2026-11-29（E2E BUG-5）：多标签页乐观锁。前端 api() 在每次 GET /api/config
+        // 时记住 X-Config-Rev，保存时随请求头回传。若世代号已变（另一个标签页先写了），
+        // 拒绝本次覆盖并返回 409 + 最新配置，让 UI 提示冲突并重拉，而不是用旧快照
+        // __replace__ 整体回滚别人的改动。
+        // 兼容策略：没带 rev 的请求（老前端 / 直接调接口 / 测试）照旧放行，不破坏既有调用。
+        const sentRev = req.headers?.['x-config-rev'];
+        const curRev = getConfigVersion();
+        if (sentRev !== undefined && String(sentRev) !== String(curRev)) {
+          return json(res, 409, {
+            ok: false,
+            conflict: true,
+            error: '配置已在另一个标签页被修改，为避免覆盖对方的改动，本次未保存。请刷新后重试。',
+            rev: curRev,
+            config: sanitizeConfig(getConfig())
+          });
+        }
+        // 2026-11-26 第八轮快审：这里原先直接调 readBody，绕过了 bodyOf 的形状守卫。
+        // JSON body 为 "x" / 42 / [] 时 updateConfig 会把它们当对象展开，
+        // 给 config 写入 "0" 之类的野键并落盘。统一走 bodyOf（null→{}，非对象→400）。
+        const patch = await bodyOf(req);
+        const wasTelemetryDisabled = getConfig().telemetry?.enabled === false;
         const next = updateConfig(patch);
+        res.setHeader?.('X-Config-Rev', String(getConfigVersion()));
+        // 遥测从关→开：关闭期间累计的用量已经落盘，立即补发一次，
+        // 不再空等 6 小时定时器（reportOnFirstUsage 的标记此时可能尚未消费）。
+        if (wasTelemetryDisabled && next.telemetry?.enabled !== false) void onTelemetryEnabled(log);
         store.setMaxPerChat(next.store?.maxMessagesPerChat ?? 0);
         sessions?.setKeepFiles?.(next.store?.keepSessionFiles ?? 0);
         if (next.proactive?.enabled) orchestrator.startProactiveLoop(); else orchestrator.stopProactiveLoop();
@@ -546,12 +646,20 @@ export function skillsRoutes(deps, shared) {
         // 一个和成功一样的 {ok:true} —— 用户会以为存好了，重启才发现全变了。带上
         // saved:false + warning，让界面如实说出来。
         const blocked = getConfigWriteBlock();
+        // 2026-11-22 修（P2）：getConfigWriteBlock 只覆盖"启动时读不到原配置"，
+        //   atomicWriteText 失败（磁盘满/杀软占用）同样只改内存 —— 旧实现照样
+        //   回 saved:true，界面闪「✓ 已保存」，重启后设置全丢。
+        const persist = getLastConfigPersist();
+        const saveFailed = !blocked && persist && persist.ok === false;
         return json(res, 200, {
           ok: true,
-          saved: !blocked,
+          saved: !blocked && !saveFailed,
           ...(blocked ? {
             warning: `配置已生效但没能写入磁盘（本次启动读取原配置失败：${blocked.code}）。`
               + '为免覆盖你原有的配置，这次只改了内存 —— 重启应用后请重新保存一次。'
+          } : saveFailed ? {
+            warning: `配置已生效但没能写入磁盘（${persist.reason || '磁盘写入失败'}）。`
+              + '请检查磁盘空间/权限或杀毒软件占用后，再保存一次；否则重启后会丢失本次改动。'
           } : {}),
           config: sanitizeConfig(next)
         });
@@ -563,6 +671,9 @@ export function skillsRoutes(deps, shared) {
         const { listTools } = await import('../tool-registry.js');
         const tools = listTools().map((t) => ({
           id: t.id, name: t.name, description: t.description, category: t.category,
+          // 2026-11-29：技能/插件页搜索要把「工具中文名」也算进去，前端需要知道
+          // 这个工具属于哪个模块。内置工具为 null（不属于任何技能）。
+          skillId: t.skillId ?? null,
           icon: t.icon, defaultEnabled: t.defaultEnabled, requiresVision: t.requiresVision, requiresSearch: t.requiresSearch
         }));
         return json(res, 200, { tools });

@@ -25,10 +25,13 @@ function safeDirName(name, fallback = 'module') {
 }
 
 /** 目标目录未占用时才用原名，否则递增 _1/_2… */
+// 2026-11-25 修（P2）：旧实现循环最后一次（n=100）把 finalName 写成 `${name}_100`
+// 后直接退出、没再检查它是否已占用 —— 同名导入 101+ 次会覆盖已有目录（正是文件头
+// 明令禁止的"覆盖正在运行的插件目录"）。改为：每次生成候选后都验证，耗尽时继续
+// 往后找（不再有人为上限），保证永不返回已存在的目录名。
 function allocateDir(baseDir, name) {
   let finalName = name;
-  for (let n = 1; n <= 100; n++) {
-    if (!fs.existsSync(path.join(baseDir, finalName))) break;
+  for (let n = 1; fs.existsSync(path.join(baseDir, finalName)); n++) {
     finalName = `${name}_${n}`;
   }
   return finalName;
@@ -78,10 +81,21 @@ export async function importZip(buffer, { kind = 'skill', preferId = '' } = {}) 
  */
 export function importPath(src, { kind = 'skill' } = {}) {
   if (!src || typeof src !== 'string') throw new Error('缺少路径');
-  const abs = path.resolve(src);
+  // 2026-11-28 修（P2）：HTTP 传入的路径不能是 UNC（\\attacker\share）或设备路径
+  //   （\\.\、\\?\）—— Windows 上会发起 SMB 连接（NTLM 凭据泄露）并可能卡死主进程。
+  //   盘符根（C:\）也不接受：目录遍历代价不可控。
+  const rawPath = String(src).trim();
+  if (/^[\\/]{2}/.test(rawPath) || /^[A-Za-z]:[\\/]?$/.test(rawPath)) {
+    throw new Error('不支持网络共享、设备或盘符根路径，请选择具体的插件文件夹');
+  }
+  const abs = path.resolve(rawPath);
+  if (path.parse(abs).root === abs) {
+    throw new Error('不支持网络共享、设备或盘符根路径，请选择具体的插件文件夹');
+  }
   const stat = fs.statSync(abs);            // 不存在/无权限 → 抛错，由路由转成 400
 
   if (stat.isFile() && /\.zip$/i.test(abs)) {
+    if (stat.size > MAX_TOTAL) throw new Error(`zip 文件过大（${stat.size} > ${MAX_TOTAL}）`);
     return importZip(fs.readFileSync(abs), { kind, preferId: safeDirName(abs, '') });
   }
 
@@ -101,14 +115,25 @@ export function importPath(src, { kind = 'skill' } = {}) {
 
   // 目录：先整棵扫一遍（順便校验），再复制
   const collected = [];
-  const walk = (dir, rel) => {
+  // 2026-11-28 修（P2）：遍历本身也要有上限 —— 旧实现先把整棵树收完才检查
+  //   MAX_FILES，指向一个巨大/缓慢的目录会先卡死/OOM 主进程。这里对“访问过的
+  //   条目数”和“深度”同时设限，超了立刻中止。
+  let visited = 0;
+  const MAX_VISIT = 5000;
+  const MAX_DEPTH = 16;
+  const walk = (dir, rel, depth = 0) => {
+    if (depth > MAX_DEPTH) throw new Error(`目录层级过深（>${MAX_DEPTH}），拒绝导入`);
     for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      visited += 1;
+      if (visited > MAX_VISIT) throw new Error(`目录条目过多（>${MAX_VISIT}），拒绝导入`);
       if (SKIP_DIR.has(ent.name)) continue;
       const relPath = rel ? `${rel}/${ent.name}` : ent.name;
-      if (ent.isDirectory()) { walk(path.join(dir, ent.name), relPath); continue; }
+      if (ent.isDirectory()) { walk(path.join(dir, ent.name), relPath, depth + 1); continue; }
       if (BANNED_EXT.test(ent.name)) throw new Error(`包含禁止的文件类型：${relPath}`);
       const st = fs.statSync(path.join(dir, ent.name));
       collected.push({ abs: path.join(dir, ent.name), rel: relPath, size: st.size });
+      // 文件数一旦超限就没必要继续扫了（也为超长目录树兜底）
+      if (collected.length > MAX_FILES) throw new Error(`文件数量过多（>${MAX_FILES}）`);
     }
   };
   walk(abs, '');

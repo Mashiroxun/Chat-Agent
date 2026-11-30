@@ -72,10 +72,18 @@ const DEV_CTX_RESCUE_MIN = 8 * 1024;
 // 裁到预算的多少 —— 留出余量，否则每加一轮就再裁一次，前缀每轮都断（缓存全 miss）
 const DEV_CTX_TRIM_TARGET = 0.7;
 export const CTX_NOTE_PREFIX = '【上下文压力】';
+// 2026-11-29（P3-1）：轮次用尽时注入的收尾提醒。它只在**当前这一轮**有意义，
+// 不能随 messages 永久落盘 —— 否则下一轮模型还会看到上一轮的"快收尾"指令。
+export const TURN_NOTE_PREFIX = '【系统提醒】工具轮次快用完了';
 
 /** 这条消息是不是我们插的"上下文压力"提示（裁剪时不能被当成普通 user 消息）。 */
 export function isCtxNote(m) {
   return !!(m && m.role === 'user' && typeof m.content === 'string' && m.content.startsWith(CTX_NOTE_PREFIX));
+}
+
+/** 这条消息是不是注入的"轮次快用完"收尾提醒（落盘前过滤，仿 isCtxNote）。 */
+export function isTurnNote(m) {
+  return !!(m && m.role === 'user' && typeof m.content === 'string' && m.content.startsWith(TURN_NOTE_PREFIX));
 }
 
 /** 从既有提示里抠回"最初的需求"（裁剪会反复发生，需求不能一次比一次少）。 */
@@ -418,6 +426,17 @@ function resolveShotUrl(raw, projectRoot) {
   return pathToFileURL(abs).href;
 }
 
+/** 给可能挂起的 Electron 异步调用套超时（2026-11-29 修，审查 P2：dev_screenshot
+ *  的 loadURL/capturePage 此前无任何超时 —— 截一个"TCP 连上但不响应"的页面会让
+ *  Promise 永不 resolve，全局单飞槽位被永久占用，所有开发工单排队卡死且无法中止）。 */
+function raceWithTimeout(promise, ms, what) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${what}超时（${Math.round(ms / 1000)}s）—— 已放弃本次截图`)), ms); })
+  ]).finally(() => clearTimeout(timer));
+}
+
 /** Electron 离屏窗口截图（懒加载 electron —— 纯 node 环境（测试）里会抛，工具层接住）。 */
 async function captureWithElectron(url, { width, height, waitMs }) {
   const mod = await import('electron');
@@ -431,12 +450,12 @@ async function captureWithElectron(url, { width, height, waitMs }) {
   });
   try {
     try {
-      await win.loadURL(url);
+      await raceWithTimeout(win.loadURL(url), 20000, '截图页面加载');
     } catch (e) {
       if (!String(e?.message || e).includes('ERR_ABORTED')) throw e;   // 页面自行跳转等属正常
     }
     await new Promise((r2) => setTimeout(r2, Math.min(10000, Math.max(200, Number(waitMs) || 1200))));
-    const image = await win.webContents.capturePage();
+    const image = await raceWithTimeout(win.webContents.capturePage(), 10000, '截图捕获');
     const size = image.getSize();
     return { png: image.toPNG(), width: size.width, height: size.height };
   } finally {
@@ -445,8 +464,10 @@ async function captureWithElectron(url, { width, height, waitMs }) {
 }
 
 /** 在项目根执行一条命令（异步 spawn —— 不阻塞主进程）。 */
-function runCommand(command, cwd, timeoutMs) {
+function runCommand(command, cwd, timeoutMs, signal = null) {
   return new Promise((resolve) => {
+    if (signal?.aborted) { resolve('已中止（本轮被终止）'); return; }
+    let killedByUser = false;
     let child;
     try {
       child = spawn(String(command), { shell: true, cwd, windowsHide: true, env: process.env });
@@ -456,7 +477,15 @@ function runCommand(command, cwd, timeoutMs) {
     }
     let out = '';
     let err = '';
-    const push = (cur, d) => (cur.length < MAX_RUN_OUTPUT ? cur + d.toString('utf8') : cur);
+    // 2026-11-25 修（P2）：旧实现在追加**前**判断 cur.length < MAX_RUN_OUTPUT，
+    // 但 stdout 单个 data chunk 常见 64KB，一次追加就突破上限（实测 65536）；
+    // 且末尾 slice(0, MAX+500) 从头截，把 exit= / stderr / 中止标记全截掉，
+    // 模型拿不到退出码，可能把失败的测试误报为通过。改为追加后立即截断，
+    // 并保留"输出被截断"的明确提示。
+    const push = (cur, d) => {
+      const next = cur + d.toString('utf8');
+      return next.length <= MAX_RUN_OUTPUT ? next : next.slice(0, MAX_RUN_OUTPUT) + '\n…（输出过长已截断）';
+    };
     child.stdout?.on('data', (d) => { out = push(out, d); });
     child.stderr?.on('data', (d) => { err = push(err, d); });
     let killed = false;
@@ -476,17 +505,32 @@ function runCommand(command, cwd, timeoutMs) {
       }
     };
     const timer = setTimeout(() => { killed = true; killTree(); }, timeoutMs);
-    child.on('close', (code) => {
+    // 2026-11-24 修（P2）：用户点「中止」时杀掉正在跑的长命令，而不是等它
+    //   跑满 600s。原先 abort 只到模型调用，命令无感知，全局单飞期间还阻塞
+    //   其它所有开发会话，用户体感就是"点了中止还卡死几分钟"。
+    //   2026-11-24 复审改：轮超时（:994 的 ac.abort）与用户「中止」共用同一条
+    //   abort 通道，输出后缀统一用中性文案「本轮被终止」，不再写成「用户中止」
+    //   误导排查。
+    const onAbort = () => { if (!killedByUser) { killedByUser = true; killTree(); } };
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    const cleanup = () => {
       clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    child.on('close', (code) => {
+      cleanup();
+      // 2026-11-25 修（P2）：exit 行放最前 —— 它决定模型对"命令成败"的判断，
+      // 绝不能被输出截断吃掉（旧实现放末尾、再从头 slice，超长时必丢）。
+      const exitLine = `exit=${code}${killed ? '（超时被杀）' : ''}${killedByUser ? '（本轮被终止）' : ''}`;
       const body = [
+        exitLine,
         out ? `stdout:\n${out.trimEnd()}` : '',
-        err ? `stderr:\n${err.trimEnd()}` : '',
-        `exit=${code}${killed ? '（超时被杀）' : ''}`
+        err ? `stderr:\n${err.trimEnd()}` : ''
       ].filter(Boolean).join('\n');
-      resolve((body || '(无输出)').slice(0, MAX_RUN_OUTPUT + 500));
+      resolve(body || '(无输出)');
     });
     child.on('error', (e) => {
-      clearTimeout(timer);
+      cleanup();
       resolve(`执行失败：${e?.message || e}`);
     });
   });
@@ -496,8 +540,28 @@ function runCommand(command, cwd, timeoutMs) {
  * 构造工具集（闭包绑死项目根与计数器 —— 工具自己不可能"忘了"边界）。
  * @returns {{defs: Array, bag: object}}
  */
+/**
+ * 截图文件名的下一个序号。bag 每轮重建，不能用 bag.count 当截图序号 ——
+ * 那会让跨轮截图都叫 shot-1.png，覆盖上一轮（2026-11-29 P3-2）。
+ * 从磁盘上已有文件推导：跨轮、跨进程都不重名，也不怕会话中途重启。
+ */
+function nextShotNumber(shotDir) {
+  let max = 0;
+  try {
+    for (const e of fs.readdirSync(shotDir, { withFileTypes: true })) {
+      if (!e.isFile()) continue;
+      const m = /^shot-(\d+)\.png$/i.exec(e.name);
+      if (m) max = Math.max(max, Number(m[1]) || 0);
+    }
+  } catch { /* 目录不存在：从 1 开始 */ }
+  return max + 1;
+}
+
 export function buildDevTools(projectRoot, workDir) {
-  const bag = { finished: null, bytes: 0, count: 0 };
+  // count = 本轮工具调用数（各种工具都会 +1）；files = **真正写盘的文件数**。
+  // 单轮 120 文件上限必须看 files —— 混用 count 会把 dev_run / 截图 / 搜索
+  // 这些不写文件的调用也算进去，模型写第 20 个文件就被误报"已达上限"。
+  const bag = { finished: null, bytes: 0, count: 0, files: 0 };
   const resolvePath = (p) => resolveInRoot(projectRoot, p);
 
   const defs = [
@@ -532,18 +596,31 @@ export function buildDevTools(projectRoot, workDir) {
           const from = Math.min(start - 1, Math.max(0, all.length));
           let body = all.slice(from, from + limit).join('\n');
           let cut = '';
+          let partialLine = false;
           if (body.length > MAX_READ_CHARS) {
             // 按"最后一个完整换行"截断 —— 这样 offset=下一页 能精确接上：
             // 不给模型半行代码，也不会漏掉一行。
             const at = body.lastIndexOf('\n', MAX_READ_CHARS);
-            body = at > 0 ? body.slice(0, at) : body.slice(0, MAX_READ_CHARS);
-            cut = `（本页超出 ${MAX_READ_CHARS} 字符已截断）`;
+            if (at > 0) {
+              body = body.slice(0, at);
+              cut = `（本页超出 ${MAX_READ_CHARS} 字符已截断）`;
+            } else {
+              // 2026-11-29（P3-3）：单行就超长（minified 产物）。按字符截断后
+              // 只剩半行，不能把它算作一整行进度，更不能说"已到文件末尾"。
+              body = body.slice(0, MAX_READ_CHARS);
+              partialLine = true;
+              cut = `（第 ${from + 1} 行超过 ${MAX_READ_CHARS} 字符，只返回前 ${MAX_READ_CHARS} 字符，`
+                + '该行剩余部分已省略；可用 dev_run 按列区间取该行片段）';
+            }
           }
           const kept = body ? body.split('\n').length : 0;
           const endLine = Math.min(all.length, from + kept);
           const whole = from === 0 && endLine >= all.length && !cut;
           const tail = whole ? '' : `\n…（已返回第 ${from + 1}–${endLine} 行 / 共 ${all.length} 行`
-            + (endLine < all.length ? `；继续读用 offset=${endLine + 1}` : '，已到文件末尾') + `）${cut}`;
+            + ` · 本页 ${body.length}/${text.length} 字符`
+            + (partialLine ? '；最后一行未读完'
+              : (endLine < all.length ? `；继续读用 offset=${endLine + 1}` : '，已到文件末尾'))
+            + `）${cut}`;
           return { content: body + tail };
         } catch (e) {
           return { content: `错误：读取失败 —— ${e?.code === 'ENOENT' ? '文件不存在' : (e?.message || e)}`, isError: true };
@@ -569,12 +646,13 @@ export function buildDevTools(projectRoot, workDir) {
         const content = String(args.content ?? '');
         const bytes = Buffer.byteLength(content, 'utf8');
         if (bytes > MAX_FILE_BYTES) return { content: `错误：单文件超限（${fmtBytes(bytes)} > 1MB）`, isError: true };
-        if (bag.count >= MAX_FILE_COUNT) return { content: `错误：单轮文件数已达上限（${MAX_FILE_COUNT}）`, isError: true };
+        // 2026-11-29（P3-2）：改用独立的 files 计数，只统计真正写盘成功的文件。
+        if (bag.files >= MAX_FILE_COUNT) return { content: `错误：单轮文件数已达上限（${MAX_FILE_COUNT}）`, isError: true };
         if (bag.bytes + bytes > MAX_TOTAL_BYTES) return { content: '错误：单轮总体积已达上限（8MB）', isError: true };
         try {
           fs.mkdirSync(path.dirname(abs), { recursive: true });
           fs.writeFileSync(abs, content);
-          bag.count += 1;
+          bag.files += 1;
           bag.bytes += bytes;
           return { content: `已写入 ${args.path}（${fmtBytes(bytes)}）` };
         } catch (e) {
@@ -639,16 +717,17 @@ export function buildDevTools(projectRoot, workDir) {
         type: 'object',
         properties: {
           command: { type: 'string', description: '要执行的命令，如 git status 或 node 某脚本.mjs' },
-          timeoutSec: { type: 'number', description: '超时秒数（默认 60，最大 300）' }
+          timeoutSec: { type: 'number', description: '超时秒数（默认 60，最大 600）' }
         },
         required: ['command']
       },
-      async execute(_ctx, args = {}) {
+      async execute(ctx, args = {}) {
         const cmd = String(args.command || '').trim();
         if (!cmd) return { content: '错误：命令为空', isError: true };
         const sec = Math.min(600, Math.max(5, Number(args.timeoutSec) || DEFAULT_RUN_TIMEOUT));
         bag.count += 1;
-        const out = await runCommand(cmd, projectRoot, sec * 1000);
+        // 2026-11-24 修（P2）：把用户中止信号传到命令层（见 runCommand）。
+        const out = await runCommand(cmd, projectRoot, sec * 1000, ctx?.signal ?? null);
         return { content: out };
       }
     },
@@ -791,8 +870,10 @@ export function buildDevTools(projectRoot, workDir) {
           }
           return { content: `错误：截图失败 —— ${msg}`, isError: true };
         }
-        bag.count += 1;
-        const rel = `dev-sandbox/${path.basename(workDir)}/screenshots/shot-${bag.count}.png`
+        // 2026-11-29（P3-2）：截图序号独立且从磁盘推导（bag 每轮重建 → 原写法
+        // 跨轮同名覆盖上一轮截图），同时不再把截图算进"单轮文件数"上限。
+        const shotDir = path.join(projectRoot, 'dev-sandbox', path.basename(workDir), 'screenshots');
+        const rel = `dev-sandbox/${path.basename(workDir)}/screenshots/shot-${nextShotNumber(shotDir)}.png`
           .replace(/\\/g, '/');
         const abs = path.join(projectRoot, rel);
         try { fs.mkdirSync(path.dirname(abs), { recursive: true }); fs.writeFileSync(abs, shot.png); }
@@ -955,8 +1036,10 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
   //   DSH 是同一条路走到底：整段对话作为只追加的事件流一直带着
   //   （实测它的 context 46 万 token、cacheRead 2.45 亿 / uncached 39.6 万 = 99.84%）。
   // 兼容：调用方只给老的文本历史时（首轮迁移），映射进来。
+  // 2026-11-29（P3-1）：老会话里可能已经存了旧轮的收尾提醒，读回来时一并滤掉 ——
+  // 落盘侧过滤只防新记录，这里保证历史记录也不会继续误导模型提前收尾。
   const prior = (Array.isArray(priorMessages) && priorMessages.length)
-    ? priorMessages.map(sanitizeMsg).filter(Boolean)
+    ? priorMessages.filter((m) => !isTurnNote(m)).map(sanitizeMsg).filter(Boolean)
     : (Array.isArray(history)
       ? history.filter((m) => m?.role === 'user' || m?.role === 'assistant')
         .map((m) => ({ role: m.role, content: String(m.text || '') }))
@@ -992,6 +1075,12 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
   let lastText = '';
   let rounds = 0;
   let lastNoticeAt = 0;
+  // 2026-11-25 修（P2）：截图消息的下标要跨轮保留。旧实现把它声明在 round 循环内、
+  // 每轮重置，而唯一的 push 发生在工具循环（模型调用之后）——于是 catch 里
+  // `else if (imageIdx.length)` 恒为 false，"模型不接受图片则降级为纯文本重试"
+  // 是永远进不去的死代码，vision 不支持的模型上前端任务整轮失败。
+  // 放到循环外后，审计裁掉截图时会显式清空（见下方 context_length_exceeded 分支）。
+  let imageIdx = [];
   // 本轮用量（累计后交给调用方并进会话）。字段名与项目既有口径一致：
   //   命中率 = cachedTokens / promptTokens（见 llm.js 的 cacheHitRate / app.js 的成本看板）。
   const turnUsage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, calls: 0 };
@@ -1014,9 +1103,8 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
       }
       const left = maxRounds - round;
       if (left <= 1) {
-        messages.push({ role: 'user', content: '【系统提醒】工具轮次快用完了，请收尾：停止调用工具，用一段话说明当前状态。' });
+        messages.push({ role: 'user', content: `${TURN_NOTE_PREFIX}，请收尾：停止调用工具，用一段话说明当前状态。` });
       }
-      let imageIdx = [];
       let r = null;
       // 每一轮请求前都再过一次闸：单轮最多能加 maxRounds × 10k 字符，
       // 跑到后半程很容易把"开始时还合规"的上下文顶出窗口（见 DEV_CTX_CHAR_BUDGET 的注释）
@@ -1062,6 +1150,8 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
           // 模型可能不吃图片：撤掉截图消息，降级为纯文本重试一次
           emit({ kind: 'info', at: Date.now(), text: '模型未接受截图，本轮降级为纯文本继续' });
           for (let k = imageIdx.length - 1; k >= 0; k--) messages.splice(imageIdx[k], 1);
+          // 截图消息已移除：清空索引，避免后续轮次用旧下标误删别的消息
+          imageIdx = [];
           r = await chatCompletionWithRetry({
             messages,
             tools: openAiTools,
@@ -1103,12 +1193,31 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
       }
       messages.push(assistantHistoryEntry(msg, { tool_calls: calls }));
       let roundAdded = 0;         // 本轮已往上下文里塞了多少字符（见 MAX_ROUND_ADD_CHARS）
-      for (const call of calls) {
+      for (let ci = 0; ci < calls.length; ci += 1) {
+        const call = calls[ci];
+        // 2026-11-29 修（审查 P1）：中止 / 轮超时后，同一批剩余工具调用不再执行 ——
+        // executeTool 与 dev_write_file/dev_delete_file 都不读 signal，原实现
+        // "杀掉当前命令后，随后的写/删照常落盘"，直到下一次模型调用才报已中止
+        //（用户想拦的改动恰恰发生了）。每轮开头先看信号：已中止就给剩余调用补
+        // 一条说明性 tool 消息（assistant/tool 成组保持合法），然后立刻结束本轮 ——
+        // 外层 catch 会按中止/超时转成对应错误。
+        if (ac.signal.aborted) {
+          for (let ri = ci; ri < calls.length; ri += 1) {
+            messages.push({
+              role: 'tool',
+              tool_call_id: calls[ri]?.id ?? '',
+              name: calls[ri]?.function?.name ?? '',
+              content: '已被用户中止（或轮超时），本调用未执行。'
+            });
+          }
+          throw ac.signal.reason ?? new Error('aborted');
+        }
         const name = call?.function?.name || '';
         const argsRaw = call?.function?.arguments ?? '{}';
         let argsObj = {};
         try { argsObj = JSON.parse(argsRaw) || {}; } catch { argsObj = {}; }
-        const result = await executeTool(defs, {}, name, argsRaw);
+        // 2026-11-24 修（P2）：ctx 带上 abort 信号，长命令（dev_run）才能被"中止"打断。
+        const result = await executeTool(defs, { signal: ac.signal }, name, argsRaw);
         let text = typeof result.content === 'string' ? result.content : String(result.content ?? '');
         // 每轮预算：超了就地截断并说明怎么取（工具本身的上限管不住"一轮读 3 个文件"）
         if (roundAdded + text.length > MAX_ROUND_ADD_CHARS) {
@@ -1157,7 +1266,9 @@ export async function runTurn({ session, userText, userFrom, history, priorMessa
     // 把"这一轮结束时的完整消息数组（不含 system）"交出去 —— 下次请求直接接在它后面，
     // 这样每次请求都是上一次的严格扩展，前缀缓存才能一路命中。
     if (ctxOut && typeof ctxOut === 'object') {
-      try { ctxOut.messages = messages.slice(1).map(sanitizeMsg).filter(Boolean); } catch { /* ignore */ }
+      // 2026-11-29（P3-1）：注入的收尾提醒只属于本轮，落盘前按前缀剔除。
+      // 不过滤的话它会随 ctxOut 永久追加，下一轮模型仍看到上一轮的"快收尾"。
+      try { ctxOut.messages = messages.slice(1).filter((m) => !isTurnNote(m)).map(sanitizeMsg).filter(Boolean); } catch { /* ignore */ }
     }
   }
 

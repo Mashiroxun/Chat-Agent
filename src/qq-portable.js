@@ -13,7 +13,7 @@ import fsModule from 'node:fs';
 import pathModule from 'node:path';
 import { withinWindow } from './elapsed.js';
 import netModule from 'node:net';
-import { spawn as spawnModule, execFile as execFileModule } from 'node:child_process';
+import { spawn as spawnModule, execFile as execFileModule, spawnSync as spawnSyncModule } from 'node:child_process';
 import { getConfig as getConfigModule, ROOT as ROOTModule } from './config.js';
 
 /**
@@ -165,17 +165,21 @@ export function createQqPortable({
     if (process.platform !== 'win32') return [];
     const now = Date.now();
     if (!force) {
-      const age = now - qqProcListCache.at;
-      if (qqProcListCache.rows && age < QQ_PROC_LIST_TTL) {
+      // 2026-11-27 修（P3）：时钟回拨后裸 age 恒为负、缓存永不陈旧 → 一直吃旧
+      // 进程列表。改用 withinWindow（未来时间戳=不可信=视为过期）。
+      if (qqProcListCache.rows && withinWindow(qqProcListCache.at, QQ_PROC_LIST_TTL, now)) {
         return qqProcListCache.rows;
       }
       // 陈旧但还能用：先给旧值，后台补新值 —— 调用方不再等 PowerShell。
-      if (qqProcListCache.rows && age < QQ_PROC_LIST_STALE_MAX) {
+      if (qqProcListCache.rows && withinWindow(qqProcListCache.at, QQ_PROC_LIST_STALE_MAX, now)) {
         kickProcListRefresh();
         return qqProcListCache.rows;
       }
       if (qqProcListInFlight) return qqProcListInFlight;   // 已在查 → 共用这一次，别叠 spawn
     }
+    // 2026-11-28 修（审查 P3）：force 分支原来不查 in-flight 直接叠 spawn ——
+    // 并发 force（如"刚装完 QQ"时连点）会起多个 PowerShell。在途的同步查同样共用。
+    if (qqProcListInFlight) return qqProcListInFlight;
     const p = __listQqProcessesOnce()
       .then((rows) => { qqProcListCache = { at: Date.now(), rows }; return rows; });
     qqProcListInFlight = p;
@@ -269,8 +273,19 @@ export function createQqPortable({
       pushQqLog('QQ 正在启动中，忽略重复的启动请求');
       return { ok: true, alreadyRunning: true, launching: true };
     }
-    const existingPid = await qqPortableRunningPid();
+    // ⚠️ 2026-11-18 修（P1）：互斥标记必须在**第一个 await 之前**置位。
+    //   原实现在两个 await 之后才置位，连点两次会双双通过检查 → 拉起两个 QQ；
+    //   败者因 data-dir 互斥立刻退出，它的 exit 回调又把状态置回"未运行"。
+    qqPortableLaunching = true;
+    let existingPid;
+    try {
+      existingPid = await qqPortableRunningPid();
+    } catch (e) {
+      qqPortableLaunching = false;
+      return { ok: false, error: `检查 QQ 运行状态失败：${e?.message || e}` };
+    }
     if (existingPid) {
+      qqPortableLaunching = false;
       pushQqLog(`机器人的 QQ 已在运行（pid=${existingPid}），无需重复启动`);
       return { ok: true, alreadyRunning: true, pid: existingPid };
     }
@@ -289,7 +304,6 @@ export function createQqPortable({
       }
     }
 
-    qqPortableLaunching = true;
     try {
       const exe = target.exe;
       const dataDir = qqPortableDataDir();
@@ -302,6 +316,15 @@ export function createQqPortable({
           windowsHide: false, // QQ 需要显示窗口让用户扫码
           detached: true
         });
+        // 2026-11-25 修（P1）：与 protocol-launcher 同口径 —— spawn 失败时
+        // c.pid 为 undefined（同步即可判定），旧实现照样回报 ok:true，界面显示
+        // "已启动（pid=undefined）"，用户以为在等扫码，实际 QQ 根本没起来。
+        if (child.pid === undefined || child.pid === null) {
+          const msg = `便携 QQ 没能启动（${exe}）——文件可能损坏、被安全软件拦截或没有执行权限。`;
+          pushQqLog(`[启动失败] ${msg}`, 'stderr');
+          emit('qq-portable-status', { running: false, pid: null });
+          return { ok: false, error: msg };
+        }
         qqPortableProc = child;
         child.unref();
         pushQqLog(
@@ -326,6 +349,10 @@ export function createQqPortable({
         });
         child.on('error', (error) => {
           pushQqLog(`便携 QQ 启动失败：${error?.message ?? error}`, 'stderr');
+          // 2026-11-25 修（P1）：异步 spawn 失败也要回滚进程引用并广播停止状态，
+          // 不能让界面停留在"已启动"的假状态。
+          if (qqPortableProc === child) qqPortableProc = null;
+          emit('qq-portable-status', { running: false, pid: null });
         });
         emit('qq-portable-status', { running: true, pid: child.pid });
         return { ok: true, launched: true, pid: child.pid };
@@ -346,21 +373,79 @@ export function createQqPortable({
       return { ok: true, stopped: false, reason: 'not_running' };
     }
     try {
-      process.kill(pid, 'SIGTERM');
-      pushQqLog(`已请求关闭便携 QQ（pid=${pid}）`);
+      // 2026-11-19 修（第八轮 P3）：QQNT 是多进程结构，原实现 process.kill(pid)
+      // 只杀主进程 —— 孤儿子进程的命令行仍带 --user-data-dir → 状态判活仍报
+      // "运行中"、数据目录持续被占。与 harness/dev/executor.js 已有的审计 M5 修
+      // 同范式（"同一防护只在一份实现里做了"回归型缺口）：Windows 上用
+      // taskkill /t /f 沿树杀并核对退出码；非 Windows 退回 SIGTERM/SIGKILL。
+      if (process.platform === 'win32') {
+        // 2026-11-27 BUGHUNT-W3 BUG-4：spawnSync 会把整个事件循环阻塞最长 15 秒
+        // （探针实测期间 50ms 定时器一次都不触发）—— UI 卡死、SSE 断流、其它
+        // 请求全部排队。stopPortableQQ 本来就是 async，改用异步 spawn + 超时。
+        const r = await new Promise((resolve) => {
+          let settled = false;
+          const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+          let out = '';
+          let err = '';
+          let child;
+          try {
+            child = spawnModule('taskkill', ['/pid', String(pid), '/t', '/f'], { windowsHide: true });
+          } catch (error) { return done({ status: -2, stderr: String(error?.message ?? error), stdout: '' }); }
+          child.stdout?.on('data', (c) => { out += c; });
+          child.stderr?.on('data', (c) => { err += c; });
+          child.once('error', (error) => done({ status: -2, stderr: String(error?.message ?? error), stdout: out }));
+          child.once('close', (code) => done({ status: code, stdout: out, stderr: err }));
+          const timer = setTimeout(() => {
+            done({ status: -3, stderr: 'taskkill 超时（15s）', stdout: out });
+            try { child.kill(); } catch { /* ignore */ }
+          }, 15000);
+          timer.unref?.();
+          // 清理计时器，避免成功路径残留
+          child.once('close', () => clearTimeout(timer));
+        });
+        const outText = String(r?.stderr || r?.stdout || '');
+        if (r?.status !== 0 && !/找不到|not found|不存在/i.test(outText)) {
+          // 2026-11-28 修（审查 P3）：非中英文 locale 下"进程不存在"的本地化文案
+          // 不在正则里 —— 进程其实已被 taskkill 关掉却被当失败抛错。补一道权威
+          // 判定：pid 已死（signal 0 探测）就按成功继续走。
+          let pidDead = false;
+          try { process.kill(pid, 0); } catch { pidDead = true; }
+          if (!pidDead) {
+            throw new Error(`taskkill 失败（exit=${r?.status}）：${outText.slice(0, 200)}`);
+          }
+        }
+        pushQqLog(`已沿进程树关闭便携 QQ（pid=${pid}，taskkill /t /f）`);
+      } else {
+        process.kill(pid, 'SIGTERM');
+        pushQqLog(`已请求关闭便携 QQ（pid=${pid}）`);
+      }
       // 等待进程退出
       for (let i = 0; i < 10; i++) {
         await new Promise((r) => setTimeout(r, 500));
-        const still = await qqPortableRunningPid();
-        if (!still) {
+        // 2026-11-18 修（P2）：用 signal 0 直接判活，别再用带 TTL 的进程快照 ——
+        // 快照最多陈旧 30 秒，会把"已经退出"当成还在跑，跑到最后对死 pid 发 SIGKILL。
+        let alive = true;
+        try { process.kill(pid, 0); } catch { alive = false; }
+        if (!alive) {
           pushQqLog('便携 QQ 已退出');
           emit('qq-portable-status', { running: false, pid: null });
           return { ok: true, stopped: true, pid };
         }
       }
-      // 还没退，强制 kill
-      process.kill(pid, 'SIGKILL');
-      pushQqLog(`便携 QQ 已强制结束（pid=${pid}）`);
+      // 还没退，强制 kill（进程恰好在这条命令前退出时，ESRCH 也算成功）
+      if (process.platform === 'win32') {
+        // taskkill /f 已沿树强杀过；主 pid 若仍在（树外残留）再补一发
+        try { process.kill(pid, 'SIGKILL'); pushQqLog(`便携 QQ 已强制结束（pid=${pid}）`); }
+        catch { pushQqLog(`便携 QQ 已退出（pid=${pid}）`); }
+      } else {
+        try {
+          process.kill(pid, 'SIGKILL');
+          pushQqLog(`便携 QQ 已强制结束（pid=${pid}）`);
+        } catch (e) {
+          if (e?.code !== 'ESRCH') throw e;
+          pushQqLog(`便携 QQ 已退出（pid=${pid}）`);
+        }
+      }
       emit('qq-portable-status', { running: false, pid: null });
       return { ok: true, stopped: true, pid, forced: true };
     } catch (error) {
@@ -662,32 +747,48 @@ export function createQqPortable({
     if (qqPortableReady()) {
       return { ok: true, alreadyInstalled: true };
     }
+    // ⚠️ 2026-11-18 修（P1）：互斥标记必须在**第一个 await 之前**置位。
+    //   原实现在两个 await 之后才置位，连点两次会并发往同一目录复制，界面报
+    //   "多半是 QQ 还在运行"（误导），且进度条被两条流程互相覆盖。
+    qqSetupState.running = true;
+    const abortSetup = (ret) => { qqSetupState.running = false; return ret; };
     // force：用户刚装完 QQ 就来点安装，别拿 30s 前的"没找到"糊弄他
-    const sourceDir = String(opts?.sourceDir || '').trim() || await detectLocalQqDir({ force: true });
+    let sourceDir;
+    try {
+      sourceDir = String(opts?.sourceDir || '').trim() || await detectLocalQqDir({ force: true });
+    } catch (e) {
+      return abortSetup({ ok: false, error: `查找本机 QQ 失败：${e?.message || e}` });
+    }
     if (!sourceDir) {
-      return {
+      return abortSetup({
         ok: false,
         error: '没找到本机安装的 QQ（需要装过新版 QQ/QQNT）。也可以看下方日志里的说明手动指定目录'
-      };
+      });
     }
     if (!fs.existsSync(path.join(sourceDir, 'QQ.exe'))) {
-      return { ok: false, error: `这个目录里没有 QQ.exe：${sourceDir}` };
+      return abortSetup({ ok: false, error: `这个目录里没有 QQ.exe：${sourceDir}` });
     }
-    const busy = await qqRunningFromDir(sourceDir);
+    let busy = null;
+    try {
+      busy = await qqRunningFromDir(sourceDir);
+    } catch { /* 判活失败不拦安装 */ }
     if (busy) {
-      return {
+      return abortSetup({
         ok: false,
         needExit: true,
         error: `本机 QQ 正在运行（pid=${busy.pid}）：请先完全退出 QQ（包括托盘图标）再点安装`
-      };
+      });
     }
-    qqSetupState.running = true;
     qqSetupState.done = 0; qqSetupState.total = 0;
     qqSetupState.error = null; qqSetupState.ok = false;
     qqSetupState.step = '准备复制';
     pushQqLog(`一键安装：从 ${sourceDir} 复制便携 QQ 到 ${qqPortableDir()}（源目录只读）`);
     try {
       await copyDirWithProgress(sourceDir, qqPortableDir());
+      // 完整性标记：下次"是否已安装"可以据此判断，而不是只看 QQ.exe（半份安装也常有 QQ.exe）
+      try {
+        fs.writeFileSync(path.join(qqPortableDir(), '.installed'), JSON.stringify({ at: Date.now(), from: sourceDir }), 'utf8');
+      } catch { /* 标记写不了不影响使用 */ }
       qqSetupState.running = false;
       qqSetupState.ok = true;
       qqSetupState.step = '完成';
@@ -696,6 +797,8 @@ export function createQqPortable({
     } catch (error) {
       qqSetupState.running = false;
       qqSetupState.error = String(error?.message ?? error);
+      // 清掉半成品：否则留下的残缺目录里有 QQ.exe，下次会被当成"已安装"直接跳过
+      try { fs.rmSync(qqPortableDir(), { recursive: true, force: true }); } catch { /* 删不掉就交给用户 */ }
       pushQqLog(`一键安装失败：${qqSetupState.error}`, 'stderr');
       const busyHint = /EBUSY|EPERM|EACCES/i.test(qqSetupState.error)
         ? ' —— 多半是 QQ 还在运行或有文件被占用：完全退出 QQ 后重试'

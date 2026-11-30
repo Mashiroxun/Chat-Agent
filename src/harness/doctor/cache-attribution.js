@@ -118,6 +118,22 @@ export function firstSectionChange(prevText, nextText) {
   const aMap = new Map(a.map((s) => [s.title, s]));
   const bMap = new Map(b.map((s) => [s.title, s]));
 
+  // 2026-11-25 修（P2）：段落重排（同 priority 的 promptSections 顺序抖动）会让
+  // 整个字节流从重排点起全部失效，但旧实现只按 title 比 hash——所有段都在、
+  // hash 都相同 → 返回 null，调用方把这次真实击穿误记成"无插件责任的尾部固有成本"。
+  // 注意只在"两段列表标题集合完全相同"（纯重排、无增删）时才检查顺序，否则下面
+  // 的 added/removed 分支仍要负责定位新增/删除段，不能被误判成 changed。
+  const sameTitles = a.length === b.length
+    && a.every((s) => bMap.has(s.title)) && b.every((s) => aMap.has(s.title));
+  if (sameTitles) {
+    for (let i = 0; i < a.length; i++) {
+      if (a[i].title !== b[i].title) {
+        return { title: b[i].title, idx: b[i].idx, change: 'changed',
+          prev: { idx: a[i].idx, end: a[i].end }, next: { idx: b[i].idx, end: b[i].end } };
+      }
+    }
+  }
+
   // 按**新一轮**的段顺序走：前缀是线性字节流，断点由"最早出现在流里的差异"决定
   for (const sb of b) {
     const sa = aMap.get(sb.title);
@@ -185,12 +201,20 @@ function readDriftRecords(dataDir) {
     .sort((a, b) => a.at - b.at);
 }
 
-/** 找覆盖某时刻的会话（拿不到就取开始时间最近的），用于给 drift 事件配代价。 */
+/**
+ * 找覆盖某时刻的会话，用于给 drift 事件配代价。
+ * 2026-11-27 修：原实现在无覆盖时无条件返回"时间最近的"会话，哪怕相差 23 天——
+ * drift 事件（11-04~11-23）配上 11-27 的存档，把后者的 miss/prompt 抄给每条 drift，
+ * 得出 47 条 break 全是相同 miss 的伪精确结论。现在：超出 DRIFT_COST_WINDOW_MS
+ * 就不配代价（返回 null），调用方标注"不可归因"，不再拿无关 session 的数字充数。
+ */
+const DRIFT_COST_WINDOW_MS = 5 * 60 * 1000;
 function sessionCovering(rows, at) {
   if (!rows.length) return null;
   const cover = rows.find((r) => r.at <= at && (r.endAt || r.at) >= at);
   if (cover) return cover;
-  return rows.reduce((best, r) => (Math.abs(r.at - at) < Math.abs(best.at - at) ? r : best), rows[0]);
+  const nearest = rows.reduce((best, r) => (Math.abs(r.at - at) < Math.abs(best.at - at) ? r : best), rows[0]);
+  return Math.abs(nearest.at - at) <= DRIFT_COST_WINDOW_MS ? nearest : null;
 }
 
 /**
@@ -326,6 +350,8 @@ export function attributeBreaks({ dataDir, window = DEFAULT_WINDOW, sectionOwner
       miss: host ? host.miss : 0,
       prompt: host ? host.prompt : 0,
       rate: host && host.prompt ? host.cached / host.prompt : 0,
+      // 2026-11-27：host 为 null 表示 drift 时刻附近没有可用 session，代价不可归因。
+      costAttributable: !!host,
       source: 'drift',
       chatKey: d.chatKey,
       before: previewAt(beforeText, dOff),
@@ -402,9 +428,12 @@ export function attributionText(attr, { maxBreaks = 8 } = {}) {
       const who = b.module || '未识别来源';
       const how = { changed: '段内容变化', added: '新增段', removed: '删除段' }[b.change] || b.change;
       const from = b.source === 'drift' ? '按调用指纹' : '会话间对比';
+      const costText = b.costAttributable === false
+        ? '  代价不可归因（该时刻附近无会话存档，未抄用无关 session 的数字）'
+        : `  本轮 miss ${b.miss.toLocaleString()} tok`;
       lines.push(`  ${t}  「${(b.titles || [b.title]).join('、')}」← ${who}（${how}，${from}）`
         + `  断点 ${b.atChar}/${b.totalChars} 字符（${(b.ratio * 100).toFixed(0)}%）`
-        + `  本轮 miss ${b.miss.toLocaleString()} tok`);
+        + costText);
       if (b.before || b.after) {
         lines.push(`      改前：${b.before || '（无此段）'}`);
         lines.push(`      改后：${b.after || '（段已删除）'}`);

@@ -38,6 +38,7 @@ const doctorState = {
   error: '',          // 整页级错误（后端不可达等）
   ackMsg: '',         // 忽略/恢复操作的局部反馈（失败时显示一行，不炸整页）
   turns: [],          // 对话历史 [{ role:'user'|'assistant', text, at, model? }]
+  chatDraft: '',      // 对话审查输入框草稿（重绘/重新扫描不丢）
 
   // ── 前缀缓存哨兵（自检页的量表 + 主动分析）──
   //
@@ -199,6 +200,7 @@ const doctorState = {
     pollTimer: null,   // 当前那次轮询的定时器句柄
     polling: false,    // 「有没有一个轮询在跑」——**单实例守卫用这个布尔量，不要用 pollTimer**
     pollInFlight: false, // 上一次 tick 还没跑完（防叠加）
+    pollGen: 0,          // 轮询代际：看门狗强制重启/停轮询时 +1，旧链的迟到回调不再写共享状态
     renderError: '',     // 最近一次页面渲染异常（只记录不杀链，侧栏横幅提示；空=正常）
     watchdogTimer: null, // 看门狗定时器句柄（轮询链停摆自愈，见 startOrdersWatchdog）
     pendingScroll: null, // 重绘前的滚动位置快照（重绘后恢复，见 decideOrdersScroll）
@@ -738,7 +740,7 @@ const DOCTOR_SUBS = [
   { id: 'fix', label: '自动修复', icon: '🛠', hint: '把「对话审查」查出的问题<b>修掉</b>，但有两道人工闸：① 模型只出提案，<b>你批准</b>才动手；② 改完在沙箱里真跑一遍，<b>你看着实跑效果</b>决定通过还是重跑。全程不原地改 —— 改动先进暂存区、过协议闸与五道闸门，落地前必快照、随时可回滚。默认关闭。' },
   { id: 'forge', label: '自创扩展', icon: '⚒️', hint: '用自然语言描述需求，模型起草一个扩展（技能 / 插件）→ 过五道闸门（结构 / 语法 / 危险模式 / 声明-实现 / 环境适配）→ <b>你确认后</b>才安装。生成的代码会真的在本机执行，所以最后一步必须由你点。' },
   { id: 'upgrade', label: '升级扩展', icon: '⬆️', hint: '升级<b>已装</b>的插件 / 技能：从列表选一个让模型按你的想法改，或拖入别人的升级包自动对比"更新了什么"。全程不原地改 —— 改的是暂存区副本，你确认后先备份原版再覆盖，随时可回滚。' },
-  { id: 'bundle', label: '打包 / 接收', icon: '📤', hint: '把<b>本机的扩展与数据</b>勾选打包成一个 zip 发给别人，或接收别人发来的整包：包里<b>不含</b> API Key / QQ 号 / 网关 token / 插件私有存储。接收时扩展先进锻造台过闸、由你<b>一次确认批量安装</b>，数据导入前照旧自动备份、可回滚。' },
+  { id: 'bundle', label: '打包 / 接收', icon: '📤', hint: '把<b>本机的扩展与数据</b>勾选打包成一个 zip 发给别人，或接收别人发来的整包：包里<b>不含</b> API Key / 网关 token / 插件私有存储；会话/印象/提醒中的 QQ 号与昵称等已<b>自动脱敏</b>（身份换成假 ID、昵称掩码），但正文仍可能含你手动写下的姓名/电话，外发前请自行过目。接收时扩展先进锻造台过闸、由你<b>一次确认批量安装</b>，数据导入前照旧自动备份、可回滚。' },
   { id: 'orders', label: '开发工单', icon: '📝', hint: '<b>开发模式</b>：白名单成员发「开发 xxx」→ 该会话自动进入开发模式，之后的聊天直接指挥模型干活（项目内全权限：读写文件、执行命令），回复直接发回群里 —— <b>不需要再来这里确认</b>。发「结束」或「退出开发」回到正常机器人。左侧可回看/插话/删除会话，「模型设置」建议指到强模型。' }
 ];
 
@@ -898,6 +900,17 @@ function doctorHeaderHint(sub) {
 function renderDoctorPage() {
   const box = $('#harness-page');
   if (!box) return;
+
+  // 2026-11-25 修（#21）：非轮询路径的收尾重绘（中止/归档/删除完成、保存模型设置、
+  // 白名单改动等）没有设 pendingScroll —— 重建 DOM 后 scrollTop 归零，对话流跳回顶部
+  // （2026-10-09「跳顶」的残余）。在拆 DOM 之前统一捕获滚动位置；轮询路径已提前设好的
+  // 不覆盖，刚切换会话那次不捕获（交给 decideOrdersScroll 的 switched 分支跟到底）。
+  const oo = doctorState.orders;
+  if (doctorState.sub === 'orders' && oo.pendingScroll == null
+      && oo.lastRenderedSelected === oo.selected) {
+    const snap = readOrdersScroll();
+    if (snap) oo.pendingScroll = snap;
+  }
 
   // 骨架（首次进入、还没有 report 时）
   if (doctorState.loading && !doctorState.report && doctorState.available !== false) {
@@ -1183,7 +1196,7 @@ function renderAttribution() {
   const sigOf = (b) => [
     titlesOf(b).join('、'), b.module || '', b.change || '', b.source || '',
     b.atChar, b.totalChars, b.before || '', b.after || '', b.excerpt || '',
-    b.miss || 0, b.prompt || 0
+    b.miss || 0, b.prompt || 0, b.costAttributable === false ? 'no-cost' : 'cost'
   ].join('|');
   const grouped = new Map();
   a.breaks.slice(-MAX_ATTRIBUTION_BREAKS).forEach((b) => {
@@ -1224,7 +1237,9 @@ function renderAttribution() {
           <span class="sentinel-break-how">${esc(HOW[b.change] || b.change)}</span>
           <span class="sentinel-break-src">${FROM[b.source] || ''}</span>
           <span class="sentinel-break-pos">断点 ${esc(String(b.atChar ?? '?'))}/${esc(String(b.totalChars ?? '?'))}（${(ratio * 100).toFixed(0)}%）</span>
-          <span class="cc-pill cc-error sentinel-break-miss">miss ${miss.toLocaleString()}（${lossPct}%）</span>
+          ${b.costAttributable === false
+            ? '<span class="cc-pill cc-gray sentinel-break-miss" title="该时刻附近无会话存档，代价不可归因">代价不可归因</span>'
+            : `<span class="cc-pill cc-error sentinel-break-miss">miss ${miss.toLocaleString()}（${lossPct}%）</span>`}
         </div>
         ${ba}
       </div>`;
@@ -1626,7 +1641,7 @@ function renderChatModule() {
     <div class="doctor-chat-wrap">
       <div class="doctor-chat-log" id="doctor-chat-log">${renderDoctorTurns()}</div>
       <div class="doctor-chat-input">
-        <textarea id="doctor-q" rows="2" placeholder="描述你遇到的问题 —— 模型会自己去读源码和日志来查证…"></textarea>
+        <textarea id="doctor-q" rows="2" placeholder="描述你遇到的问题 —— 模型会自己去读源码和日志来查证…">${esc(doctorState.chatDraft)}</textarea>
         <button class="btn btn-primary btn-small" id="doctor-send-btn"${doctorState.asking ? ' disabled' : ''}>${doctorState.asking ? '分析中…' : '发送'}</button>
       </div>
     </div>`;
@@ -1655,9 +1670,11 @@ function bindChatEvents(box) {
   $('#doctor-send-btn')?.addEventListener('click', send);
 
   const ta = $('#doctor-q');
+  ta?.addEventListener('input', () => { doctorState.chatDraft = ta.value; });
   ta?.addEventListener('keydown', (e) => {
     // Enter 发送、Shift+Enter 换行（聊天软件的肌肉记忆）
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    // 229 = IME 提交候选词后的尾随 keydown，isComposing 可能已是 false，不能当发送。
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       send();
     }
@@ -2163,7 +2180,10 @@ function bindFixEvents(box) {
         body: JSON.stringify({ skills: { 'self-fix': { fixEnabled: true } } })
       });
       f.available = null;
-      await loadFixStatus();
+      // 2026-11-20 修（P2）：只拉 status 的话左侧仍是空列表（模块关闭时
+      // loadFixList 会把 records 清空），用户开启后看到「还没有修复工单」，
+      // 可盘上其实有历史工单。loadFixList 内部第一句就是 loadFixStatus。
+      await loadFixList({ force: true });
       renderDoctorPage();
     } catch (e) {
       btn.disabled = false;
@@ -2202,6 +2222,9 @@ function bindFixEvents(box) {
 
   $$('[data-fix-open]', box).forEach((el) => {
     el.addEventListener('click', () => {
+      // 动作进行中（批准/应用/验证…）不允许换工单：这些动作全程按一个 fixId 走，
+      // 中途换目标会让"票据/写盘/回读"对不上（2026-11-20 P1）。
+      if (f.busy) return;
       const id = el.getAttribute('data-fix-open');
       if (!id) return;
       f.selected = id;
@@ -2266,20 +2289,28 @@ async function loadFixList({ force = false } = {}) {
 
 async function loadFixDetail(fixId) {
   const f = doctorState.fix;
+  // ⚠️ 2026-11-18 修（P0）：详情请求必须带代际号。
+  //   原来点了 A 再点 B 时，两个请求并发，谁后返回谁覆盖 f.detail —— 而动作
+  //   （批准/落地/回滚/删除）读的是 f.selected。于是面板展示 A 的提案、实际操作的
+  //   却是 B；删除那条更狠：会按 A 的备份状态弹确认，却删掉 B 的审计与快照。
+  const seq = (f.detailSeq || 0) + 1;
+  f.detailSeq = seq;
   try {
     const d = await api(`/api/fix/detail?fixId=${encodeURIComponent(fixId)}`, { timeoutMs: 20000 });
+    if (seq !== f.detailSeq) return;   // 过期响应：用户已经切到别的工单
     f.detail = d;
     // 2026-10-28（审计 M4）：detail 不再回传明文票据，这里也不缓存 ——
     // 票据在点「批准并应用」时由 /api/fix/approve 现签（一次性 + 10 分钟有效）。
     f.proposalToken = '';
   } catch (e) {
+    if (seq !== f.detailSeq) return;
     f.detail = { ok: false, error: e?.message || String(e) };
   }
 }
 
 async function runFixPropose() {
   const f = doctorState.fix;
-  if (f.proposing) return;
+  if (f.proposing || f.busy) return;
   const q = ($('#fix-q')?.value || f.question || '').trim();
   const a = ($('#fix-a')?.value || f.answer || '').trim();
   f.question = q; f.answer = a;
@@ -2288,6 +2319,11 @@ async function runFixPropose() {
   if (!q && !a) { f.error = '至少填「问题」或「诊断结论」'; renderDoctorPage(); return; }
 
   f.proposing = true; f.error = '';
+  // ⚠️ 2026-11-20 复审（P1）：propose 也必须进互斥。它最长跑 140 秒，期间只用
+  //    f.proposing 拦不住"点别的工单 / 批准另一条"——回包后 f.selected 被改成新
+  //    工单，而 detail/后续动作仍按旧 id，正是"面板 A、操作 B"的另一种入口。
+  //    占住 f.busy 后，列表点击与所有动作入口的 if (f.busy) 都会挡住。
+  f.busy = 'propose';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/propose', {
@@ -2309,6 +2345,7 @@ async function runFixPropose() {
     f.error = e?.message || String(e);
   } finally {
     f.proposing = false;
+    f.busy = '';
     renderDoctorPage();
   }
 }
@@ -2317,6 +2354,11 @@ async function runFixPropose() {
 async function runFixApply() {
   const f = doctorState.fix;
   if (f.busy) return;
+  // ⚠️ 2026-11-20 修（P1）：一次"批准并应用"全程只认一个工单。approve 与 apply
+  //    之间隔着网络往返，期间用户点左侧另一条工单会改掉 f.selected ——
+  //    结果票据是按 A 换的，真正写盘却按 B 发（要么报错，要么批错工单）。
+  const fixId = f.selected;
+  if (!fixId) { f.error = '先选一条修复工单'; renderDoctorPage(); return; }
   f.note = $('#fix-note')?.value ?? f.note;
   f.error = '';   // 每次动作开始先清旧错误（错误条"保留至下一次操作"）
   f.busy = 'apply';
@@ -2327,14 +2369,14 @@ async function runFixApply() {
     // 也是审计里能看到的批准时间点。
     const t = await api('/api/fix/approve', {
       method: 'POST',
-      body: JSON.stringify({ fixId: f.selected }),
+      body: JSON.stringify({ fixId }),
       timeoutMs: 20000
     });
     if (!t.ok) { f.error = t.error || '申请批准票据失败'; return; }
     f.proposalToken = t.approvalToken || '';
     const d = await api('/api/fix/apply', {
       method: 'POST',
-      body: JSON.stringify({ fixId: f.selected, approvalToken: f.proposalToken, extraNote: f.note || '' }),
+      body: JSON.stringify({ fixId, approvalToken: f.proposalToken, extraNote: f.note || '' }),
       timeoutMs: 60000
     });
     // ⚠️ 失败必须"就地返回"（2026-10-16 修）：原实现继续走 loadFixList →
@@ -2342,7 +2384,7 @@ async function runFixApply() {
     //    表现为"点了没反应"（同族动作一并按此处理）。
     if (!d.ok) { f.error = d.error || '应用失败'; return; }
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2526,8 +2568,12 @@ async function runFixRework() {
 // 下载 .docx：必须自己 fetch 成 blob —— api() 会把响应当 JSON 解析，二进制会炸。
 async function runFixExport(format) {
   const f = doctorState.fix;
-  if (!f.selected || f.exporting) return;
+  // 2026-11-25 修（#28）：把 exporting 并入 busy 互斥体系 —— 原来导出期间 f.busy 是空的，
+  // 删除（只判 f.busy）与切工单（同样只判 f.busy）可以并发触发：删除先完成则导出报
+  // "接口不存在"，或者下载一份已删除工单的报告。
+  if (!f.selected || f.exporting || f.busy) return;
   f.exporting = true;
+  f.busy = 'export';
   f.error = '';
   renderDoctorPage();
   try {
@@ -2560,6 +2606,7 @@ async function runFixExport(format) {
     f.error = `导出失败：${e?.message || e}`;
   } finally {
     f.exporting = false;
+    f.busy = '';
     renderDoctorPage();
   }
 }
@@ -3283,8 +3330,22 @@ function upgradeBusy() {
 
 function renderUpgradeModule() {
   const u = doctorState.upgrade;
+  // 2026-11-25 修（#19）：超时/连不上控制台 ≠ 插件没启用。照 forge 页 :2732 的判定，
+  // 先分辨 unreachable，别引导用户去启用一个本来就开着的插件。
+  if (doctorState.forge.available === false && doctorState.forge.unreachable) {
+    return `<div class="usage-wrap" style="padding:0">
+      <div class="empty-hint">暂时读不到「扩展锻造台」的状态。</div>
+      <div class="hint" style="margin-top:10px">
+        控制台服务这次没有回应${doctorState.forge.error ? `（${esc(doctorState.forge.error)}）` : ''}。<br />
+        多半是一次超时或正在重启 —— 点下面重试即可，不用去动插件开关。
+      </div>
+      <div style="display:flex;gap:8px;margin-top:12px">
+        <button class="btn btn-small btn-primary" id="upgrade-retry-btn">重新检测</button>
+      </div>
+    </div>`;
+  }
   // 依赖 extension-forge（能力提供方）—— 未启用时给"去哪开"
-  if (doctorState.forge.available === false) {
+  if (doctorState.forge.available === false && !doctorState.forge.unreachable) {
     return `<div class="usage-wrap" style="padding:0">
       <div class="empty-hint">「扩展锻造台」插件当前未启用 —— 升级扩展由它提供能力。</div>
       <div class="hint" style="margin-top:10px">去 <b>扩展 → 已安装 → 插件</b> 找到 <code>extension-forge</code> 并启用它，然后回到这一页。</div>
@@ -3491,6 +3552,12 @@ function renderUpgradeDone() {
 
 /** 升级模块事件绑定。 */
 function bindUpgradeEvents(box) {
+  // 2026-11-25 修（#19）：连不上控制台时的重试（照 bindForgeEvents 的 forge-retry-btn）
+  $('#upgrade-retry-btn')?.addEventListener('click', async () => {
+    doctorState.forge.available = null;
+    await loadForgeStatus();
+    renderDoctorPage();
+  });
   $$('[data-upg-start]', box).forEach((el) => {
     el.addEventListener('click', () => {
       const [kind, dir] = String(el.getAttribute('data-upg-start') || '').split('|');
@@ -3502,7 +3569,7 @@ function bindUpgradeEvents(box) {
   const ta = $('#upgrade-note');
   ta?.addEventListener('input', () => { doctorState.upgrade.note = ta.value; });
   ta?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       runUpgradeChat();
     }
@@ -3648,10 +3715,37 @@ async function runUpgradeZip(file) {
       method: 'POST', body: JSON.stringify({ draftId: imp.draftId }), timeoutMs: 20000
     });
     const pkgId = String(gd?.gate?.manifest?.id || '');
-    const target = u.list.find((it) => it.id === pkgId);
+    // ⚠️ 2026-11-20 复审（P2）：读不出 id 时不能落进"新扩展"建议（包可能不完整）。
+    if (!pkgId) {
+      u.importing = false;
+      u.error = '升级包里读不出 manifest.id —— 包可能不完整或结构不对，换一个完整的发布包再试。';
+      renderDoctorPage();
+      return;
+    }
+    // 列表没加载 / 读取失败时，"没匹配到"并不等于"这是新扩展"。旧逻辑会建议去
+    // 「自创扩展」导入，而那条路径是"同名递增、绝不覆盖"——照做会多一份副本。
+    if (u.listError || !u.list.length) await loadUpgradeList();
+    if (u.listError) {
+      u.importing = false;
+      u.error = `已装扩展列表读取失败（${u.listError}），暂时无法判断这个升级包属于谁 —— 点「刷新」后重试。`;
+      renderDoctorPage();
+      return;
+    }
+    let target = u.list.find((it) => it.id === pkgId);
+    if (!target) {
+      // 列表可能只是旧快照（别处刚装/刚删过扩展）：补拉一次再下结论。
+      await loadUpgradeList();
+      if (u.listError) {
+        u.importing = false;
+        u.error = `已装扩展列表读取失败（${u.listError}），暂时无法判断这个升级包属于谁 —— 点「刷新」后重试。`;
+        renderDoctorPage();
+        return;
+      }
+      target = u.list.find((it) => it.id === pkgId);
+    }
     if (!target) {
       u.importing = false;
-      u.error = `升级包的 id 是「${pkgId || '（读不出）'}」，但没有匹配的已装扩展 —— 这是新扩展？去「自创扩展」页用导入安装。`;
+      u.error = `升级包的 id 是「${pkgId}」，但没有匹配的已装扩展 —— 这是新扩展？去「自创扩展」页用导入安装。`;
       renderDoctorPage();
       return;
     }
@@ -3718,6 +3812,10 @@ async function runUpgradeInstall() {
 async function runUpgradeDiscard() {
   const u = doctorState.upgrade;
   if (upgradeBusy() || !u.draft) return;
+  // 2026-11-25 修（#20）：照 discardForgeDraft 的 discarding 守卫 —— 按钮自身没有 busy，
+  // 连点两下会并发两个 POST discard；第二个多半 404/409，把"失败"盖到已成功的状态上。
+  if (u.discarding) return;
+  u.discarding = true;
   try {
     await api('/api/forge/discard', {
       method: 'POST', body: JSON.stringify({ draftId: u.draft.draftId }), timeoutMs: 15000
@@ -3729,6 +3827,8 @@ async function runUpgradeDiscard() {
     u.error = `放弃升级失败：${e?.message || e}`;
     renderDoctorPage();
     return;
+  } finally {
+    u.discarding = false;
   }
   Object.assign(u, { draft: null, result: null, note: '', installConfirm: false, error: '' });
   renderDoctorPage();
@@ -3801,7 +3901,7 @@ function bindForgeEvents(box) {
     else f2.requirement = ta.value;
   });
   ta?.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
       runForgeDraft();
     }
@@ -4018,6 +4118,13 @@ async function runForgeDraft() {
   } catch (e) {
     f.drafting = false; f.revising = false;
     f.error = e?.message || '起草请求失败';
+    // 2026-11-25 修（#6）：「继续修改」请求失败（断网/超时/500）时，上面预清的
+    // gate/files/trace 不会恢复 —— 闸门清单、代码、继续修改入口全消失，重试按钮
+    // 也因 files=[] 不出现。把改前的闸门装回去，并从磁盘重读草稿文件。
+    if (revise) {
+      f.gate = prevGate;
+      await refreshForgeFiles();
+    }
   }
   renderDoctorPage();
 }
@@ -4099,6 +4206,10 @@ async function discardForgeDraft(draftId) {
     renderDoctorPage();
     return;
   }
+  // 2026-11-18 修（P2）：丢弃自己没有 busy 标志，连点两下会发两个 DELETE；
+  // 第二个多半 404/409，把"丢弃失败"盖到界面上，而草稿其实已经删了。
+  if (f.discarding === draftId) return;
+  f.discarding = draftId;
   let discardError = null;
   try {
     await api('/api/forge/discard', {
@@ -4108,6 +4219,8 @@ async function discardForgeDraft(draftId) {
     // 2026-10-28：原来是空 catch —— 撞上 409（另一个窗口正在改这份草稿）时
     // 用户得不到任何提示，只觉得"点了丢弃，草稿还在，是软件的 bug"。
     discardError = e;
+  } finally {
+    if (f.discarding === draftId) f.discarding = null;
   }
   // 只有**确实删掉了**才清界面状态；失败时保住 draftId，否则"草稿又出来了"更让人困惑
   if (!discardError && f.draftId === draftId) resetForgeDraftState(f);
@@ -4209,6 +4322,11 @@ async function runForgeAdapt(noteOverride = null) {
   // noteOverride 给"自动开始的适配"用（市场安装后直接开跑，没有输入框可读）。
   const note = (noteOverride ?? ($('#forge-adapt-note')?.value || '')).trim().slice(0, 1000);
   f.adapting = true; f.error = ''; f.diff = null;
+  // ⚠️ 2026-11-20 修（P1）：适配会引入新能力，闸门的"需确认"项可能变多。
+  //    上一轮的「我已知悉 N 项…」勾选不能继续生效 —— 否则勾过 1 项之后适配出
+  //    3 项，安装按钮仍然可点，等于绕过了新一轮的人工确认。其它入口
+  //    （新建/打开/导入/升级）都会复位，唯独适配漏了。
+  f.allowConfirm = false;
   // 进度条起点：后端第一条事件到达前（读包 + 过闸门那几秒）也要有东西可看。
   // step=-1 表示"还没进第一步"，进度条走 0%，秒表已经开始走。
   f.prog = { phase: 'start', step: -1, percent: 0, round: 0, changed: 0, label: '正在把草稿交给后端…' };
@@ -4489,6 +4607,11 @@ async function runProjectScan() {
     if (d.ok && d.result) {
       doctorState.project = d.result;
       doctorState.projectRule = '';
+      // 2026-11-23 修（P2）：新扫描后旧 triage 的统计/筛选/逐条结论都过期了。
+      //   badge 按 file:line:ruleId 匹配新样本，代码一动就会张冠李戴；筛选还会
+      //   把新候选整片隐去。重扫即视为“尚未让模型审过”。
+      doctorState.triage = null;
+      doctorState.triageFilter = '';
     } else {
       doctorState.project = null;
       doctorState.turns.push({ role: 'assistant', text: `⚠️ 项目扫描失败：${d.error || '未知原因'}` });
@@ -4507,8 +4630,16 @@ async function runProjectScan() {
 /** 只重绘对话区（追加一轮问答时不重建整页，避免输入框失焦 / 滚动跳动）。 */
 function repaintDoctorChat() {
   const log = $('#doctor-chat-log');
-  if (log) log.innerHTML = renderDoctorTurns();
-  scrollDoctorChatToBottom();
+  if (log) {
+    log.innerHTML = renderDoctorTurns();
+    scrollDoctorChatToBottom();
+    return;
+  }
+  // 自检系统页没有对话区：这里原本是 no-op，扫描/审阅失败写入 turns 后
+  // 用户看不到任何反馈（R13 P2）。用可见提示兜底最新一条 assistant 文本。
+  const last = [...(doctorState.turns || [])].reverse()
+    .find((t) => t?.role === 'assistant' && t.text);
+  if (last && typeof qaAlert === 'function') qaAlert(String(last.text).slice(0, 500));
 }
 
 // ── 模型设置弹窗 ──────────────────────────────────────────────────────────
@@ -4637,6 +4768,9 @@ async function openDoctorModelDialog() {
       const apiKey = await resolveKey();
       if (apiKey) body.apiKey = apiKey;
       const r = await api('/api/providers/fetch-models', { method: 'POST', body: JSON.stringify(body), timeoutMs: 20000 });
+      // 拉取可能等 20 秒，期间用户可能已经关掉这个弹窗：此时不能再弹「选择模型」
+      // （会凭空冒出一张弹窗，选中后写进已卸载的输入框）。2026-11-20 P2。
+      if (!overlay.isConnected) return;
       const models = r.models || [];
       if (!models.length) { showResult('端点没有返回任何模型。'); return; }
       showResult(`拉到 ${models.length} 个模型 —— 在弹窗里点一个即可填入。`);
@@ -4690,14 +4824,26 @@ async function openDoctorModelDialog() {
   // 显示明文：仅在用户点眼睛时向带来源校验的端点取一次，取到后切回按钮可再次隐藏
   let plainShown = false;
   let plainKey = null;
+  // 用户自己输入的新 Key：点“显示”时只切明文，绝不能拿服务端旧值覆盖。
+  let plainTyped = false;
   $f('#dc-eye').addEventListener('click', async () => {
     const input = $f('#dc-apikey');
     const btn = $f('#dc-eye');
     if (plainShown) {
-      input.value = '';
+      if (!plainTyped) input.value = '';
       input.type = 'password';
       btn.textContent = '显示';
       plainShown = false;
+      plainTyped = false;
+      return;
+    }
+    const typed = String(input.value || '');
+    if (typed && typed !== '******') {
+      input.type = 'text';
+      btn.textContent = '隐藏';
+      plainShown = true;
+      plainTyped = true;
+      showErr('');
       return;
     }
     try {
@@ -4710,6 +4856,7 @@ async function openDoctorModelDialog() {
       input.type = 'text';
       btn.textContent = '隐藏';
       plainShown = true;
+      plainTyped = false;
       showErr('');
     } catch (e) {
       showErr(`读取明文密钥失败：${e?.message || e}`);
@@ -4717,7 +4864,7 @@ async function openDoctorModelDialog() {
   });
 
   // 用户手动改过输入框后，眼睛的"显示原值"语义就失效了
-  $f('#dc-apikey').addEventListener('input', () => { plainShown = false; plainKey = null; });
+  $f('#dc-apikey').addEventListener('input', () => { plainShown = false; plainKey = null; plainTyped = false; });
 
   $f('.doctor-cfg-cancel').addEventListener('click', () => closeModelModal(overlay));
   $f('.doctor-cfg-save').addEventListener('click', async () => {
@@ -4894,12 +5041,22 @@ async function ackIssue(key, action = 'ignore') {
 async function loadHarnessPage({ quiet = false, force = false } = {}) {
   const box = $('#harness-page');
   if (!box) return;
+  // 2026-11-25 修（#27）：并发代次号（仿 loadFixDetail 的 detailSeq）。
+  // 重扫（force，最长 60s）在跑时，ackIssue 的 quiet 刷新 / 切页触发的 GET 会先返回；
+  // 原实现先返回者的 finally 就把 running 清成 false（按钮提前解锁），晚到的
+  // 5 分钟缓存 GET 又把旧 report 盖回（结果回退）。这里让过期代次无权写状态/清标志，
+  // 且 running 只由设置它的那次 force 自己清。
+  const seq = (doctorState.harnessSeq || 0) + 1;
+  const takesOver = force || !doctorState.running;   // 重扫在跑时，quiet 只是旁支，不夺权威
+  if (takesOver) doctorState.harnessSeq = seq;
+  const stale = () => seq !== doctorState.harnessSeq;
   // 已经渲染过正式内容且是 quiet 轮询：不动 DOM，只静默刷新数据
   const hasContent = !!box.querySelector('.doctor-report, .doctor-chat-wrap');
 
   if (force) {
     // 强制重扫最长要等 60s；先把按钮切成"扫描中…"并禁用，
     // 否则用户点了按钮后界面毫无反馈，只会以为点空了而反复点。
+    doctorState.harnessRunSeq = seq;
     doctorState.running = true;
     renderDoctorPage();
   } else if (!quiet && !hasContent) {
@@ -4913,6 +5070,7 @@ async function loadHarnessPage({ quiet = false, force = false } = {}) {
       ? await api(path, { method: 'POST', body: '{}', timeoutMs: 60000 })
       : await api(path, { timeoutMs: 30000 });
 
+    if (stale()) return;   // 过期响应：不准盖写 report / error
     doctorState.error = '';
     doctorState.ackMsg = '';
     doctorState.available = data.available !== false;
@@ -4920,11 +5078,17 @@ async function loadHarnessPage({ quiet = false, force = false } = {}) {
     // 后端明确报错（如执行失败）也展示出来，但不算"后端不可达"
     if (!data.ok && data.error) doctorState.error = data.error;
   } catch (e) {
+    if (stale()) return;
     doctorState.error = e?.message || '体检接口调用失败';
   } finally {
-    doctorState.loading = false;
-    doctorState.running = false;
+    // loading 只由最新代次收尾；running 只由设置它的那次 force 自己清
+    if (!stale()) doctorState.loading = false;
+    if (force && doctorState.harnessRunSeq === seq) {
+      doctorState.running = false;
+      doctorState.harnessRunSeq = 0;
+    }
   }
+  if (stale()) return;   // 旁支 quiet 回包：连重绘也别做，免得盖掉正在跑的界面
   renderDoctorPage();
 
   // 停在「自创扩展」子模块时，顺带拉一次锻造台状态 ——
@@ -4956,6 +5120,7 @@ async function askDoctor() {
 
   doctorState.turns.push({ role: 'user', text: question, at: Date.now() });
   if (ta) ta.value = '';
+  doctorState.chatDraft = '';
   doctorState.asking = true;
   // 占位气泡：告诉用户"在想"，而不是界面卡住。
   // 现在模型会自己去读日志/源码（可能要跑好几轮），所以文案要预先说明"会去看文件"，
@@ -4998,7 +5163,11 @@ async function askDoctor() {
     doctorState.turns.push({ role: 'assistant', text: `⚠️ 请求失败：${e?.message || e}`, at: Date.now() });
   } finally {
     doctorState.asking = false;
-    if (btn) { btn.disabled = false; btn.textContent = '发送'; }
+    // ⚠️ 2026-11-20 修（P1）：btn 是在 await 之前取的。询问期间用户点「重新扫描」
+    //    或切页签再回来，输入区会被整块重建（新按钮按 asking=true 渲染成 disabled）；
+    //    这里改旧节点等于没改，新按钮会永久停在「分析中…」。现取一次。
+    const b2 = $('#doctor-send-btn');
+    if (b2) { b2.disabled = false; b2.textContent = '发送'; }
     repaintDoctorChat();
   }
 }
@@ -5145,7 +5314,13 @@ async function loadDevOrderDetail({ append = false, before = 0 } = {}) {
     const d = await api(`/api/dev/detail?id=${encodeURIComponent(id)}&from=${from}`, { timeoutMs: 15000 });
     if (d.available === false) throw new Error(d.error || '「开发工单」插件未启用');
     if (!d.ok) throw new Error(d.error || '读取失败');
-    if (o.selected !== id) return;   // 期间用户切走了单子
+    // 2026-11-19 修（首轮 P2）：守卫与翻页分支（上方 `o.selected !== id || o.detail !== cur`）
+    // 对齐，补上 detail 代际。原来只查 selected：工单 A 轮询的 append 响应在途时，
+    // 用户切到 B 再切回 A 会把 o.detail 置 null 并触发首次重载；stale append 返回时
+    // selected 已是 A、cur 是捕获的旧对象（nextFrom 未变，游标幂等也拦不住）→
+    // 旧响应用旧 prev 拼增量覆盖刚加载的最新详情（nextFrom 回退 → 记录重复行，
+    // 即历史 P0「重复行/串台」的症状）。首次加载 cur=null、same=false，不受影响。
+    if (o.selected !== id || o.detail !== cur) return;   // 期间切走了单子 / detail 被换代
     // 游标幂等：若期间已有别的请求把 nextFrom 推进了，这次的增量就是**重复的** → 丢掉。
     // （并发的 append 是 2026-10-09「记录里冒出大量重复行」的直接原因。）
     if (append && same && (cur.nextFrom || 0) !== from) return;
@@ -5447,7 +5622,9 @@ function bindOrdersEvents(box) {
   if (input) {
     input.addEventListener('input', () => { o.draft = input.value; });
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey) {
+      // 中文输入法用 Enter 选候选词时不能直接发送：
+      // isComposing=true 是组字中，keyCode=229 是候选提交后的尾随事件，两者都要挡。
+      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) {
         e.preventDefault();
         devOrderSend();
       }
@@ -5536,7 +5713,7 @@ async function openDevModelDialog() {
     head: '开发专用模型',
     body: `
       <div class="doctor-cfg-note">
-        优先级：本页专用 > 自检专用${doc.enabled ? `（当前：<code>${esc(doc.model)}</code>` : '（未启用）'}） > 全局（当前：<code>${esc(g.model || '未配置')}</code>）。
+        优先级：本页专用 > 自检专用${doc.enabled ? `（当前：<code>${esc(doc.model)}</code>）` : '（未启用）'} > 全局（当前：<code>${esc(g.model || '未配置')}</code>）。
         开发模式改文件、跑命令都在用这套模型 —— <b>想提高命中率就把这里指到更强的模型</b>。
       </div>
       <div class="doctor-cfg-note">
@@ -5589,14 +5766,28 @@ async function openDevModelDialog() {
 
   let plainShown = false;
   let plainKey = null;
+  // 2026-11-25 修（#5）：照 dc-eye 的 plainTyped 方案 —— 输入框里已经有内容 = 用户输入的新 Key，
+  // 点「显示」只切明文、绝不能拿服务端旧值覆盖；点「隐藏」也不能无条件清空，
+  // 否则保存后旧 Key 反而生效、新 Key 丢失。
+  let plainTyped = false;
   $f('#dv-eye').addEventListener('click', async () => {
     const input = $f('#dv-apikey');
     const btn = $f('#dv-eye');
     if (plainShown) {
-      input.value = '';
+      if (!plainTyped) input.value = '';
       input.type = 'password';
       btn.textContent = '显示';
       plainShown = false;
+      plainTyped = false;
+      return;
+    }
+    const typed = String(input.value || '');
+    if (typed && typed !== '******') {
+      input.type = 'text';
+      btn.textContent = '隐藏';
+      plainShown = true;
+      plainTyped = true;
+      showErr('');
       return;
     }
     try {
@@ -5609,12 +5800,13 @@ async function openDevModelDialog() {
       input.type = 'text';
       btn.textContent = '隐藏';
       plainShown = true;
+      plainTyped = false;
       showErr('');
     } catch (e) {
       showErr(`读取明文密钥失败：${e?.message || e}`);
     }
   });
-  $f('#dv-apikey').addEventListener('input', () => { plainShown = false; plainKey = null; });
+  $f('#dv-apikey').addEventListener('input', () => { plainShown = false; plainKey = null; plainTyped = false; });
 
   $f('.doctor-cfg-cancel').addEventListener('click', () => closeModelModal(overlay));
   $f('.doctor-cfg-save').addEventListener('click', async () => {
@@ -5847,7 +6039,9 @@ const DEV_POLL_IDLE_MS = 5000;
 
 function stopDevPolling() {
   const o = doctorState.orders;
+  o.pollGen += 1;        // 旧链即便还有在途请求，也不能再续定时器/清在途标志
   o.polling = false;
+  o.pollInFlight = false;
   if (o.pollTimer) { clearTimeout(o.pollTimer); o.pollTimer = null; }
   if (o.watchdogTimer) { clearInterval(o.watchdogTimer); o.watchdogTimer = null; }
 }
@@ -5866,10 +6060,32 @@ function startOrdersWatchdog() {
   if (o.watchdogTimer) return;
   o.watchdogTimer = setInterval(() => {
     if (!o.polling) return;
-    if (o.pollInFlight) return;    // 有在途请求，正常
+    // 2026-11-28 修（审查 P2）：在途请求挂死也要能自愈 —— 原来 pollInFlight 为真
+    // 时直接放过，请求一旦挂死自愈永远不触发。给在途 90 秒宽限（正常请求秒级），
+    // 超时视为挂死（处理见下一条注释）。
+    // 2026-11-29 修（P2）：判挂死后必须**换代际并重启**，不能只把 pollInFlight
+    //   置 false —— 正常情况下一秒一次的 tick 还会排着 pollTimer，旧代码随后
+    //   `if (o.pollTimer) return` 直接走人、代际没变；挂死的请求迟到回来时
+    //   gen 仍然匹配，会拿旧快照覆盖新数据，finally 还会把新请求的在途标志清掉。
+    //   时间判定走 __elapsedWithin：纯减法在时钟回拨后为负、恒判"还活着"。
+    if (o.pollInFlight) {
+      // 11-init 正常先加载；测试桩/异常加载顺序下回退到等价的内联判定。
+      const alive = typeof window.__elapsedWithin === 'function'
+        ? window.__elapsedWithin(o.pollInFlightSince || 0, 90000)
+        : (() => { const d = Date.now() - Number(o.pollInFlightSince || 0); return Number.isFinite(d) && d >= 0 && d < 90000; })();
+      if (alive) return;
+      o.pollGen += 1;
+      o.polling = false;
+      o.pollInFlight = false;
+      if (o.pollTimer) { clearTimeout(o.pollTimer); o.pollTimer = null; }
+      startDevPolling();
+      return;
+    }
     if (o.pollTimer) return;       // 有待跑定时器，正常
     // 链停摆 → 重启（先摘旧定时器，再走正常启动路径）
+    o.pollGen += 1;      // 旧链的请求如果迟到，其 finally 不能再清掉新链的在途标志
     o.polling = false;
+    o.pollInFlight = false;
     if (o.pollTimer) { clearTimeout(o.pollTimer); o.pollTimer = null; }
     startDevPolling();
   }, 20000);
@@ -5893,19 +6109,29 @@ function devOrdersSignature() {
 function startDevPolling() {
   const o = doctorState.orders;
   if (o.polling) return;               // ← 单实例守卫（布尔，不受句柄置空影响）
+  const gen = o.pollGen;               // 本链代际：看门狗/停止会 +1，旧链从此闭嘴
   o.polling = true;
   startOrdersWatchdog();               // ← 看门狗：链停摆自愈（2026-10-15「暴毙」报障的第二道保险）
   let ticks = 0;
   let fails = 0;
   const schedule = (ms) => {
-    if (!o.polling) return;
+    if (!o.polling || gen !== o.pollGen) return;
+    // 2026-11-28 修（审查 P2）：赋新句柄前先清旧 —— 原来只写不清，已 fire 的
+    // 句柄残留在 o.pollTimer，看门狗的"有待跑定时器"判定恒真（死逻辑）。
+    if (o.pollTimer) { clearTimeout(o.pollTimer); }
     o.pollTimer = setTimeout(tick, ms);
   };
   const tick = async () => {
+    // 旧代际的定时器/请求可能迟到：先判代际，别碰新链的句柄与在途标志。
+    if (gen !== o.pollGen) return;
+    // 2026-11-28 修（审查 P2）：tick 已触发 → 句柄不再是"待跑定时器"。不清空的话
+    // 看门狗永远看到"有定时器"，链真正停摆时自愈分支走不到。
+    o.pollTimer = null;
     if (!o.polling) return;
     if (doctorState.sub !== 'orders') { stopDevPolling(); return; }   // 离开子页 → 停
     if (o.pollInFlight) { schedule(DEV_POLL_RUNNING_MS); return; }    // 上一次还没跑完 → 跳过，别叠加
     o.pollInFlight = true;
+    o.pollInFlightSince = Date.now();   // 看门狗的挂死判定用（90 秒宽限）
     let runningId = '';
     let delay = DEV_POLL_RUNNING_MS;
     try {
@@ -5945,6 +6171,7 @@ function startDevPolling() {
       fails += 1;
       delay = Math.min(DEV_POLL_RUNNING_MS * (2 ** Math.min(fails, 5)), 30000);
     } finally {
+      if (gen !== o.pollGen) return;   // 被看门狗判挂死的旧链：不许清标志，也不许续链
       o.pollInFlight = false;
       schedule(delay);   // ← 无论成败，链必续（这就是「自动刷新暴毙」的修复）
     }
@@ -6004,7 +6231,7 @@ async function openDevWhitelistDialog() {
       if (doctorState.sub === 'orders') renderDoctorPage();
     } catch (e) { showErr(`添加失败：${e?.message || e}`); }
   });
-  $f('#devwl-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') $f('#devwl-add').click(); });
+  $f('#devwl-input').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) $f('#devwl-add').click(); });
 
   const snap = doctorState.orders.snapshot;
   if (snap && Array.isArray(snap.whitelist)) {
@@ -6033,7 +6260,9 @@ window.loadDoctorPage = loadHarnessPage;
 
 function bundleBusy() {
   const b = doctorState.bundle;
-  return !!(b.loading || b.exporting || b.inspecting || b.staging || b.installing || b.importingData);
+  // 2026-11-18 修（P1）：漏了 rollingBack —— 回滚进行中（最长 5 分钟）仍允许再次
+  // 回滚 / 安装 / 导入，两个破坏性写操作并发覆盖 data/。
+  return !!(b.loading || b.exporting || b.inspecting || b.staging || b.installing || b.importingData || b.rollingBack);
 }
 
 function fmtBytes(n) {
@@ -6209,6 +6438,19 @@ function renderBundleImport() {
 
   if (!pkg?.ok) return head + (pkg && !pkg.ok ? `<div class="forge-error">⚠️ ${esc(pkg.error || '读取失败')}</div>` : '');
 
+  // 2026-11-29（BACKUP-3）：导出时被体积/数量上限丢掉的文件数写进了包的
+  // bundle.json，后端 inspect 现在原样带回 manifest.truncated。非全零时必须
+  // 醒目告知"这个包不完整"，否则用户导入后以为数据全在、实际少了一块无从查起。
+  const trunc = pkg.manifest?.truncated || {};
+  const truncParts = [];
+  if (Number(trunc.byFileCount) > 0) truncParts.push(`${trunc.byFileCount} 个文件因数量上限`);
+  if (Number(trunc.byTotalBytes) > 0) truncParts.push(`${trunc.byTotalBytes} 个文件因总体积上限`);
+  if (Number(trunc.byLargeFile) > 0) truncParts.push(`${trunc.byLargeFile} 个超大文件`);
+  const truncWarn = truncParts.length
+    ? `<div class="forge-error">⚠️ 这个包<b>不完整</b>：导出时 ${esc(truncParts.join('、'))} 未被打包。`
+      + '导入只会得到包里已有的部分，缺的数据需从原实例重新导出（可分多次/剔除超大文件）。</div>'
+    : '';
+
   const draftsByKey = new Map((b.drafts || []).map((d) => [d.key, d]));
 
   const modRows = (pkg.modules || []).map((m) => {
@@ -6271,17 +6513,37 @@ function renderBundleImport() {
       </div>
     </div>` : '';
 
-  const dataRes = b.dataResult ? `
+  const dataRes = (() => {
+    const r = b.dataResult;
+    if (!r) return '';
+    const msgs = Array.isArray(r.messages) ? r.messages : [];
+    const msgFailed = msgs.filter((m) => m.ok === false);
+    const statsFailed = Object.entries(r.stats || {}).filter(([, v]) => v && v.ok === false);
+    const mem = r.memory;
+    const lines = [];
+    if (msgs.length) lines.push(`会话存档：成功 ${msgs.length - msgFailed.length} / ${msgs.length}`);
+    if (msgFailed.length) {
+      lines.push(`失败 ${msgFailed.length} 个：${msgFailed.slice(0, 6)
+        .map((m) => `${esc(m.chatKey)}（${esc(m.error || '未知原因')}）`).join('、')}${msgFailed.length > 6 ? '……' : ''}`);
+    }
+    if (mem) lines.push(`群友印象：新增 ${Number(mem.added) || 0} 条${mem.ok === false ? `（失败：${esc(mem.error || '写入失败')}）` : ''}`);
+    if (statsFailed.length) {
+      lines.push(`统计写入失败：${statsFailed.map(([k, v]) => `${esc(k)}（${esc(v.error || '未知原因')}）`).join('、')}`);
+    }
+    const ok = r.ok !== false;
+    return `
     <div class="forge-summary">
-      <div class="fs-title">✅ 数据已导入</div>
+      <div class="fs-title">${ok ? '✅ 数据已导入' : '⚠️ 数据导入部分失败'}</div>
       <div class="fs-body">
-        备份：<code>${esc(b.dataResult.backupDir || b.dataResult.backup || '')}</code><br />
-        ${esc((b.dataResult.summary || b.dataResult.note || '') + '')}
-        <span class="forge-hint">可在下方「导入备份」里一键回滚。</span>
+        ${r.backupDir || r.backup ? `备份：<code>${esc(r.backupDir || r.backup)}</code><br />` : ''}
+        ${lines.length ? lines.join('<br />') : esc(r.summary || r.note || '')}
+        ${r.backupId ? '<span class="forge-hint">可在下方「导入备份」里一键回滚。</span>' : ''}
       </div>
-    </div>` : '';
+    </div>`;
+  })();
 
   return `${head}
+    ${truncWarn}
     <div class="forge-input">${metaHtml}</div>
 
     <div class="forge-input" style="margin-bottom:10px">
@@ -6505,6 +6767,8 @@ async function runBundleImportData() {
   })) return;
 
   b.importingData = true; b.error = '';
+  // 失败时不能继续显示上一次的“✅ 数据已导入”（P2）
+  b.dataResult = null;
   renderDoctorPage();
   try {
     const d = await api('/api/bundle/import-data', {
@@ -6519,9 +6783,15 @@ async function runBundleImportData() {
       }),
       timeoutMs: 300000
     });
-    b.dataResult = d.ok ? d : null;
-    if (!d.ok) b.error = d.error || '导入失败';
+    // 成功与部分失败都保留完整报告；渲染层按报告里的 ok 决定标题
+    b.dataResult = d;
+    if (!d.ok) b.error = d.error || '导入部分失败';
   } catch (e) {
+    // api() 对非 2xx 会把完整报告挂在 e.data 上（见 00-core.js）
+    const report = e?.data;
+    if (report && typeof report === 'object' && (report.messages || report.stats || report.memory || report.backupId)) {
+      b.dataResult = report;
+    }
     b.error = e?.message || '导入请求失败';
   }
   b.importingData = false;

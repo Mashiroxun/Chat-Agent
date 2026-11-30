@@ -19,7 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { withinWindow } from '../../elapsed.js';
+import { withinWindow, expiredSince } from '../../elapsed.js';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR } from '../../config.js';
 import { runTurn, trimMessagesToBudget, isCtxNote, CTX_NOTE_PREFIX } from './executor.js';
@@ -91,7 +91,20 @@ function load() {
       }));
     }
     state = s;
-  } catch {
+  } catch (e) {
+    // 2026-11-24 修（P3）：解析失败必须留痕并把坏文件改名备份，
+    //   否则随后任意 save() 会用空 state 原子覆盖它，白名单/工单/用量静默全丢。
+    try {
+      const bad = `${statePath}.corrupt-${Date.now()}`;
+      // 2026-11-25 修（第六轮）：文件不存在（ENOENT，首次启动）也进 catch，原日志
+      //   恒称「已备份为 corrupt-…」，误导排查。按实际发生的事分文案。
+      if (fs.existsSync(statePath)) {
+        fs.renameSync(statePath, bad);
+        log(`⚠️ 状态文件无法解析，已备份为 ${path.basename(bad)}，本次以空状态启动（${e?.message || e}）`);
+      } else {
+        log(`⚠️ 状态文件读取失败（${e?.message || e}），本次以空状态启动`);
+      }
+    } catch { log('⚠️ 状态文件无法解析且无法备份，本次以空状态启动'); }
     state = emptyState();
   }
 }
@@ -570,7 +583,7 @@ function handleIncoming({ chatKey, senderId, senderName, text, mid, send }) {
   }
   routeCache.set(cacheKey, { handled, at: Date.now() });
   if (routeCache.size > 400) {
-    for (const [k, v] of routeCache) { if (Date.now() - v.at > ROUTE_CACHE_MS) routeCache.delete(k); }
+    for (const [k, v] of routeCache) { if (expiredSince(v.at, ROUTE_CACHE_MS)) routeCache.delete(k); }
   }
   return handled;
 }
@@ -637,7 +650,12 @@ function readTranscriptWindow(file, cursor = 0) {
 
   const consumed = raw.length ? Buffer.byteLength(`${raw.join('\n')}\n`, 'utf8') : 0;
   const nextFrom = tail ? size - Buffer.byteLength(pendingTail, 'utf8') : base + consumed;
-  const from = droppedHead > 0
+  // 2026-11-25 修（BUG-5）：droppedHead 的语义是"尾部窗口里让给更早的行数"，
+  // 只对 tail 分支（raw = all.slice(-N)）成立。增量分支取的是最前面 N 行
+  // （raw = all.slice(0, N)），从 base 起算，根本没丢头部；旧写法在窗口超过
+  // 400 行时会把 from 算成第 droppedHead+1 行的偏移，"载入更早"回传这个
+  // before 就会跳过返回批次的第一条。增量分支的 from 恒为 base。
+  const from = tail && droppedHead > 0
     ? base + Buffer.byteLength(`${all.slice(0, droppedHead).join('\n')}\n`, 'utf8')
     : base;
 
@@ -815,7 +833,18 @@ export const providers = {
     if (!s) return { ok: false, error: '会话不存在' };
     const t = stripDecorations(text).slice(0, MAX_REQUIREMENT_LEN);
     if (!t) return { ok: false, error: '消息为空' };
-    if (s.status === 'closed') s.status = 'active';   // 归档会话再发 = 重新激活
+    // 2026-11-24 修（P3）：归档会话再发=重新激活时，必须像 reopenSession 那样
+    //   把同 chatKey 的其它 active 工单先关掉，否则同一 QQ 群出现两个 active，
+    //   消息按创建序进错工单。
+    if (s.status === 'closed') {
+      for (const x of state.sessions) {
+        if (x.id !== s.id && x.chatKey && x.chatKey === s.chatKey && x.status === 'active') {
+          x.status = 'closed';
+          appendTranscript(x.id, { kind: 'closed', at: Date.now() });
+        }
+      }
+      s.status = 'active';
+    }
     s.updatedAt = Date.now();
     save();
     queueTurn(s, t, '本机');
@@ -878,7 +907,10 @@ export const providers = {
     if (running === s.id) return { ok: false, error: '正在开发中，等这一轮跑完再删' };
     state.sessions = state.sessions.filter((x) => x.id !== s.id);
     save();
-    for (const f of [transcriptPathFor(s.id), historyPathFor(s.id)]) {
+    // 2026-11-18 修（P2）：`ctx/<id>.json` 里是整轮对话（含工具输出），原来删除时漏了 ——
+    // 用户以为"删了就没了"，实际完整上下文永久留在 plugin-data/dev-orders/ctx/ 下。
+    const victims = [transcriptPathFor(s.id), historyPathFor(s.id), ctxPathFor(s.id)];
+    for (const f of victims) {
       try { fs.rmSync(f, { force: true }); } catch { /* ignore */ }
     }
     log(`已删除会话 ${s.id}（记录与开发记录已清；沙箱产出文件保留）`);

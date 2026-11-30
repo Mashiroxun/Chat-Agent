@@ -31,6 +31,9 @@ const TTL_MS = 7 * 24 * 60 * 60 * 1000;             // 缓存 7 天（头像改�
 const NEG_TTL_MS = 10 * 60 * 1000;                  // 拉取失败的负缓存：10 分钟内不重试
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;           // 过期清理节流
 const TMP_MAX_AGE_MS = 60 * 60 * 1000;              // 原子写残留的临时文件，超过 1 小时清掉
+// 2026-11-18 修（P2）：总量闸。原来只有 TTL，缓存规模的上界是"历史出现过的成员数 ×
+// 4 个尺寸档"，与实际活跃度无关（5000 人的号 ≈ 2 万文件）。头像可再生，攒到上限就淘汰最旧的。
+const MAX_TOTAL_BYTES = 256 * 1024 * 1024;
 // 负缓存 Map 的容量上限（E8，2026-11-12 审查）：`negative` 是纯内存 Map，
 // 每个拉取失败的头像留一条，从来没有过期清理。大群/长跑场景下群成员数 × 尺寸档位
 // 可以堆到几千条 —— 单条不大，但这是"只增不减"的结构，且没有任何上限兜底。
@@ -106,6 +109,7 @@ function prune() {
   lastPrune = now;
   pruneNegative(now);
   try {
+    const live = [];
     for (const f of fs.readdirSync(dir())) {
       const p = path.join(dir(), f);
       if (f.endsWith('.tmp')) {
@@ -113,7 +117,22 @@ function prune() {
         continue;
       }
       if (!CACHE_FILE_RE.test(f)) continue;
-      try { if (expiredSinceFile(fs.statSync(p).mtimeMs, TTL_MS, now)) fs.unlinkSync(p); } catch { /* 忽略 */ }
+      try {
+        const st = fs.statSync(p);
+        if (expiredSinceFile(st.mtimeMs, TTL_MS, now)) { fs.unlinkSync(p); continue; }
+        live.push({ p, size: st.size, mtime: st.mtimeMs });
+      } catch { /* 忽略 */ }
+    }
+    // 总量闸（2026-11-18 修）：超限按 mtime 最旧优先淘汰 —— 头像可再生，宁可重拉一次
+    let total = live.reduce((n, e) => n + e.size, 0);
+    if (total > MAX_TOTAL_BYTES) {
+      live.sort((a, b) => a.mtime - b.mtime);
+      let removed = 0;
+      for (const e of live) {
+        if (total <= MAX_TOTAL_BYTES) break;
+        try { fs.unlinkSync(e.p); total -= e.size; removed += 1; } catch { /* 忽略 */ }
+      }
+      if (removed) logger.info('avatar-cache', `超过 ${Math.round(MAX_TOTAL_BYTES / 1024 / 1024)}MB 上限，已淘汰最旧的 ${removed} 张头像`);
     }
   } catch { /* 目录还不存在等，忽略 */ }
 }
@@ -156,13 +175,31 @@ async function downloadOne(qq, size) {
     // 原子落盘：先写完整临时文件再 rename。直接 writeFileSync 到正式路径时，
     // 掉电或被杀会留下半截 .jpg，读缓存又只验长度就吃进去了。
     fs.writeFileSync(tmp, buffer);
-    try {
-      fs.renameSync(tmp, dest);
-    } catch {
-      // Windows 上目标已存在时偶发 EEXIST：删掉旧档再换一次，仍是完整文件换入。
-      dropFile(dest);
-      fs.renameSync(tmp, dest);
+    // r12 修：原来是「rename 失败就 dropFile(dest) 再 rename 一次」。Windows 上
+    // 杀毒/索引器短暂独占目标时第一次 rename 抛 EPERM/EBUSY，若删旧档成功但第二次
+    // rename 再次失败，就留下「旧档没了、新档没上」的破图窗口（与 atomic-write.js
+    // H6 修的同类问题）。改成只做短退避重试，绝不动旧档；全失败则抛给外层清理 tmp、
+    // 记负缓存，旧档原样保留（大不了继续显示上一版头像，不会破图）。
+    const retryCodes = new Set(['EPERM', 'EBUSY', 'EEXIST']);
+    const delays = [0, 10, 30, 60];
+    let lastErr = null;
+    for (let i = 0; i < delays.length; i += 1) {
+      try {
+        fs.renameSync(tmp, dest);
+        lastErr = null;
+        break;
+      } catch (e) {
+        lastErr = e;
+        if (!retryCodes.has(e?.code)) break;
+        if (i < delays.length - 1 && delays[i]) {
+          // 2026-11-28 修（审查 P3）：Atomics.wait 是**同步阻塞事件循环**的退避
+          // （最多 60ms）。downloadOne 本就是 async —— 换成真正的异步 sleep，
+          // 退避期间不挡任何别的消息处理。
+          await new Promise((r) => setTimeout(r, delays[i]));
+        }
+      }
     }
+    if (lastErr) throw lastErr;
     return { buffer, contentType };
   } catch (e) {
     dropFile(tmp);
@@ -189,7 +226,12 @@ export async function getAvatar(qq, size) {
   if (!AVATAR_SIZES.has(s)) return null;
   const key = `${id}|${s}`;
   const hit = readCache(id, s);
-  if (hit) return hit;
+  if (hit) {
+    // 命中路径原来完全不扫盘：缓存规模的上界只由"历史成员数"决定，永远不收敛。
+    // 这里按 1/64 概率顺带触发一次 prune（函数内部有 1 小时节流，成本可忽略）。
+    if (Math.random() < 1 / 64) prune();
+    return hit;
+  }
   // 负缓存期内不再出网（UI 有首字兜底，404 是可接受的答案）
   const negAt = negative.get(key);
   if (negAt && withinWindow(negAt, NEG_TTL_MS)) return null;

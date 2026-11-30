@@ -2,13 +2,15 @@
 // 依赖：config.js（常量）、util.js（detectImageMime）、safe-fetch.js（safeFetchBinary）
 import fs from 'node:fs';
 import path from 'node:path';
+import { withinWindow, expiredSince } from '../../src/elapsed.js';
 import { safeFetchBinary } from '../../src/safe-fetch.js';
 // detectMime：项目的图片类型嗅探（按魔数判断，不看扩展名）。
 // 原社区版从 util.js 取 detectImageMime，本项目该函数位于 image-type.js 且名为 detectMime。
 import { detectMime } from '../../src/image-type.js';
 import {
   TMP_DIR, TMP_MAX_AGE_MS, IMAGE_UA, IMAGE_REFERER,
-  PXIMG_MIRRORS, PXIMG_BAD_TTL_MS, PROXY_DOWN_COOLDOWN_MS, DEDUP_FILE
+  PXIMG_MIRRORS, PXIMG_BAD_TTL_MS, PROXY_DOWN_COOLDOWN_MS, DEDUP_FILE,
+  PXVE_DEFAULT_BASE
 } from './config.js';
 
 // ── 图片完整性校验 ──────────────────────────────────────────────────
@@ -58,7 +60,8 @@ const pximgBad = new Map();
 function pximgIsBad(host) {
   const at = pximgBad.get(host);
   if (at === undefined) return false;
-  if (Date.now() - at > PXIMG_BAD_TTL_MS) { pximgBad.delete(host); return false; }
+  // 2026-11-27：未来时间戳（时钟回拨/备份恢复）按已过期处理，镜像不会被永久拉黑。
+  if (expiredSince(at, PXIMG_BAD_TTL_MS)) { pximgBad.delete(host); return false; }
   return true;
 }
 
@@ -131,17 +134,19 @@ export async function fetchWithProxyFallback(fetcher, url, proxy) {
   if (!proxy) {
     return fetcher(url, undefined);
   }
-  const downUntil = PROXY_DOWN_MAP.get(proxy);
-  if (downUntil && downUntil > Date.now()) {
+  // 2026-11-27：改存“开始时刻”，用 expiredSince 判 60s 窗口。
+  // 旧实现存“截止时刻 + downUntil > now”，时钟回拨后会把代理永久判 down。
+  const downAt = PROXY_DOWN_MAP.get(proxy);
+  if (downAt && !expiredSince(downAt, PROXY_DOWN_COOLDOWN_MS)) {
     return fetcher(url, undefined);
   }
-  if (downUntil !== undefined) PROXY_DOWN_MAP.delete(proxy);
+  if (downAt !== undefined) PROXY_DOWN_MAP.delete(proxy);
   try {
     return await fetcher(url, proxy);
   } catch (error) {
     const msg = String(error?.message ?? error);
     const connFail = /ECONNREFUSED|ECONNRESET|EHOSTUNREACH|代理连接失败|connect/i.test(msg);
-    if (connFail) PROXY_DOWN_MAP.set(proxy, Date.now() + PROXY_DOWN_COOLDOWN_MS);
+    if (connFail) PROXY_DOWN_MAP.set(proxy, Date.now());
     console.warn(`[setu] 代理请求失败，改直连 ${String(url).slice(0, 100)}: ${msg}${connFail ? '（代理疑似未开，60s 内跳过代理直连）' : ''}`);
     return await fetcher(url, undefined);
   }
@@ -196,11 +201,33 @@ export async function downloadImage(url, cfg, opts = {}) {
   const maxBytes = Math.max(1, Math.trunc(Number(cfg.send?.maxImageBytes) || 8 * 1024 * 1024));
   const defaultTimeout = Number(cfg.api?.downloadTimeoutMs) > 0 ? Number(cfg.api.downloadTimeoutMs) : 30000;
   const timeoutMs = opts.timeoutMs > 0 ? Math.trunc(opts.timeoutMs) : defaultTimeout;
-  const pxveOrigin = cfg.booru?.baseUrl ? (() => { try { return new URL(cfg.booru.baseUrl).origin; } catch { return null; } })() : null;
+  // 2026-11-24 修（P2）：与搜索侧（pixivCfg）同源 —— 原先只认显式 cfg.booru.baseUrl，而
+  //   pixivCfg 有默认 baseUrl 且 skill.json 不暴露 booru 键：默认安装下搜索走 PXVE、
+  //   下载侧 /pximg /pid 代理尝试永不生成，镜像直连不通时关键词取图必失败。
+  const pxveOrigin = (() => {
+    const raw = String(cfg.booru?.baseUrl || PXVE_DEFAULT_BASE).trim();
+    if (!raw) return null;
+    try { return new URL(raw).origin; } catch { return null; }
+  })();
+  // 2026-11-24 修（P2）：下载预算 60s，跨尝试共享 —— plugin-loader 套的护栏是 120s，
+  //   原先无预算时非代理尝试 5×30s、PXVE 尝试再加独立退避，最坏 4~8 分钟：护栏先到，
+  //   模型收到"工具执行超时"，后台照常发图（孤儿消息）并连锁触发技能熔断。
+  const deadline = Date.now() + 60000;
+  // 2026-11-25 修（历轮暂缓项复核）：关键词路径下额外受 setu.js 从搜索起点起算的
+  //   100s 总预算约束（取单图 60s 与剩余总预算的较早者）；预算耗尽时循环立即退出，
+  //   不再让搜索+下载叠加突破 120s 工具护栏。随机池路径没有 _setuDeadline，保持 60s。
+  //   保留上面的原 60s 表达式作为默认预算，只在有共享预算时追加一个判据。
+  const sharedDeadline = Number(cfg._setuDeadline) > 0 ? Number(cfg._setuDeadline) : 0;
+  const outOfBudget = (extraMs = 0) => Date.now() + extraMs >= deadline
+    || (sharedDeadline > 0 && Date.now() + extraMs >= sharedDeadline);
   let buffer;
   const attempts = pximgAttempts(url, opts.proxy, pxveOrigin);
   console.log(`[setu] downloadImage 开始: url=${String(url).slice(0, 80)} | attempts=${attempts.length} | pxveOrigin=${pxveOrigin}`);
   for (let ai = 0; ai < attempts.length; ai++) {
+    if (outOfBudget()) {
+      console.warn(`[setu] 下载预算（60s）用尽，停止剩余 ${attempts.length - ai} 条尝试`);
+      break;
+    }
     const attempt = attempts[ai];
     console.log(`[setu] attempt[${ai}]: url=${String(attempt.url).slice(0, 100)} | proxy=${attempt.proxy ? '有' : '无'}`);
     try {
@@ -219,6 +246,10 @@ export async function downloadImage(url, cfg, opts = {}) {
           } catch (e) {
             const msg = String(e?.message ?? e);
             if (/429|403|503/.test(msg)) {
+              // 2026-11-24 修（P2）：重试预算跨尝试共享且有截止时间（见 downloadImage 顶部
+              //   deadline 注释）—— 预算用尽就收工，不再独立退避轰击限速端点。
+              if (ri + 1 >= backoffs.length || Date.now() + backoffs[ri] >= deadline
+                  || (sharedDeadline > 0 && Date.now() + backoffs[ri] >= sharedDeadline)) break;
               console.warn(`[setu] PXVE 图片代理返回 HTTP ${msg.match(/\d{3}/)?.[0] || '?'}，${backoffs[ri]/1000}s 后重试 (${ri+1}/${backoffs.length})`);
               await sleep(backoffs[ri]);
             } else throw e;
@@ -234,8 +265,18 @@ export async function downloadImage(url, cfg, opts = {}) {
       console.warn(`[setu] 图片不完整（下载中断） ${String(attempt.url).slice(0, 120)}: ${buffer?.length ?? 0} bytes`);
       buffer = null;
     } catch (error) {
+      const msg = String(error?.message ?? error);
+      // 2026-11-24 修（P2）：超限截断是"图太大"不是镜像故障，不记坏镜像 ——
+      //   preferQuality 默认按分辨率降序，一张超过 maxImageBytes 的大原图会让
+      //   safeFetchBinary 抛"超过读取上限"，原先照样 markPximgMiss：一次请求就把
+      //   全部镜像＋源站记坏 30 分钟，之后只剩限速 PXVE 或直连。镜像服务的是同一张
+      //   图，换镜像也不会变小：直接放弃整图。
+      if (/超过读取上限|已截断/.test(msg)) {
+        console.warn(`[setu] 图片超过本地大小上限，放弃本次下载（不记坏镜像）: ${String(attempt.url).slice(0, 120)}`);
+        break;
+      }
       markPximgMiss(attempt.url);
-      console.warn(`[setu] 图片下载失败 ${String(attempt.url).slice(0, 120)}: ${error?.message ?? error}`);
+      console.warn(`[setu] 图片下载失败 ${String(attempt.url).slice(0, 120)}: ${msg}`);
     }
   }
   if (!buffer || !buffer.length) return null;
@@ -285,7 +326,8 @@ export class SetuSource {
 
   cooldownActive(send) {
     const ms = Math.max(0, Number(send?.cooldownMs) || 0);
-    return ms > 0 && Date.now() - this.lastSendAt < ms;
+    // 2026-11-27：未来 lastSendAt 不再把冷却永久锁死。
+    return ms > 0 && withinWindow(this.lastSendAt, ms);
   }
 
   /**
@@ -298,8 +340,9 @@ export class SetuSource {
     const ms = Math.max(0, Number(send?.cooldownMs) || 0);
     const now = Date.now();
     if (ms > 0) {
-      if (now - this.lastSendAt < ms) return false;
-      if (this.inFlightSince && now - this.inFlightSince < ms) return false;
+      // 2026-11-27：两处都用 withinWindow，未来时间戳不会把发图永久占住。
+      if (withinWindow(this.lastSendAt, ms)) return false;
+      if (this.inFlightSince && withinWindow(this.inFlightSince, ms)) return false;
     }
     if (!this.inFlightSince) this.inFlightSince = now;
     return true;

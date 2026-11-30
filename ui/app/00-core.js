@@ -8,6 +8,24 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
+/**
+ * 取第一个"用户可见字符"做头像首字。
+ * `String(x).slice(0,1)` 会把 emoji（占 2 个 UTF-16 单元）劈成半个代理对，
+ * esc() 又不会修复它 —— 昵称以 emoji 开头的群友，头像位就是一个 `�`。
+ */
+function firstGrapheme(str, fallback = '') {
+  const s = String(str ?? '').trim();
+  if (!s) return fallback;
+  return Array.from(s)[0] || fallback;
+}
+
+/** 按"用户可见字符"截断（同上：不要用 slice 切代理对）。 */
+function clipChars(str, n) {
+  const chars = Array.from(String(str ?? ''));
+  const limit = Math.max(0, Number(n) || 0);
+  return chars.length <= limit ? chars.join('') : chars.slice(0, limit).join('');
+}
+
 // ── 活性心跳（R69）─────────────────────────────────────────────────────────
 // 主进程的看门狗（electron/main.js 的 probePage）每 5 秒读一次 window.__qaBeat：
 // 只要它在递增，就说明渲染主线程还在正常跑。
@@ -295,6 +313,9 @@ const state = {
   currentChatKey: null,
   chatMessages: [],
   config: null,
+  // 2026-11-29（E2E BUG-5）：GET /api/config 返回的 X-Config-Rev 世代号。
+  // 保存配置时随请求头回传，服务端据此做多标签页乐观锁（版本不匹配 → 409）。
+  configRev: null,
   personaTemplates: {},
   skills: [],            // 扩展条目状态列表（技能+插件，后端判定，含 kind 与不可用原因）
   skillsReady: false,    // 扩展列表是否已从后端拉回（区分"加载中"与"真的一件都没装"）
@@ -462,7 +483,7 @@ const CONSOLE_MARKER = 'qq-agent-console';
 // Browser/headless users may open the console with ?token=<server.token>.
 // Cache it for this tab, then remove it from the address bar; Electron replaces the marker
 // with its process-private renderer credential in the main-process request interceptor.
-const CONSOLE_AUTH_TOKEN = (() => {
+let CONSOLE_AUTH_TOKEN = (() => {
   try {
     const url = new URL(window.location.href);
     const supplied = url.searchParams.get('token');
@@ -475,6 +496,131 @@ const CONSOLE_AUTH_TOKEN = (() => {
     try { return sessionStorage.getItem('qqa-console-token') || ''; } catch { return ''; }
   } catch { return ''; }
 })();
+
+/**
+ * 给 <img>/<video>/<iframe> 这类**不能带请求头**的资源 URL 补 ?token=。
+ *
+ * 2026-11-23 修（P2）：外部浏览器用 ?token= 打开控制台时，头像/背景/壁纸/插件面板
+ * 的请求不带 x-console-token，全部 401。Electron 有主进程 header 注入，所以只有
+ * 浏览器模式可见。CONSOLE_MARKER 是 Electron 的占位符，不能当真实令牌发出去。
+ */
+function withConsoleToken(url) {
+  const token = String(CONSOLE_AUTH_TOKEN || '');
+  if (!token || token === CONSOLE_MARKER) return String(url ?? '');
+  try {
+    const u = new URL(String(url), window.location.href);
+    // 2026-11-28 修（P1）：插件面板 iframe 的 URL 绝不能带控制台令牌 ——
+    //   面板 JS 读一下 location.search 就能拿到它，然后调 /api/api-key 等接口。
+    //   静态面板文件现在允许无令牌读取，面板内的 @data / plugin-tool 请求由
+    //   patchConsoleIframe 单独补头。
+    if (u.pathname.startsWith('/plugin-panel/')) return `${u.pathname}${u.search}${u.hash}`;
+    // 控制台令牌只允许出现在“浏览器无法带请求头”的只读资源上（头像/背景/壁纸）。
+    // 面板与应用同源，能调用本页的全局函数；若这里接受任意 /api，面板就能
+    // parent.withConsoleToken('/api/api-key') 拿到带令牌的 URL。白名单收口。
+    const okPrefixes = ['/api/avatar/', '/api/ui-bg', '/api/wallpaper/file'];
+    if (!okPrefixes.some((p) => u.pathname.startsWith(p))) return `${u.pathname}${u.search}${u.hash}`;
+    u.searchParams.set('token', token);
+    return `${u.pathname}${u.search}${u.hash}`;
+  } catch { return String(url ?? ''); }
+}
+
+/**
+ * 让同源插件面板 iframe 里的 fetch/XHR 自动带上控制台令牌。
+ *
+ * 2026-11-23 修（P2）：外部浏览器没有 Electron 的 webRequest 注入，面板页面里的
+ * 相对 `/api` / `@data` 请求默认 401。iframe 与本页同源，可以在 load 后包一层；
+ * 只在本页确有真实令牌时启用，Electron（CONSOLE_MARKER）不碰。
+ */
+function patchConsoleIframe(frame) {
+  // 2026-11-23 修（P2）：读实时值而非捕获快照。令牌轮换后（setConsoleAuthToken）
+  // 已打开的面板 iframe 不重新 load，旧快照会让面板内 API 全部 401。
+  const getToken = () => String(CONSOLE_AUTH_TOKEN || '');
+  if (!getToken() || getToken() === CONSOLE_MARKER) return;
+  let w = null;
+  try { w = frame?.contentWindow; } catch { return; }
+  if (!w || w.__qqaConsoleTokenPatched) return;
+  try { w.__qqaConsoleTokenPatched = true; } catch { /* 跨源 / 受限文档 */ return; }
+  try {
+    const origFetch = w.fetch;
+    // 2026-11-28 修（P1）：面板只能拿到“够用”的接口 —— 面板静态资源 / @data /
+    //   /api/plugin-tool（有工具白名单）。绝不再给 /api/api-key、/api/config 等
+    //   全量控制台权限，避免任意插件页面窃取主模型 Key 或重置数据。
+    const panelScoped = (raw) => {
+      try {
+        const u = new w.URL(String(raw), w.location.href);
+        if (u.origin !== w.location.origin) return false;
+        return u.pathname.startsWith('/plugin-panel/') || u.pathname === '/api/plugin-tool';
+      } catch { return false; }
+    };
+    if (typeof origFetch === 'function') {
+      w.fetch = function (input, init = {}) {
+        const raw = typeof input === 'string' ? input : String(input?.url ?? '');
+        if (!panelScoped(raw)) return origFetch.call(this, input, init);
+        const headers = new w.Headers(init.headers || {});
+        headers.set('x-console-token', getToken());
+        return origFetch.call(this, input, { ...init, headers });
+      };
+    }
+  } catch { /* fetch 不可写就跳过 */ }
+  try {
+    const XHR = w.XMLHttpRequest;
+    if (XHR?.prototype && !XHR.prototype.__qqaTokenPatched) {
+      XHR.prototype.__qqaTokenPatched = true;
+      const open = XHR.prototype.open;
+      const send = XHR.prototype.send;
+      XHR.prototype.open = function (method, url, ...rest) {
+        try {
+          const u = new w.URL(String(url), w.location.href);
+          this.__qqaPanelScope = u.origin === w.location.origin
+            && (u.pathname.startsWith('/plugin-panel/') || u.pathname === '/api/plugin-tool');
+        } catch { this.__qqaPanelScope = false; }
+        return open.call(this, method, url, ...rest);
+      };
+      XHR.prototype.send = function (...args) {
+        // 只给面板范围内的同源请求带令牌，绝不给第三方站点或全量 /api。
+        if (this.__qqaPanelScope) {
+          try { this.setRequestHeader('x-console-token', getToken()); } catch { /* 已发送/只读 */ }
+        }
+        return send.apply(this, args);
+      };
+    }
+  } catch { /* ignore */ }
+}
+
+/**
+ * 控制台令牌轮换后必须同步本标签页的会话凭据：
+ * 原先 ?token= 已从地址栏擦掉、CONSOLE_AUTH_TOKEN 又是 const，轮换后所有
+ * fetch 仍带旧令牌 → 全部 401，只能手拼 URL 重进（无头/外部浏览器必现）。
+ * 这里同时更新内存常量与 sessionStorage，并重建 SSE（老连接的 URL 里也是旧 token）。
+ *
+ * 2026-11-23 修（P2）：sessionStorage 是**按标签页**隔离的，其它已打开的标签页
+ * 收不到轮换，仍拿旧令牌打 401。用 BroadcastChannel 广播新令牌（不落持久存储），
+ * 收到的一端只更新内存/sessionStorage，不再二次广播。
+ */
+let consoleTokenChannel = null;
+try {
+  if (typeof BroadcastChannel !== 'undefined') consoleTokenChannel = new BroadcastChannel('qqa-console-token');
+} catch { /* 浏览器不支持就退回单标签页行为 */ }
+
+function setConsoleAuthToken(token, { broadcast = true } = {}) {
+  CONSOLE_AUTH_TOKEN = String(token || '');
+  try {
+    if (CONSOLE_AUTH_TOKEN) sessionStorage.setItem('qqa-console-token', CONSOLE_AUTH_TOKEN);
+    else sessionStorage.removeItem('qqa-console-token');
+  } catch { /* 隐私模式下不阻断轮换 */ }
+  try { if (typeof reconnectSSE === 'function') reconnectSSE(); } catch { /* SSE 还没初始化时忽略 */ }
+  if (broadcast) {
+    try { consoleTokenChannel?.postMessage({ token: CONSOLE_AUTH_TOKEN }); } catch { /* ignore */ }
+  }
+}
+
+try {
+  consoleTokenChannel?.addEventListener('message', (event) => {
+    const token = String(event?.data?.token || '');
+    if (!token || token === CONSOLE_AUTH_TOKEN) return;
+    setConsoleAuthToken(token, { broadcast: false });
+  });
+} catch { /* ignore */ }
 
 /* ══════════════════════════════════════════════════════════════
    主题（明/暗/系统/？）
@@ -616,7 +762,7 @@ function applyUiCustom(ui, opts) {
       const fit = String(u.bgFit || 'cover');
       // 暗化不靠 backdrop-filter（软件渲染的帧率杀手），直接叠一层黑纱
       const veil = dim > 0 ? `linear-gradient(rgba(0,0,0,${dim}), rgba(0,0,0,${dim})), ` : '';
-      bgEl.style.backgroundImage = `${veil}url("/api/ui-bg?v=${encodeURIComponent(name)}")`;
+      bgEl.style.backgroundImage = `${veil}url("${withConsoleToken(`/api/ui-bg?v=${encodeURIComponent(name)}`)}")`;
       if (fit === 'repeat') {
         bgEl.style.backgroundSize = 'auto';
         bgEl.style.backgroundRepeat = 'repeat';
@@ -671,6 +817,11 @@ function applyUiCustom(ui, opts) {
       }
     } catch { /* 桥不可用（浏览器/旧壳）就只保留界面内的个性化 */ }
   }
+
+  // 2026-11-25 修（P1）：配置就绪后重算壁纸遮罩。14-wallpaper 的 wpSyncVeil 在
+  //   首帧执行时 state.config 还是 null，旧实现按 100 挂上 data-wp-veil，之后
+  //   没有任何地方重算 → 重启后已选壁纸被整块隐藏，直到打开壁纸页。
+  try { window.wpSyncVeil?.(u); } catch { /* 14 未加载/浏览器预览 */ }
 }
 
 
@@ -723,7 +874,13 @@ document.addEventListener('click', (e) => {
 // R112：渲染端网络自愈看门狗。说明见下面 api() catch 里的注释。
 let __netFailStreak = 0;
 let __netFailAt = 0;
-let __netRecoverAt = 0;
+// 2026-11-19 修（第三轮 P2）：重载节流锚点持久化到 sessionStorage —— 变量在
+// reload 后归零，而 now 是 epoch 毫秒 → `now - 0 > 300000` 恒真，重载后第一次
+// 累积到 4 次失败就立刻再次 reload，5 分钟节流失效；后端持续不通时界面反复
+// 刷新。sessionStorage 跟着页面生命周期（关窗/重启应用即归零），不会永久禁止自愈。
+let __netRecoverAt = (() => {
+  try { return Number(sessionStorage.getItem('qqa-net-recover-at')) || 0; } catch { return 0; }
+})();
 
 // 组C（P2）：整页 reload 会丢掉未保存输入 / 在途保存 / 打开的弹窗。
 // 兜底刷新前做宽泛检查；不硬依赖别的模块私有变量（settingsGuard 仅可选读取）。
@@ -772,7 +929,7 @@ function trySafeNetworkReload() {
         cancelText: '稍后'
       }).then((ok) => {
         if (ok) { __pendingNetReload = false; try { location.reload(); } catch { /* 忽略 */ } }
-      });
+      }).catch(() => { /* 弹窗被销毁等：保留待刷新标志，等下次安全时机再试 */ });
     } else if (typeof qaAlert === 'function') {
       qaAlert('控制台与后端的连接持续失败，需要刷新界面。你似乎还有未保存的内容，请先保存再手动刷新页面。');
     }
@@ -794,6 +951,7 @@ function noteNetworkFailure() {
   // 连续 4 次失败且 5 分钟内没自愈过 → 走一次兜底
   if (__netFailStreak >= 4 && now - __netRecoverAt > 300000) {
     __netRecoverAt = now;
+    try { sessionStorage.setItem('qqa-net-recover-at', String(now)); } catch { /* ignore */ }
     __netFailStreak = 0;
     // 先重建 SSE（轻量，多数情况这一下就好）
     try { if (typeof reconnectSSE === 'function') reconnectSSE(); } catch { /* 忽略 */ }
@@ -833,22 +991,78 @@ async function api(path, options = {}) {
   // {'x-foo':'1'}），console-token 就丢了，请求会被服务端按"无凭据"拒绝，
   // 而现象只是"这个接口一直 401"，很难联想到这里。
   const { keepalive, timeoutMs, headers: extraHeaders, ...rest } = options;
+  // 2026-11-29（E2E BUG-5）：多标签页乐观锁。保存配置（POST /api/config）时自动带上
+  // 最近一次 GET /api/config 记下的世代号 X-Config-Rev；服务端若发现版本已变
+  // （另一个标签页先写了），回 409 + 最新配置，这里统一提示冲突并把最新配置灌回
+  // state.config，避免用旧快照 __replace__ 整体回滚对方的改动。
+  // 在 api() 统一出口做，30+ 个保存入口无需各自改动。
+  const isConfigPath = typeof path === 'string' && path.split('?')[0] === '/api/config';
+  const isConfigPost = isConfigPath && (rest.method || 'GET').toUpperCase() === 'POST';
+  const mergedHeaders = {
+    'content-type': 'application/json',
+    'x-console-token': CONSOLE_AUTH_TOKEN || CONSOLE_MARKER,
+    ...(isConfigPost && state.configRev != null ? { 'x-config-rev': String(state.configRev) } : {}),
+    ...(extraHeaders || {})
+  };
   try {
     const res = await fetch(path, {
-      headers: {
-        'content-type': 'application/json',
-        'x-console-token': CONSOLE_AUTH_TOKEN || CONSOLE_MARKER,
-        ...(extraHeaders || {})
-      },
+      headers: mergedHeaders,
       ...rest,
       ...(keepalive ? { keepalive: true } : {}),
       ...(timeoutMs && !rest.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {})
     });
+    // 记下服务端返回的世代号：GET 用它做下次保存的基线，POST 成功后同步到新版本。
+    if (isConfigPath) {
+      const revHdr = res.headers?.get?.('x-config-rev');
+      if (revHdr != null && /^\d+$/.test(String(revHdr).trim())) state.configRev = Number(revHdr.trim());
+    }
     const data = await res.json().catch(() => ({}));
+    // 2026-11-29（E2E BUG-5）：409 配置冲突 —— 服务端回 {conflict:true, config}。
+    // 灌回最新配置（含世代号），让本标签页立刻与服务端对齐；统一提示并抛带
+    // conflict 标记的错误，调用方 catch 里会显示 e.message（已在后端本地化）。
+    if (res.status === 409 && data && data.conflict === true) {
+      if (data.config && typeof data.config === 'object') state.config = data.config;
+      if (Number.isFinite(data.rev)) state.configRev = data.rev;
+      const now = Date.now();
+      if (now - Number(api._lastConflictHint || 0) > 2000) {
+        api._lastConflictHint = now;
+        try {
+          if (typeof window.qaToast === 'function') window.qaToast(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`, 'warn');
+          else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`);
+        } catch { /* 提示不可用不影响流程 */ }
+      }
+      const err = new Error(data.error || '配置冲突，请刷新后重试');
+      err.status = 409;
+      err.conflict = true;
+      err.data = data;
+      throw err;
+    }
     // 2026-10-20：后端没给 data.error 时，旧代码直接抛 `HTTP 500` —— 用户看到的是
     // 「保存失败：HTTP 500」，既不知道是谁的问题，也不知道下一步干什么。
     // 状态码分档翻译成人话；后端给了 error 就以它为准（src/error-l10n.js 已本地化）。
-    if (!res.ok) throw new Error(data.error || httpStatusText(res.status));
+    if (!res.ok) {
+      // 2026-11-22 修（P2）：把后端报告挂到 error 上再抛。整包导入/回滚部分失败
+      //   返回 HTTP 400 + 完整报告（messages/stats/backupId），旧代码只保留
+      //   `data.error` 一句话，调用方拿不到失败明细，也无法提示如何回滚。
+      const err = new Error(data.error || httpStatusText(res.status));
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    // 2026-11-29（静默失败专项 S2-2）：/api/config 在"内存已生效、磁盘没写成"
+    //   （磁盘满 / 杀软占用 / 本次启动读配置失败）时回 200 + saved:false + warning。
+    //   但 42 个直接 POST 的入口没有一个检查它 —— 界面照样报"已保存"，重启全回退。
+    //   在统一出口兜住：如实告知（30 秒节流，避免持续失败时反复弹），不改调用方流程。
+    if (data && data.saved === false && data.warning) {
+      const now = Date.now();
+      if (now - Number(api._lastUnsavedHint || 0) > 30000) {
+        api._lastUnsavedHint = now;
+        try {
+          if (typeof window.qaToast === 'function') window.qaToast(`⚠️ ${data.warning}`, 'warn');
+          else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.warning}`);
+        } catch { /* 提示不可用不影响保存流程 */ }
+      }
+    }
     return data;
   } catch (e) {
     // R112：网络层失败单独计数。服务端 keep-alive 超时后 Chromium 若复用了那条
@@ -863,7 +1077,11 @@ async function api(path, options = {}) {
       // ⚠️ 这条路径同时覆盖「服务真没起（端口不通）」与 R112 那条
       //    「服务端活着、但渲染端 socket 池卡了（keep-alive 半死 socket）」——
       //    两者前端表现完全一样，所以文案里两种可能都写上，别只说一种。
-      throw new Error('连不上控制台服务（网络层失败：服务可能没起、端口被占、被杀软拦截，或连接被重置）');
+      // R13 二刷 P2：转译后必须留下瞬态标记，否则 apiWithRetry 的英文正则
+      // 永远命中不了这条唯一的网络失败路径，重试保护等于没写。
+      const e2 = new Error('连不上控制台服务（网络层失败：服务可能没起、端口被占、被杀软拦截，或连接被重置）');
+      e2.transient = true;
+      throw e2;
     }
     // AbortSignal.timeout 抛的是 TimeoutError DOMException，message 是英文，
     // 转成用户能看懂的中文（调用方的 catch 直接展示 e.message）
@@ -887,6 +1105,9 @@ function fmtTime(ts) {
 }
 
 function fmtClock(ts) {
+  // 2026-11-28 修（审查 P3）：无空值兜底 —— ts=0/undefined 时输出 epoch 本地时间
+  // "08:00:00"。与同文件 fmtTime 的口径对齐。
+  if (!ts) return '-';
   const d = new Date(ts);
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
@@ -1231,6 +1452,10 @@ function renderBanner() {
       if (resumeReadBtn) resumeReadBtn.addEventListener('click', () => resumePause({ skipBacklog: true }));
       const gotoConnectionBtn = $('#banner-goto-connection-btn');
       if (gotoConnectionBtn) gotoConnectionBtn.addEventListener('click', () => switchTab('connection'));
+      // N(第五轮)：status-stale 横幅上的"重新加载页面"曾无任何监听器，是死按钮。
+      // 复用 trySafeNetworkReload（兼顾未保存内容提示），别用裸 location.reload。
+      const reloadBtn = $('#banner-reload-btn');
+      if (reloadBtn) reloadBtn.addEventListener('click', () => trySafeNetworkReload());
     }
   } else {
     // 藏起来时把签名清空：下次重新显示一定会重建一次，不赌"隐藏期间 DOM 没被动过"。
@@ -1262,6 +1487,13 @@ function switchTab(name) {
   // 防抖窗口的一部分 —— 不 flush 的话这次改动要等 600ms 定时器到点，
   // 期间用户看到的其它页签数据（用量/状态）就是旧配置算出来的。
   if (state.tab === 'settings' && name !== 'settings') flushSettingsSaves();
+  // ⚠️ 2026-11-18 修（P1-2）：离开「工具」页时要停掉开发工单轮询。
+  //   原来只在切换**子页**时停，切到会话/存档/用量等顶层页后 tick 仍判定
+  //   `sub === 'orders'` 而继续跑：空闲 5 秒一次、有工单在跑 1 秒一次，且每次
+  //   都整页重渲染一个不可见的 DOM。
+  if (state.tab === 'harness' && name !== 'harness' && typeof stopDevPolling === 'function') {
+    try { stopDevPolling(); } catch { /* 未初始化时忽略 */ }
+  }
   // 2026-10-22：人设预览浮层是挂在 body 下的全局单例（人设市场页 / 已安装人设页
   // 共用），不再随页面容器一起隐藏 —— 切页时必须主动关掉，否则它会一直盖在新页面上。
   if (typeof closePersonaPreview === 'function') {
@@ -1410,7 +1642,10 @@ function enhanceOneSelect(sel) {
   syncHead(); syncMenu();
 
   const close = () => {
-    if (wrap.classList.contains('open')) anySelOpen = false;
+    // 同一时间最多只有一个下拉展开（head.click 里会先关别的），所以收起任意
+    // 一个都可以直接复位全局标志。旧实现只在 wrap 带 .open 时复位，wrap 被
+    // 重绘销毁时就留下"僵尸真值"，下一次 Esc 会被白白吞掉。
+    anySelOpen = false;
     wrap.classList.remove('open');
     menu.classList.remove('open');
     // ⚠️ 菜单已 portal 到 body 且用 position:fixed 定位。收起动画期间若把
@@ -1572,8 +1807,16 @@ function enhanceOneSelect(sel) {
       if (!e.target.closest('.sel')) closeAll();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') closeAll();
-    });
+      if (e.key !== 'Escape') return;
+      if (!anySelOpen) return;
+      closeAll();
+      // ⚠️ 2026-11-20：收起下拉也算"消费了这次 Esc"。标记后，弹窗（08）与
+      //    全屏页（14）都会读到 defaultPrevented 自行让路 —— 用户在下拉展开时
+      //    按 Esc，只应该收起下拉，不能连弹窗/整页一起关。
+      //    必须是**捕获阶段**：弹窗的 Esc 也挂在捕获，谁先注册谁先跑；本文件
+      //    先加载，捕获监听会排在它们前面，否则照样是"弹窗先关"。
+      e.preventDefault();
+    }, true);
     // ⚠️（2026-10-10 r86）展开态可能是 position:fixed（模态框内），它**不随页面滚动**。
     //    任何滚动/窗口尺寸变化都会让菜单与它的 head 脱位 → 直接收起，比错位更稳。
     //    capture=true：滚动事件不冒泡，必须用捕获阶段才能收到任意滚动容器的滚动。
@@ -1619,6 +1862,9 @@ function startSelectEnhancer() {
             if (n.classList?.contains('sel') && n._selMenu) deadWraps.push(n);
             if (n.querySelectorAll) n.querySelectorAll('.sel').forEach((w) => { if (w._selMenu) deadWraps.push(w); });
             deadWraps.forEach((w) => { if (!w.isConnected) w._selMenu.remove(); });
+            // 菜单随宿主一起没了：标志不能停在"有下拉展开"，否则下一次 Esc 会被
+            // 空转的 closeAll 消费掉（全屏页/弹窗就关不掉了）。
+            if (anySelOpen && !document.querySelector('.sel.open')) anySelOpen = false;
           });
         }, 0);
       }
@@ -1688,4 +1934,40 @@ function startSelectEnhancer() {
   };
 
   document.addEventListener('pointerup', () => setTimeout(check, 0), true);
+})();
+
+/* 2026-11-26：全局快速搜索。
+   Ctrl/Cmd+K、或在非编辑态按 `/` → 聚焦当前页面可见的搜索框。
+   只做焦点转移，不新增查询逻辑；搜索框本身仍由各页负责。
+   输入框/文本域/contenteditable 内不抢键，避免中文输入或快捷键冲突。 */
+(function bindQuickSearch() {
+  const SELECTORS = [
+    '#set-search-input', '#cc-q', '#bp-q', '#chat-q', '#memory-q',
+    '#mk-q-skill', '#mk-q-plugin', '#pm-q', '#dmp-search'
+  ];
+  const visible = () => {
+    // 全屏页开着时优先它自己的搜索（#cc-q 聊天 / #bp-q 会话设置），
+    // 避免 Ctrl+K 把焦点送给遮罩后面的存档/记忆搜索框。
+    const bp = document.getElementById('bigpage');
+    const selectors = (bp && !bp.hidden) ? ['#cc-q', '#bp-q', ...SELECTORS] : SELECTORS;
+    return selectors.map((sel) => document.querySelector(sel))
+      .find((el) => el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+  };
+  document.addEventListener('keydown', (e) => {
+    const key = String(e.key || '').toLowerCase();
+    const ctrlK = (e.ctrlKey || e.metaKey) && !e.shiftKey && key === 'k';
+    const slash = !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === '/';
+    if (!ctrlK && !slash) return;          // 先判键，普通输入不碰 DOM/样式查询
+    if (e.defaultPrevented || e.altKey) return;
+    // 弹窗打开时不把焦点抢到背后的搜索框。
+    try {
+      if (document.querySelector('.model-modal-overlay:not(.closing), .modal-overlay:not(.closing), .qa-modal:not([hidden])')) return;
+    } catch { /* 忽略 */ }
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    const el = visible();
+    if (!el) return;
+    e.preventDefault();
+    try { el.focus(); el.select?.(); } catch { /* 焦点失败不影响页面 */ }
+  }, true);
 })();

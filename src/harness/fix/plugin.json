@@ -15,6 +15,7 @@
     "fix.parse",
     "fix.create",
     "fix.apply",
+    "fix.approve",
     "fix.gate",
     "fix.verify",
     "fix.rerun",

@@ -47,14 +47,30 @@ export class CapabilityRegistry {
     return [...this.providers.keys()];
   }
 
-  /** 移除某个 owner 的所有能力（Skill 卸载时调用）。 */
-  removeOwner(ownerId) {
+  /**
+   * 移除某个 owner 的所有能力（Skill 卸载时调用）。
+   * 2026-11-27 BUGHUNT-V3 BUG-2：覆盖注册（热重载）场景传 keepOrder=true，
+   * 把旧实现置为 null 占位而不删条目 —— 这样随后 provide() 的同 owner
+   * 覆盖会**原地替换**，保持列表中第一提供者的顺序稳定。若直接删除，
+   * 重注册的 provider 会 push 到队尾，静默把"第一提供者"切换成别的插件，
+   * 所有取 [0] 的调用点行为突变。占位在 getCapabilityProviders / isAvailable
+   * 里都会被过滤，不会被调用。
+   */
+  removeOwner(ownerId, { keepOrder = false } = {}) {
     let removed = 0;
     for (const [cap, list] of this.providers) {
-      const next = list.filter((p) => p.ownerId !== ownerId);
-      removed += list.length - next.length;
-      if (next.length) this.providers.set(cap, next);
-      else this.providers.delete(cap);
+      if (keepOrder) {
+        let n = 0;
+        for (const p of list) {
+          if (p.ownerId === ownerId) { p.provider = null; n += 1; }
+        }
+        removed += n;
+      } else {
+        const next = list.filter((p) => p.ownerId !== ownerId);
+        removed += list.length - next.length;
+        if (next.length) this.providers.set(cap, next);
+        else this.providers.delete(cap);
+      }
     }
     return removed;
   }

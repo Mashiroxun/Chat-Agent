@@ -335,6 +335,16 @@
 .sr-sub { font-size: 12px; color: var(--fg-mute); }
 .sr-ver { padding-top: 12px; }
 .sr-ver + .sr-ver { margin-top: 12px; border-top: 1px solid var(--line); }
+/* 2026-11-26：历史版本整体折叠，更新报告默认只留最新版 */
+.sr-history { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line); }
+.sr-history > summary {
+  cursor: pointer; color: var(--fg-mute); font-size: 12px; line-height: 1.6;
+  list-style: none;
+}
+.sr-history > summary::-webkit-details-marker { display: none; }
+.sr-history > summary::before { content: '▸ '; }
+.sr-history[open] > summary::before { content: '▾ '; }
+.sr-history > summary:hover { color: var(--fg); }
 .sr-vh { display: flex; align-items: baseline; gap: 8px; margin-bottom: 5px; }
 .sr-vn { font-size: 14px; font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
 .sr-vd { font-size: 11px; color: var(--fg-mute); font-variant-numeric: tabular-nums; }
@@ -522,6 +532,21 @@
       因此仍然成立（两边一起从 2/12 变成 2/13）。 */
 .bp-mode-chat > #session-list,
 .bp-mode-setup > .bp-left { border-right: 1px solid var(--line-str); }
+/* 2026-11-26：左栏可拖宽。分隔条占掉原来的 12px gap（gap 归零），
+   默认视觉宽度不变；拖动后宽度记在 localStorage，双击复位 286。 */
+.bp-mode-chat.has-cc-splitter { gap: 0; }
+.bp-mode-chat.has-cc-splitter > #session-list { border-right: 0; }
+.cc-splitter {
+  flex: 0 0 12px; align-self: stretch; position: relative;
+  cursor: col-resize; touch-action: none;
+}
+.cc-splitter::after {
+  content: ''; position: absolute; left: 5px; top: 12px; bottom: 12px;
+  width: 1px; border-radius: 1px; background: var(--line-str);
+}
+.cc-splitter:hover::after,
+body.cc-resizing .cc-splitter::after { background: var(--accent); opacity: .65; }
+body.cc-resizing { cursor: col-resize; user-select: none; }
 /* ── r100：两个全屏页左栏统一加宽到 286，竖线落到 x=300 ─────────────────
    用户诉求：三张图的竖线位置不统一，统一成主界面的位置。
 
@@ -611,6 +636,38 @@
    按钮高度由 .field .btn-small（34px，与输入框等高）负责，这里只管排布。 */
 .bp-add-row { display: flex; gap: 8px; align-items: flex-start; }
 .bp-add-row input[type=text] { flex: 1 1 auto; min-width: 0; }
+/* 2026-11-28：添加会话弹窗的群列表改成卡片行（复用 .bp-row / .bp-av），
+   不再用原生 select。列表自己滚动，避免长群名被系统下拉截断。 */
+.bp-add-pick-head {
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 10px;
+  margin: 2px 2px 6px; font-size: 12px; color: var(--fg-mute);
+}
+.bp-add-pick-head span:first-child { color: var(--fg-dim); font-weight: 600; }
+.bp-add-pick-meta { margin-left: auto; text-align: right; }
+.bp-add-clear {
+  border: 0; background: transparent; color: var(--accent-hi);
+  font: inherit; font-size: 12px; cursor: pointer; padding: 0 2px;
+}
+.bp-add-clear:disabled { color: var(--fg-mute); opacity: .45; cursor: default; }
+.bp-add-pick-list {
+  max-height: min(42vh, 360px); overflow-y: auto; padding: 2px 0;
+  overscroll-behavior: contain; scrollbar-gutter: stable;
+}
+.bp-add-pick-list .bp-row {
+  margin: 3px 2px; min-height: 48px; padding: 6px 10px;
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+}
+.bp-add-pick-list .bp-av { width: 34px; height: 34px; flex: 0 0 34px; border-radius: 11px; }
+.bp-add-item .bp-rt { font-weight: 600; }
+.bp-add-mark {
+  width: 18px; height: 18px; flex: 0 0 18px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 12px; line-height: 1;
+  border: 1px solid var(--line-str); color: transparent;
+}
+.bp-add-item.on .bp-add-mark { background: var(--accent); border-color: var(--accent); color: #fff; }
+.bp-add-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.bp-add-item.is-added { opacity: .65; cursor: default; }
+.bp-add-item.is-added:hover { background: var(--card); }
 .bp-ident { padding: 2px 10px 11px; border-bottom: 1px solid var(--line); }
 .bp-ident-n { font-size: 14px; font-weight: 600; color: var(--fg); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bp-ident-s { font-size: 12px; color: var(--fg-mute); margin-top: 3px; }
@@ -1715,7 +1772,7 @@
       插件页 129.1px，**两页不一致**；且矮卡下方留出几十 px 空白
       （因为 .mcard-del 绝对定位在卡片右下角，就被吊在那片空白里）。
    改用内容决定行高（auto），统一卡高交给"内容本身等长"保证：
-      .mcard-desc 固定占两行高（见 4524 行），标题行与目录行都是单行，
+      .mcard-desc 固定占三行高（见 4524 行；2026-11-26 由两行加到三行），标题行与目录行都是单行，
       于是每张健康卡内容高度天然相同 —— 两页一致，且没有多余空白。
       只有「加载失败 / 信任并重试」的卡更高（多一行错误文字 / 一个按钮），
       那只影响它自己那一行，语义上合理，也不再无谓地拖累整页。

@@ -19,12 +19,28 @@ import http from 'node:http';
 import https from 'node:https';
 import fs from 'node:fs';
 import path from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 import { getConfig } from './config.js';
 
 const dnsLookup = dns.promises.lookup;
 
 // ── IP 判定 ─────────────────────────────────────────────────────────────
+
+/**
+ * IPv6 写法归一（2026-11-26 白板审查 P2）：DNS/外部输入可能给展开式，
+ * 例如 `0:0:0:0:0:ffff:7f00:1` 等价于 `::ffff:127.0.0.1`。原判据只认
+ * `::` / `::ffff:` / `64:ff9b` 前缀，展开式会被当公网放行，SSRF 防线被绕过。
+ * WHATWG URL 会把合法 IPv6 压成规范写法，后续前缀判据就能正常工作。
+ * 解析失败时原样返回，保持 fail-closed 的其它分支不变。
+ */
+function canonicalizeIp(ip) {
+  const h = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(h) !== 6) return h;
+  try {
+    return new URL(`http://[${h}]/`).hostname.replace(/^\[|\]$/g, '');
+  } catch {
+    return h;
+  }
+}
 
 // 解析 IPv6 中内嵌的 IPv4（::ffff:a.b.c.d、::ffff:7f00:1 等）。
 function ipv4FromLast32(lower) {
@@ -73,7 +89,7 @@ function parseEmbeddedIpv4(h) {
  * IPv4-mapped / 6to4 里内嵌的 127.x 也按环回处理（否则换个写法就绕过了）。
  */
 export function isLoopbackIp(ip) {
-  const h = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const h = canonicalizeIp(ip);
   if (net.isIP(h) === 4) return h.startsWith('127.');
   if (net.isIP(h) === 6) {
     if (h === '::1') return true;
@@ -84,10 +100,24 @@ export function isLoopbackIp(ip) {
 }
 
 export function isPrivateIp(ip) {
-  const h = String(ip || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const h = canonicalizeIp(ip);
   if (!h) return true;
+  // ⚠️ 2026-11-18 修（P2）：内嵌 IPv4 只对 **IPv4 映射** 形态提前判定。
+  //   原来只要含冒号且以点分四段结尾就 return isPrivateIp(embedded)，于是
+  //   `fe80::8.8.8.8` / `ff02::1.1.1.1` 会跳过下面的 IPv6 前缀规则，把链路本地 /
+  //   组播地址当成公网放行。
+  // 2026-11-27 修（BUGHUNT-D1 BUG-1）：NAT64 本地用途前缀 64:ff9b:1::/48 必须
+  // 在下面的 embedded 前置判定**之前**拦住。否则 `64:ff9b:1::808:808` 会被
+  // parseEmbeddedIpv4 取出公网 8.8.8.8，前置 return isPrivateIp(embedded) 直接
+  // 放行，这条 /48 规则永远走不到（原先放在 IPv6 分支里是死代码）。
+  if (/^64:ff9b:1:/i.test(h)) return true;
   const embedded = h.includes(':') ? parseEmbeddedIpv4(h) : null;
-  if (embedded) return isPrivateIp(embedded);
+  // 2026-11-19 修（第四轮 P3）：前置判定补上 NAT64 前缀（64:ff9b）——
+  // parseEmbeddedIpv4 里专门写了 64:ff9b 分支，但这里只在 ::/::ffff: 形态时
+  // 采用内嵌 IPv4 的判定结果，那条分支在安全路径上是死代码（实测
+  // `64:ff9b::a00:1` / `64:ff9b::7f00:1` 被判为公网放行；真正生效的前提是
+  // 宿主机存在 NAT64 路由，IPv6-only / DNS64 网络 —— 部署在那种网络应视为 P2）。
+  if (embedded && /^(::(ffff:)?|64:ff9b)/i.test(h)) return isPrivateIp(embedded);
 
   if (net.isIP(h) === 4) {
     const parts = h.split('.').map(Number);
@@ -243,9 +273,22 @@ function sliceByCodePoints(s, max) {
   return Array.from(s).slice(0, max).join('');
 }
 
-function readBounded(res, maxBytes, asText) {
+/** 从 Content-Type 提取 charset，只认常见中文编码（2026-11-27 BUGHUNT-R3 BUG-4）。 */
+function charsetFromContentType(ct) {
+  const m = String(ct || '').match(/charset\s*=\s*["']?\s*([\w-]+)/i);
+  const c = String(m?.[1] || '').toLowerCase();
+  if (/^(gbk|gb2312|gb18030)$/.test(c)) return 'gbk';
+  if (c === 'big5') return 'big5';
+  return 'utf-8';
+}
+
+function readBounded(res, maxBytes, asText, charset = 'utf-8') {
   return new Promise((resolve, reject) => {
-    const decoder = new StringDecoder('utf8');
+    // TextDecoder 支持流式（stream:true）且 Node 22 full-icu 支持 gbk/big5；
+    // StringDecoder 只认 utf8，硬编码会让 GBK 中文页整页变 U+FFFD。
+    let decoder;
+    try { decoder = new TextDecoder(charset, { stream: true, ignoreBOM: true }); }
+    catch { decoder = new TextDecoder('utf-8', { stream: true, ignoreBOM: true }); }
     const chunks = [];
     let total = 0;
     let text = '';
@@ -258,7 +301,7 @@ function readBounded(res, maxBytes, asText) {
     res.on('data', (chunk) => {
       if (settled) return;
       total += chunk.length;
-      if (asText) text += decoder.write(chunk);
+      if (asText) text += decoder.decode(chunk, { stream: true });
       else chunks.push(chunk);
       // 只用字节数判断是否超限。原实现还额外判断了 text.length >= maxBytes，
       // 但 text.length 是字符数而 maxBytes 是字节数（UTF-8 下中文 1 字符 = 3 字节），
@@ -275,7 +318,7 @@ function readBounded(res, maxBytes, asText) {
     res.on('end', () => {
       if (!settled) {
         if (asText) {
-          text += decoder.end();
+          text += decoder.decode();
           finish(resolve, { data: sliceByCodePoints(text, maxBytes), truncated: false });
         } else {
           finish(resolve, { data: Buffer.concat(chunks), truncated: false });
@@ -349,8 +392,9 @@ function requestOnce(url, ip, { asBinary = false, maxBytes = 50000, headers = nu
         resolve({ statusCode, redirect: String(res.headers.location || '') });
         return;
       }
-      readBounded(res, maxBytes, !asBinary)
-        .then((r) => resolve({ statusCode, body: r.data, truncated: r.truncated, contentType: String(res.headers['content-type'] || '') }))
+      const responseCt = String(res.headers['content-type'] || '');
+      readBounded(res, maxBytes, !asBinary, charsetFromContentType(responseCt))
+        .then((r) => resolve({ statusCode, body: r.data, truncated: r.truncated, contentType: responseCt }))
         .catch(reject);
     });
     req.on('timeout', () => req.destroy(new Error(`请求超时：${url.hostname}`)));
@@ -421,11 +465,17 @@ export function hasFetchProvider() {
   return fetchProvider !== null;
 }
 
-export async function safeFetch(urlString, { browseLocked = false, headers = null, maxBytes = TEXT_BODY_DEFAULT, timeoutMs = null, proxy = '' } = {}) {
+export async function safeFetch(urlString, { browseLocked = false, headers = null, maxBytes = TEXT_BODY_DEFAULT, timeoutMs = null, proxy = '', allowPrivate = undefined, allowLoopback = undefined } = {}) {
   // 环回例外（2026-11-11）：只放行 127.x / ::1 / localhost，LAN 仍拦。
   // 默认两个开关都是关的，老行为逐字节不变。
-  const allowPrivate = getConfig().security?.allowPrivateImageHosts === true;
-  const allowLoopback = getConfig().security?.allowLoopback === true;
+  // 2026-11-23：允许调用方显式覆盖（web-search 的“自建搜索服务”开关）；
+  // 不传时仍跟随 security.allowPrivateImageHosts / allowLoopback。
+  const allowPriv = allowPrivate === undefined
+    ? getConfig().security?.allowPrivateImageHosts === true
+    : allowPrivate === true;
+  const allowLoop = allowLoopback === undefined
+    ? getConfig().security?.allowLoopback === true
+    : allowLoopback === true;
   // 启动组合（0.4.9.3）：provider 只接管"怎么发请求"，**安全检查不外包**。
   // 入口 URL 的浏览锁与 SSRF 校验照做 —— 否则层里写个裸 fetch() 就能读 127.0.0.1
   // 的内部服务。重定向后的逐跳校验由 provider 自己负责（内核看不到它的跳转）。
@@ -434,7 +484,7 @@ export async function safeFetch(urlString, { browseLocked = false, headers = nul
       const lock = checkBrowseLock(urlString);
       if (!lock.allowed) throw new Error(`浏览锁定：${lock.host || '该地址'} 不在允许的域名清单内`);
     }
-    await validateFetchUrl(urlString, { allowPrivate, allowLoopback });
+    await validateFetchUrl(urlString, { allowPrivate: allowPriv, allowLoopback: allowLoop });
     return fetchProvider(urlString, { browseLocked, headers, maxBytes, timeoutMs, proxy });
   }
   // ⚠️ `maxBytes` 必须真的生效（2026-10-08 修，用户报障"联网搜图经常搜不了"）。
@@ -453,19 +503,25 @@ export async function safeFetch(urlString, { browseLocked = false, headers = nul
   // 锁定校验放在**最前面**，连 DNS 都不做 —— 不在白名单就根本不该发起连接
   const lock = browseLocked ? checkBrowseLock(urlString) : { enabled: false, allowed: true, host: '' };
   if (!lock.allowed) throw new Error(`浏览锁定：${lock.host || '该地址'} 不在允许的域名清单内`);
-  let { url, ip } = await validateFetchUrl(urlString, { allowPrivate, allowLoopback });
+  let { url, ip } = await validateFetchUrl(urlString, { allowPrivate: allowPriv, allowLoopback: allowLoop });
+  // 2026-11-23 修（P2）：跨源重定向必须和 guardedFetch 一样丢掉 Cookie / Referer /
+  //   Authorization 等凭据头。旧实现把同一份 headers 用在每一跳上，B 站 SESSDATA、
+  //   抖音 ttwid 会跟着 302 跳到第三方域名。
+  let hopHeaders = headers;
   for (let i = 0; i <= MAX_REDIRECTS; i++) {
-    const result = await requestOnce(url, ip, { asBinary: false, maxBytes: cap, headers, timeoutMs: timeout });
+    const result = await requestOnce(url, ip, { asBinary: false, maxBytes: cap, headers: hopHeaders, timeoutMs: timeout });
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
+      // 跨源剥离凭据头（2026-11-24 抽成共用函数，三条重定向路径统一口径）
+      hopHeaders = stripCredentialsOnCrossOrigin(url, next, hopHeaders);
       // ⚠️ 逐跳校验：重定向目标也要在白名单里。
       // 只在入口校验的话，一个站内链接 302 到站外就绕过了锁定。
       if (browseLocked) {
         const nl = checkBrowseLock(next);
         if (!nl.allowed) throw new Error(`浏览锁定：重定向目标 ${nl.host || '未知'} 不在允许的域名清单内`);
       }
-      ({ url, ip } = await validateFetchUrl(next, { allowPrivate, allowLoopback }));
+      ({ url, ip } = await validateFetchUrl(next, { allowPrivate: allowPriv, allowLoopback: allowLoop }));
       continue;
     }
     const body = result.body || '';
@@ -513,7 +569,65 @@ export async function safeFetch(urlString, { browseLocked = false, headers = nul
 const REDIRECT_CODES = new Set([301, 302, 303, 307, 308]);
 // 跨源重定向时必须丢掉的凭据类请求头（同 fetch 规范）：否则 API Key / Cookie
 // 会被顺手带到第三方站点去。
-const CREDENTIAL_HEADERS = ['authorization', 'cookie', 'proxy-authorization'];
+// 2026-11-17 修（H5）：原列表只有三种 OpenAI 风格头，但 api-protocols.js 里
+// anthropic 用 x-api-key、google 用 x-goog-api-key 传密钥。这些请求一旦遇到 30x
+// 跨源跳转，密钥会随重定向泄露到第三方域名（本地两端口服务器实测可复现）。
+// 与同文件的注释"避免 API Key 被带去第三方站点"对齐，把这些也一并纳入剥离。
+const CREDENTIAL_HEADERS = [
+  'authorization', 'cookie', 'proxy-authorization',
+  'x-api-key', 'x-goog-api-key', 'x-goog-api-client',
+  'anthropic-api-key', 'openai-api-key', 'api-key'
+];
+
+/**
+ * 跨源重定向时的 Referer 处理。
+ *
+ * 2026-11-23 更正：不能直接删除 Referer —— B 站视频 CDN 靠它防盗链，删了会 403。
+ * 但也不能原样带过去：Referer 的 path/query 里可能含一次性签名。折中为
+ * “只保留 origin + path，丢掉 query/hash/userinfo”。
+ * @returns {string} 清理后的 referer；空串表示删除
+ */
+export function safeRefererForCrossOrigin(raw) {
+  try {
+    const u = new URL(String(raw ?? ''));
+    return `${u.origin}${u.pathname}`;
+  } catch { return ''; }
+}
+
+/** Headers 版：跨源时把 Referer 收敛到 origin+path。 */
+function sanitizeCrossOriginReferer(headers) {
+  if (!headers || typeof headers.has !== 'function' || !headers.has('referer')) return;
+  const safeRef = safeRefererForCrossOrigin(headers.get('referer'));
+  if (safeRef) headers.set('referer', safeRef);
+  else headers.delete('referer');
+}
+
+/**
+ * 2026-11-24 修（P2）：普通对象版跨源头剥离，供 safeFetch / safeFetchBinary /
+ *   safeFetchBinaryToFile 三条重定向路径共用。原先只有文本路径 safeFetch
+ *   内联做了这件事，两条二进制路径漏掉 —— 而 media-download 插件正是用
+ *   二进制路径下载群友给的 URL 并带 Cookie（B 站 SESSDATA）/ Referer，
+ *   跨源 302 会把登录态令牌泄露给第三方域名。
+ * 返回新对象（不原地改调用方的 headers），同源时原样返回。
+ */
+function stripCredentialsOnCrossOrigin(fromUrl, toUrl, headers) {
+  if (!headers || typeof headers !== 'object') return headers;
+  let fromOrigin = ''; let toOrigin = '';
+  try { fromOrigin = new URL(fromUrl).origin; toOrigin = new URL(toUrl).origin; } catch { return headers; }
+  if (fromOrigin === toOrigin) return headers;
+  const out = { ...headers };
+  // 头名大小写敏感：biliHeaders 传首字母大写的 'Cookie'/'Referer'，按小写比对后删。
+  for (const k of Object.keys(out)) {
+    if (CREDENTIAL_HEADERS.includes(k.toLowerCase())) delete out[k];
+  }
+  const refKey = Object.keys(out).find((k) => k.toLowerCase() === 'referer');
+  if (refKey) {
+    const safeRef = safeRefererForCrossOrigin(out[refKey]);
+    if (safeRef) out[refKey] = safeRef;
+    else delete out[refKey];
+  }
+  return out;
+}
 // 请求体已丢弃时这些头也必须删（否则服务端按 content-length 等 body，直接挂住）。
 const BODY_HEADERS = ['content-type', 'content-length', 'content-encoding', 'transfer-encoding'];
 
@@ -595,6 +709,7 @@ export async function guardedFetch(input, init = {}, { browseLocked = true, allo
     // 跨源重定向丢掉凭据类请求头，避免 key / cookie 被带去第三方站点
     if (new URL(next).origin !== url.origin) {
       for (const h of CREDENTIAL_HEADERS) headers.delete(h);
+      sanitizeCrossOriginReferer(headers);
     }
     target = next;
   }
@@ -615,6 +730,8 @@ export async function safeFetchBinary(urlString, maxBytes = 12 * 1024 * 1024, { 
     if ([301, 302, 303, 307, 308].includes(result.statusCode)) {
       if (!result.redirect) throw new Error(`重定向缺少 Location: ${result.statusCode}`);
       const next = new URL(result.redirect, url).toString();
+      // 2026-11-24 修（P2）：跨源剥离凭据头（与 safeFetch / guardedFetch 同口径）。
+      headers = stripCredentialsOnCrossOrigin(url, next, headers);
       // 逐跳校验（同 safeFetch）：重定向目标也必须在白名单内
       if (browseLocked) {
         const nl = checkBrowseLock(next);
@@ -682,6 +799,7 @@ function requestToFile(url, ip, dest, { limit = Infinity, timeoutMs = 30000, hea
       }
       let total = 0;
       let settled = false;
+      let ending = false;
       let overLimit = false;
       const finish = (val) => { if (settled) return; settled = true; resolve(val); };
       const fail = (err) => { if (settled) return; settled = true; try { res.destroy(); } catch { /* ignore */ } reject(err); };
@@ -690,11 +808,19 @@ function requestToFile(url, ip, dest, { limit = Infinity, timeoutMs = 30000, hea
         if (settled) return;
         total += chunk.length;
         if (total >= limit) {
-          // 到达上限立即掐断：已写部分反正会被调用方整文件删除，多收无益
+          // 到达上限立即停止接收；但必须等写流真正关闭后再 resolve ——
+          // 2026-11-23 修（P2）：旧实现 out.end() 后立刻 resolve，调用方 finally
+          // 的 rmSync 可能在文件建出来之前执行 → 留下 0 字节空文件。
           overLimit = true;
-          try { res.destroy(); } catch { /* ignore */ }
-          out.end();
-          finish({ statusCode, bytes: total, contentType, overLimit });
+          if (ending) return;   // 与下面的 res.on('end') 竞争时只 end 一次
+          ending = true;
+          try { res.pause(); } catch { /* ignore */ }
+          out.end(() => {
+            // 先 settle 再 destroy：destroy 可能同步触发 res 的 error，不能让它
+            // 抢在 finish 前面把结果变成 ECONNRESET。
+            finish({ statusCode, bytes: total, contentType, overLimit });
+            try { res.destroy(); } catch { /* ignore */ }
+          });
           return;
         }
         if (!out.write(chunk)) {
@@ -704,7 +830,8 @@ function requestToFile(url, ip, dest, { limit = Infinity, timeoutMs = 30000, hea
         }
       });
       res.on('end', () => {
-        if (settled) return;
+        if (settled || ending) return;
+        ending = true;
         out.end(() => finish({ statusCode, bytes: total, contentType, overLimit }));
       });
       res.on('error', fail);
@@ -748,6 +875,8 @@ export async function safeFetchBinaryToFile(urlString, destPath, maxBytes, { tim
       if (r.redirect !== undefined) {
         if (!r.redirect) throw new Error(`重定向缺少 Location: ${r.statusCode}`);
         const next = new URL(r.redirect, url).toString();
+        // 2026-11-24 修（P2）：跨源剥离凭据头（与另两条路径同口径）。
+        headers = stripCredentialsOnCrossOrigin(url, next, headers);
         // 逐跳校验（同 safeFetch/safeFetchBinary）：重定向目标也必须在白名单内
         if (browseLocked) {
           const nl = checkBrowseLock(next);

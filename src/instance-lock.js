@@ -23,6 +23,7 @@
 // 查不了身份时（powershell 不可用 / 超时 / 非 Windows）自动退回旧行为，
 // 不会把"能启动"变成"不能启动"——加固只收紧误判，不制造新回归。
 import fs from 'node:fs';
+import { expiredSince } from './elapsed.js';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { DATA_DIR } from './config.js';
@@ -35,11 +36,15 @@ export { processImageName } from './process-image.js';
 
 const LOCK_FILE = path.join(DATA_DIR, 'qq-agent.lock');
 
-// 身份容忍窗口：锁里记的 bootTime 与目标进程实际创建时刻，相差超过它即认定
-// "PID 被别的进程复用了"。取 30s 是为了容忍"进程启动 → 模块加载 → 真正拿锁"
-// 之间的间隔（日志实测首启到控制台就绪约 3 秒，30s 有充足余量）；
-// 而 PID 复用/另一个实例的创建时刻差通常是分钟级以上，不会误吞。
-const IDENTITY_TOLERANCE_MS = 30_000;
+// 身份容忍窗口：锁里记的 bootTime（写锁时刻）与目标进程实际创建时刻的差。
+// 语义是单向的：持有者自己的进程一定"先创建、后写锁"，所以正常活锁时
+// creationMs <= bootTime；只有 creationMs 明显晚于 bootTime 才是 PID 被复用。
+// ⚠️ 2026-11-29 修（MULTI-1）：原值 30_000 太宽，硬崩溃后 Windows 可以在数秒内
+//   把同一个 PID 复用给同镜像的新进程（探针实测 5s），落在 [0,30s] 窗口内会被
+//   误判成活锁 → 无任何实例运行却永远拒绝启动。复用间隔可以很短，而"自己的
+//   进程创建晚于写锁"在物理上不可能，所以这个容差只需覆盖 CIM 查询精度误差
+//   （秒级），不需要 30 秒。收到 2 秒：既抓住快速复用，又容忍时钟/取整抖动。
+const IDENTITY_TOLERANCE_MS = 2_000;
 
 // r93：锁心跳的"陈腐"阈值。持有者每 60 秒刷新一次锁里的 hb 字段（见
 // startLockHeartbeat）。超过这个时间没刷新 = 持有者早就不在了。
@@ -158,11 +163,16 @@ function lockIsLive(lock) {
     // 界面上根本没有**。现在先用心跳兜一道：持有者若已 10 分钟没刷新锁，
     // 说明它早就不在了，按残留锁接管。
     // 只有 hb 存在（r93 之后的锁）才用这条；旧锁 hb=0 时维持原语义不变。
-    if (lock.hb && Date.now() - lock.hb > LOCK_HEARTBEAT_STALE_MS) return false;
+    if (lock.hb && expiredSince(lock.hb, LOCK_HEARTBEAT_STALE_MS)) return false;
     return true;                                                 // 查不了身份：旧行为
   }
   if (lock.image && id.name !== String(lock.image).toLowerCase()) return false;   // PID 被别的程序复用
-  if (lock.bootTime && Math.abs(id.creationMs - lock.bootTime) > IDENTITY_TOLERANCE_MS) return false; // 同名但不同进程
+  // ⚠️ 2026-11-18 修（P1）：原实现用 `Math.abs(creationMs - bootTime) > 30s`，是**双向**判定。
+  //   bootTime 记的是"写锁文件的时刻"，正常就比进程创建时刻晚（冷启动 + 杀软扫
+  //   resources/app 里几百 MB 的 JS，晚 30 秒以上完全可能）→ 第二个实例会把**活锁**
+  //   判成残留锁，删掉接管 → 两个核心同时连 OneBot、群里重复回复。
+  //   正确语义是单向的：只有"进程比锁更新"（PID 被复用给新进程）才算残留。
+  if (lock.bootTime && id.creationMs > Number(lock.bootTime) + IDENTITY_TOLERANCE_MS) return false; // 同名但不同进程
   return true;
 }
 
@@ -183,20 +193,53 @@ export function acquireInstanceLock() {
   // R93：本次抢锁开始，清空身份记忆（跨调用不保留，避免记成陈旧身份）
   identityMemo = new Map();
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  /**
+   * 原子地"创建并写入"锁文件。
+   *
+   * ⚠️ 2026-11-23 修（P2）：`writeFileSync(..., {flag:'wx'})` 的 O_EXCL 只保证
+   *   **创建**是原子的，写入是之后另一个系统调用。中间窗口里另一个实例
+   *   readLock() 会读到空文件 → 按 v1 旧锁当残留 → unlink 掉我们的锁 → 双方
+   *   都拿到锁（双核心抢 OneBot、重复回复）。
+   *   现在先写同目录临时文件，再用 `linkSync` 原子挂到 LOCK_FILE：要么内容完整
+   *   地出现，要么 EEXIST。不支持硬链接的文件系统（FAT32 等）回退到 wx。
+   * @returns {Error|null} null = 抢到；否则是失败原因（EEXIST 表示已存在）
+   */
+  function tryCreateLock(payload) {
+    const tmp = `${LOCK_FILE}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     try {
-      // wx：仅当文件不存在时创建，已存在则抛 EEXIST —— 原子操作，无竞态窗口
+      fs.writeFileSync(tmp, payload);
+    } catch (error) {
+      return error;
+    }
+    try {
+      fs.linkSync(tmp, LOCK_FILE);
+      return null;
+    } catch (error) {
+      if (error?.code === 'EEXIST') return error;
+      // 文件系统不支持硬链接 / 权限受限：退回原来的 wx 语义（至少仍是独占创建）
+      try {
+        fs.writeFileSync(LOCK_FILE, payload, { flag: 'wx' });
+        return null;
+      } catch (fallbackError) {
+        return fallbackError;
+      }
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* 临时文件清不掉不影响锁 */ }
+    }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    {
       // v2：带身份信息（R76），供残留锁判定
-      fs.writeFileSync(LOCK_FILE, JSON.stringify({
+      const error = tryCreateLock(JSON.stringify({
         pid: process.pid,
         bootTime: Date.now(),
         image: path.basename(process.execPath),
         // r93：心跳时间戳，由 startLockHeartbeat() 每 60 秒刷新。
         // 用途见 lockIsLive() —— 它让"身份查不了"的环境也能正确识别残留锁。
         hb: Date.now()
-      }), { flag: 'wx' });
-      return { ok: true };
-    } catch (error) {
+      }));
+      if (!error) return { ok: true };
       if (error?.code !== 'EEXIST') {
         return { ok: false, reason: `无法写入实例锁文件：${error?.message ?? error}` };
       }
@@ -263,12 +306,18 @@ export function startLockHeartbeat() {
         lockHeartbeatTimer = null;
         return;
       }
-      fs.writeFileSync(LOCK_FILE, JSON.stringify({
+      // ⚠️ 2026-11-18 修（P1）：心跳不能用 `writeFileSync` 直接截断重写 —— 它是本模块
+      //   唯一一处非原子写。另一个实例恰好在这个窗口 readLock() 时 JSON.parse 失败，
+      //   返回 null，随后走"残留锁"分支**无条件 unlink**，于是双实例成立。
+      //   改成 tmp + rename（与 atomic-write 同款）。
+      const lockTmp = `${LOCK_FILE}.${process.pid}.tmp`;
+      fs.writeFileSync(lockTmp, JSON.stringify({
         pid: process.pid,
         bootTime: lock.bootTime || Date.now(),
         image: lock.image || path.basename(process.execPath),
         hb: Date.now()
-      }));
+      }), 'utf8');
+      fs.renameSync(lockTmp, LOCK_FILE);
     } catch { /* 写不进去就算了，不影响主流程 */ }
   }, 60_000);
   lockHeartbeatTimer.unref?.();

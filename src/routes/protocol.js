@@ -7,6 +7,8 @@ import { getConfig, updateConfig } from '../config.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 import { publicView as protocolDetectView } from '../protocol-detect.js';
+import { withStatusTimeout } from './_shared.js';
+import { probeLaunchDir } from '../protocol-launcher.js';
 
 export function protocolRoutes(deps, shared) {
   const {
@@ -24,7 +26,9 @@ export function protocolRoutes(deps, shared) {
     buildUsageStats, buildUsageBreakdown,
     reloadSkills,
     // 协议端配置探测（见 app.js autoFillProtocol）
-    autoFillProtocol, detectProtocol,
+    // r12 修：/api/protocol/detect 的 handler 要用 isPortOpen 做端口探测，
+    // 拆分路由时漏解构，导致该接口 100% ReferenceError → 500。app.js 有注入，这里补上。
+    autoFillProtocol, detectProtocol, isPortOpen,
     // 协议端进程托管（无窗口启动 + 日志，见 src/protocol-launcher.js）
     protocolLauncher,
     // 协议端「一键接入」向导（登录控制台 → 挑号 → 注入，见 src/protocol-onboard.js）
@@ -91,7 +95,12 @@ export function protocolRoutes(deps, shared) {
       method: 'GET', pattern: '/api/qq-portable/status',
       handler: async ({ res, json, url }) => {
         const force = String(url?.searchParams?.get('force') || '') === '1';
-        return json(res, 200, await qqPortableStatus({ force }));
+        // 2026-11-18 修（P2）：这条没有降级超时。qqPortableStatus 最坏 =
+        // listQqProcesses(CIM 20s) + detectLocalQqDirOnce(6s) ≈ 26s，而设置页用
+        // Promise.all([/api/status, /api/qq-portable/status]) 且不传超时 ——
+        // 正好复刻注释里描述的"状态接口没回"。force 场景放宽到 5s。
+        const fallback = { ok: true, ready: false, running: false, degraded: true, reason: '状态查询超时' };
+        return json(res, 200, await withStatusTimeout(qqPortableStatus({ force }), fallback, force ? 5000 : 1500));
       }
     },
     {
@@ -185,6 +194,8 @@ export function protocolRoutes(deps, shared) {
           return json(res, 400, { ok: false, error: '没有要保存的改动' });
         }
         const cfg = updateConfig({ protocol: next });
+        // 2026-11-18 修（P2）：写配置后要通知其它窗口/页面（与 /api/config 同口径）
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         try {
           await onebot.setEndpoint({
             wsUrl: cfg.protocol?.wsUrl,
@@ -234,8 +245,10 @@ export function protocolRoutes(deps, shared) {
         if (!protocolLauncher) return json(res, 500, { ok: false, error: '进程托管未启用' });
         const body = await bodyOf(req);
         const dir = String(body.dir || '').trim();
-        if (dir) protocolLauncher.saveDir(dir);
+        // 2026-11-18 修（P2）：先启动、成功后才持久化目录。原来先 saveDir 再 launch，
+        // 路径打错时会把原来能用的那份覆盖掉，下次 autoLaunch 还会去启这个坏目录。
         const r = await protocolLauncher.launch({ dir });
+        if (r.ok && dir) protocolLauncher.saveDir(dir);
         return json(res, r.ok ? 200 : 400, { ...r, status: protocolLauncher.status() });
       }
     },
@@ -256,8 +269,18 @@ export function protocolRoutes(deps, shared) {
         const patch = {};
         if (typeof body.dir === 'string') patch.dir = body.dir.trim();
         if (typeof body.autoLaunch === 'boolean') patch.autoLaunch = body.autoLaunch;
-        if (patch.dir !== undefined) protocolLauncher.saveDir(patch.dir);
+        if (patch.dir !== undefined) {
+          // 2026-11-18 修（P2）：先探测再落盘。原来直接 saveDir，路径打错会覆盖掉
+          // 原来能用的那份，autoLaunch 之后还会去启这个坏目录。
+          const probe = probeLaunchDir(patch.dir);
+          if (patch.dir && !probe.ok) {
+            return json(res, 400, { ok: false, error: probe.reason || '这个目录不是可用的协议端目录', probe });
+          }
+          protocolLauncher.saveDir(patch.dir);
+        }
         if (patch.autoLaunch !== undefined) updateConfig({ protocol: { launcher: { autoLaunch: patch.autoLaunch } } });
+        // 2026-11-18 修（P2）：同上，通知其它窗口配置变了
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         return json(res, 200, { ok: true, status: protocolLauncher.status() });
       }
     },
@@ -298,7 +321,9 @@ export function protocolRoutes(deps, shared) {
             password: String(body.password || ''),
             pid: Number(body.pid) || 0
           });
-          return json(res, r.ok ? 200 : 200, r);
+          // 2026-11-24 修（P3）：原写法 `r.ok ? 200 : 200` 两分支同为 200（复制粘贴遗留），
+          //   失败时 HTTP 层始终报成功，破坏前端按状态码分流与监控语义。
+          return json(res, r.ok ? 200 : 400, r);
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });
         }

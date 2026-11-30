@@ -28,17 +28,37 @@ export function register(api) {
       const expr = String(args.expression ?? '').trim();
       if (!expr) return { content: '错误：请提供要计算的表达式', isError: true };
 
-      // 安全检查：只允许数字、运算符、括号、小数点，以及 sqrt 这几个字母和逗号。
-      // 这是原白名单的超集，原有表达式不受影响。
-      if (!/^[\d\s+\-*/%().^a-z,]+$/.test(expr)) {
+      // 安全检查：只允许数字、运算符、括号、小数点，以及 sqrt 这几个字母。
+      // 2026-11-28 修（审查 P3）：白名单原来放行半角逗号 —— "1,2" 是合法的
+      // JS 序列表达式，求值得 2 而不是报错（全角逗号反而被拒，两种输入行为
+      // 不一致）。把逗号移出白名单，与描述和报错文案对齐。
+      if (!/^[\d\s+\-*/%().^a-z]+$/.test(expr)) {
         return { content: '错误：表达式包含不允许的字符（只允许数字和 + - * / % ( ) ^，以及 sqrt）', isError: true };
       }
       // 只允许 sqrt 这一个标识符，防止 Function 里塞入其它代码
       if (/[a-z]+/.test(expr.replace(/sqrt/g, ''))) {
         return { content: '错误：表达式包含不支持的函数或字母（目前只支持 sqrt）', isError: true };
       }
-      // 幂运算：把 ^ 换成 JS 的 **
-      const jsExpr = expr.replace(/\^/g, '**');
+      // 幂运算：把 ^ 换成 JS 的 **。
+      // 2026-11-24 修（P3）：JS 禁止一元负号直接出现在 ** 的底数前（-2**2、-(2)**2 都是
+      //   SyntaxError），`-2^2`、`3*-2^2` 原先直接报英文计算失败。按前置语境改写：
+      //   · 起始/+/*/- 链/, 后：`(-1)*(底数)^指数` —— * 优先级低于 **，无论指数多长
+      //     都等价 -(底数^指数)（-2² = -(2²) = -4，与 Google/Python 一致）；
+      //   · `/` 后：4/-2^2 ≡ 4/(-1)/(2²)，写成 /(-1)/(底数)^ —— 前置乘法在除号后
+      //     会先被除掉（4/(-1)*4=-16，数学真值 -1）；除以 (-1) 再除，次序不变结果不变；
+      //   · `%` 后：JS 余数符号跟被除数（截断语义下 X % -Y === X % Y 恒成立），直接去负号；
+      //   · `(-2)^2` 的负号是括号组首字符、整组就是底数，不匹配不改写（(-2)**2 = 4 语义不变）；
+      //   · `2^-3` 的负号在指数位，JS 本就合法，也不动。
+      //   2026-11-24 复审修：最初版对 / 与 % 也用前置乘法，4/-2^2 被算成 -16（真值 -1），
+      //   静默错答 —— 改为按语境分流（上方三种形式）。
+      const jsExpr = expr
+        .replace(/(^|[+\-*/%,])\s*-\s*(\d+(?:\.\d+)?|sqrt\([^()]*\)|\([^()]*\))(\s*\^)/g,
+          (whole, prev, base, caret) => {
+            if (prev === '/') return `${prev}(-1)/(${base})${caret}`;
+            if (prev === '%') return `${prev}(${base})${caret}`;
+            return `${prev}(-1)*(${base})${caret}`;
+          })
+        .replace(/\^/g, '**');
 
       try {
         // 使用 Function 构造器（比 eval 安全一点，但仍需输入校验）
@@ -76,9 +96,29 @@ export function register(api) {
       required: ['value', 'toBase']
     },
     async execute(ctx, args) {
-      const raw = String(args.value ?? '').trim().replace(/^0[bBoOxX]/, '');
+      const input = String(args.value ?? '').trim();
+      // 2026-11-23 修（P2）：旧实现把 `0b/0o/0x` 前缀剥掉后仍按默认 10 进制解析，
+      //   `base_convert("0b1010", toBase:10)` 会返回 1010（正确是 10），且负数
+      //   `-0b1010` 因为前缀没剥掉直接报格式错误。现在前缀参与定源进制；
+      //   显式 fromBase 与前缀冲突时如实报错，不静默给错答案。
+      const prefixMatch = input.match(/^(-?)0([bBoOxX])/);
+      const prefixBase = prefixMatch
+        ? (/[bB]/.test(prefixMatch[2]) ? 2 : /[oO]/.test(prefixMatch[2]) ? 8 : 16)
+        : 0;
+      let fromBase = (args.fromBase === undefined || args.fromBase === null || args.fromBase === '')
+        ? 0
+        : Number(args.fromBase);
+      if (!Number.isFinite(fromBase)) fromBase = 0;
+      if (prefixBase) {
+        if (fromBase && fromBase !== prefixBase) {
+          return { content: `错误：前缀 0${prefixMatch[2]} 表示 ${prefixBase} 进制，但 fromBase 填的是 ${fromBase}`, isError: true };
+        }
+        fromBase = prefixBase;
+      } else if (!fromBase) {
+        fromBase = 10;
+      }
+      const raw = prefixMatch ? input.replace(/^(-?)0[bBoOxX]/, '$1') : input;
       const toBase = Number(args.toBase);
-      const fromBase = Number(args.fromBase ?? 10);
       const allowed = [2, 8, 10, 16];
 
       if (!raw) return { content: '错误：请提供要转换的数字', isError: true };
@@ -102,12 +142,13 @@ export function register(api) {
           return { content: `错误：${ch} 不是合法的 ${fromBase} 进制数字`, isError: true };
         }
       }
-      const parsed = parseInt(digits, fromBase);
-      if (!Number.isFinite(parsed) || Number.isNaN(parsed)) {
-        return { content: `错误：这不是一个合法的 ${fromBase} 进制数字`, isError: true };
-      }
+      // 2026-11-24 修（P3）：parseInt 按 double 解析，超过 2^53（十进制 ≥16 位、
+      //   十六进制 ≥13 位）静默丢精度，低位全错且无提示。改 BigInt 逐位解析。
+      let parsedBig = 0n;
+      const baseBig = BigInt(fromBase);
+      for (const ch of digits) parsedBig = parsedBig * baseBig + BigInt(parseInt(ch, 16));
 
-      const result = (negative ? '-' : '') + parsed.toString(toBase).toUpperCase();
+      const result = (negative ? '-' : '') + parsedBig.toString(toBase).toUpperCase();
       return {
         content: JSON.stringify({
           value: (negative ? '-' : '') + digits.toUpperCase(),

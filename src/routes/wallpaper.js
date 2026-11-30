@@ -114,7 +114,13 @@ export function wallpaperRoutes(deps, shared) {
             start = parseInt(m[1], 10);
             end = m[2] === '' ? st.size - 1 : parseInt(m[2], 10);
           }
-          if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size || end >= st.size) {
+          // N7 修：RFC 7233 —— 尾端超出文件长度应 clamp 到 size-1 而非 416。
+          // 只有起始越界、非法数值、或 clamp 后 start>end 才回 416。
+          if (!Number.isFinite(start) || !Number.isFinite(end) || start >= st.size) {
+            res.writeHead(416, { 'content-range': `bytes */${st.size}` }); res.end(); return;
+          }
+          end = Math.min(end, st.size - 1);
+          if (start > end) {
             res.writeHead(416, { 'content-range': `bytes */${st.size}` }); res.end(); return;
           }
           res.writeHead(206, {
@@ -146,10 +152,15 @@ export function wallpaperRoutes(deps, shared) {
         if (!get) return json(res, 404, { ok: false, error: '壁纸模块未加载（内置模块 src/wallpaper）' });
         try {
           if (req.method === 'GET') return json(res, 200, await get());
-          const body = await bodyOf(req);
+          // 唯一允许 JSON null 的请求体：cfg=null 表示关闭壁纸（见下方广播）。
+          const body = await bodyOf(req, { allowNull: true });
           const set = cap('wallpaper.state.set');
           if (!set) return json(res, 404, { ok: false, error: '壁纸模块未加载（内置模块 src/wallpaper）' });
-          return json(res, 200, await set({ cfg: body }));
+          const out = await set({ cfg: body });
+          // 关壁纸（cfg=null）也要广播：原实现只由 wallpaper-chat 工具发事件，
+          // 前端直接 POST 关闭时没有通知，本地会一直显示旧壁纸（R14 P2）。
+          if (body === null || body?.off === true) emit('wallpaper-changed', { off: true, at: Date.now() });
+          return json(res, 200, out);
         } catch (error) {
           return json(res, 500, { ok: false, error: `壁纸状态读写失败：${String(error?.message ?? error)}` });
         }

@@ -128,10 +128,16 @@ export function parseVerdict(text) {
  */
 export const LEAK_PATTERNS = [
   /【安全规则/, /【工作方式/, /【过去状态/, /【本次唤醒/, /【此刻状态/, /【引导说明/,
-  /你是[「"']?(?:一个|一位)?QQ\s*群/i, /你没有本地工具/,
+  // 2026-11-27 BUGHUNT-X3 BUG-1：这两条此前把正常聊天误判成泄露——
+  // "你是QQ群机器人吗"（群友常问）与"apiKey: 填你的密钥"（教人配置）
+  // 都会被静默拒发。真正的泄露是**值**本身（sk-… 长串），不是字段名或问句。
+  // 收紧为：只在明确复述系统段首句、或出现真实 Key 形态时才拦。
+  /你没有本地工具/,
   /^#\s*(?:角色|人设|设定)\s*[:：]/m,
   /^\s*(?:system|assistant)\s*[:：]\s/im,
-  /(?:apiKey|api_key|accessToken|Authorization)\s*[:=]/i,
+  //   键名后跟真实值才算泄露（短到 123456 也要拦）；但"填你的密钥/请填写/这里"
+  //   这类占位说明不是真 Key，不能拦。用负向前瞻排除占位词开头。
+  /(?:apiKey|api_key|accessToken|Authorization)\s*[:=]\s*(?!填|请|这里|你的|<|\{|\[|\$|xxx|xxxx)\S/i,
   /sk-[A-Za-z0-9]{16,}/
 ];
 

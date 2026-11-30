@@ -6,6 +6,9 @@ let dpTimer = null;
 let dpLoadSeq = 0;
 let dpLoading = false;
 let dpBusy = false;
+// 2026-11-24 修（工作流第 2 轮 P3）：记录轮询上次失败写入的错误文案，
+//   用于下一次轮询恢复成功后精准清除，见 startDpPolling。
+let dpPollErrorHint = '';
 /**
  * 正在切换兼容模式、等主进程重启（2026-10-28）。
  *
@@ -475,7 +478,12 @@ function dpRenderDynamic() {
   const settings = dpData.settings || {};
   const active = dpData.activeModel;
   const animation = runtime.animation;
-  dpQ('#dp-animation-status').textContent = animation?.modelId === active?.id ? `当前姿态：${animation.posture === 'sit' ? '坐下' : '站立'} · 最近动作：${dpMotionName(active.motions?.find((m) => m.id === animation.motionId)) || active.expressions?.find((e) => e.id === animation.expressionId)?.name || '自然待机'} · 本次自主活动 ${dpCount(animation.automaticCount)} 次${animation.error ? ` · ${animation.error}` : ''}` : '角色加载完成后会自主活动；正在播放的动作和姿态会显示在这里。';
+  // 2026-11-19 修（第三轮 P2）：无角色时 active=null、animation 常为 null/无
+  // modelId —— `animation?.modelId === active?.id` 两侧同为 undefined 仍相等进入
+  // 真分支，而分支内 `active.motions` 没有可选链 → TypeError 中断动态状态渲染。
+  // active 为 null 是代码明确支持的合法状态（下方「尚未选择」），必须先排除。
+  const animMatches = !!active && animation?.modelId === active.id;
+  dpQ('#dp-animation-status').textContent = animMatches ? `当前姿态：${animation.posture === 'sit' ? '坐下' : '站立'} · 最近动作：${dpMotionName(active.motions?.find((m) => m.id === animation.motionId)) || active.expressions?.find((e) => e.id === animation.expressionId)?.name || '自然待机'} · 本次自主活动 ${dpCount(animation.automaticCount)} 次${animation.error ? ` · ${animation.error}` : ''}` : '角色加载完成后会自主活动；正在播放的动作和姿态会显示在这里。';
   dpQ('#dp-animation-status').classList.toggle('warn', !!animation?.error);
   const stats = dpData.stats || {};
   const observing = dpObservePending || runtime.observing;
@@ -511,8 +519,12 @@ function dpRenderDynamic() {
   const dpCompatBtn = (runtime.canEnableCompatMode && !runtime.hostAvailable)
     ? `<button class="btn btn-small" data-dp-action="compat-mode"${dpBusy || dpRestarting ? ' disabled' : ''} style="margin-left:8px">开启兼容模式并重启</button>`
     : '';
+  // 2026-11-23：渲染进程二次崩溃后窗口被关闭（不是兼容模式跳过），给出重开入口。
+  const dpReopenBtn = (runtime.canReopen && !runtime.hostAvailable)
+    ? `<button class="btn btn-small" data-dp-action="reopen"${dpBusy || dpRestarting ? ' disabled' : ''} style="margin-left:8px">重新打开桌宠</button>`
+    : '';
   dpQ('#dp-status').innerHTML = dpFacts.map((f) => `<span class="dp-seg${f.ok ? ' is-on' : ''}${f.grow ? ' dp-seg-grow' : ''}"><span class="dot ${f.ok ? 'dot-on' : 'dot-off'}"></span><span class="dp-seg-k">${dpEsc(f.k)}</span><span class="dp-seg-v" title="${dpEsc(f.v)}">${dpEsc(f.v)}</span></span>`).join('')
-    + (dpProblems.length ? `<span class="dp-status-note">⚠️ ${dpEsc(dpProblems.join(' '))}${dpCompatBtn}</span>` : '');
+    + (dpProblems.length ? `<span class="dp-status-note">⚠️ ${dpEsc(dpProblems.join(' '))}${dpCompatBtn}${dpReopenBtn}</span>` : '');
   dpQ('#dp-model-note').classList.toggle('warn', !active || !!runtime.modelError);
   dpQ('#dp-model-note').textContent = runtime.modelError ? `角色加载失败：${runtime.modelError}。可重新导入完整角色模型，或使用其他角色。` : active ? `当前角色：${active.name || active.id} · ${runtime.modelLoaded ? settings.visible ? '已加载，桌面显示中' : '已加载，桌宠已隐藏' : runtime.hostAvailable ? '等待窗口加载' : '等待桌面窗口连接'}。导入新角色时，选择完整模型文件夹里的 .model3.json 文件。` : '点击“导入角色模型”，选择完整模型文件夹里的 .model3.json 文件；模型、贴图和动作文件需保留原目录结构。';
   dpRenderLibrary();
@@ -591,7 +603,10 @@ function dpCollect(sections) {
 }
 
 async function dpRefresh({ fill = false, sections } = {}) {
-  const seq = dpLoadSeq;
+  // 2026-11-24 修（P3）：原先只读取 dpLoadSeq，保存触发的 dpRefresh 与 4s 轮询的
+  //   state 请求可同时在途，晚返回的旧快照覆盖刚保存的状态。这里递增代次号，
+  //   让在途轮询的 seq 立即过期（与 loadDesktopPetPage 的 ++dpLoadSeq 同口径）。
+  const seq = ++dpLoadSeq;
   const data = await dpRequest('state');
   if (seq !== dpLoadSeq || state.tab !== 'desktop-pet') return data;
   const first = !dpData;
@@ -601,9 +616,52 @@ async function dpRefresh({ fill = false, sections } = {}) {
   return data;
 }
 
+// 2026-11-24 修（P2）：轮询定时器抽成函数，供首次加载与"兼容模式重启被拦"的
+//   90s 兜底复用 —— 后者原先只重绘 UI 不再启动轮询，页面看似正常但状态永久冻结。
+function startDpPolling() {
+  if (dpTimer) clearInterval(dpTimer);
+  dpTimer = setInterval(async () => {
+    if (dpLoading || dpRestarting || state.tab !== 'desktop-pet' || document.hidden) return;
+    // 2026-11-24 复核修：轮询发起前取当前代次号（不能用闭包里的固定 seq）。
+    //   原先捕获 loadDesktopPetPage 的 seq，而 dpRefresh 每次 ++dpLoadSeq，
+    //   任意一次保存/刷新后闭包 seq 永久过期 → 4s tick 全部早退、状态冻结。
+    //   每次 tick 读当前值即可：dpRefresh 的在途请求仍会被它自己递增的 seq 作废，
+    //   而 stopDesktopPetPage 清 timer，两者不冲突。
+    const seq = dpLoadSeq;
+    dpLoading = true;
+    try {
+      const fresh = await dpRequest('state');
+      if (seq !== dpLoadSeq || state.tab !== 'desktop-pet') return;
+      // 2026-11-24 修（工作流第 2 轮 P3）：上一轮瞬时失败留下的红色「读取桌宠状态失败」
+      //   此前永不自愈，状态条已在实时刷新而横幅仍宣称读取失败。恢复成功时若提示位
+      //   仍是本轮失败写入的原文则清空（.dp-alert:empty 会整体隐藏，无空白残留）；
+      //   仅比对原文是为了不覆盖失败之后用户主动动作写入的新提示。
+      if (dpPollErrorHint && dpQ('#dp-hint')?.textContent === dpPollErrorHint) dpHint('');
+      dpPollErrorHint = '';
+      const oldActive = dpData?.activeModel?.id;
+      dpData = fresh;
+      // 轮询只更新动态状态；不重建正在编辑的表单、动作行或下拉列表。
+      if (oldActive !== fresh.activeModel?.id && !dpDirtySections.has('motion')) dpFillForms(['motion']);
+      dpRenderDynamic();
+    } catch (e) {
+      if (seq === dpLoadSeq && !dpRestarting) {
+        dpPollErrorHint = `读取桌宠状态失败：${e.message}`;
+        dpHint(dpPollErrorHint, true);
+      }
+    }
+    finally { dpLoading = false; }
+  }, 4000);
+}
+
 async function loadDesktopPetPage() {
   initDesktopPetPage();
+  // 2026-11-19 修（第三轮 P3）：stop 会把 init 刚起的滚动高亮观察器一并拆掉
+  // （init 末尾 dpStartSpy → 紧跟 stopDesktopPetPage 的 dpStopSpy），而 init 有
+  // dataset.initialized 守卫只构建一次 DOM、不会再走 dpStartSpy —— 结果页内
+  // 导航高亮从首次进入起就失效。这里补一次 dpStartSpy（DOM 已就绪，重复调用
+  // 安全：dpStartSpy 开头自带 dpStopSpy）。
   stopDesktopPetPage();
+  dpStartSpy();
   const seq = ++dpLoadSeq;
   try {
     const data = await dpRequest('state');
@@ -612,20 +670,7 @@ async function loadDesktopPetPage() {
     dpData = data;
     dpFillForms(first ? undefined : ['display', 'motion', 'companion'].filter((s) => !dpDirtySections.has(s)));
     dpRenderDynamic();
-    dpTimer = setInterval(async () => {
-      if (dpLoading || dpRestarting || state.tab !== 'desktop-pet' || document.hidden) return;
-      dpLoading = true;
-      try {
-        const fresh = await dpRequest('state');
-        if (seq !== dpLoadSeq || state.tab !== 'desktop-pet') return;
-        const oldActive = dpData?.activeModel?.id;
-        dpData = fresh;
-        // 轮询只更新动态状态；不重建正在编辑的表单、动作行或下拉列表。
-        if (oldActive !== fresh.activeModel?.id && !dpDirtySections.has('motion')) dpFillForms(['motion']);
-        dpRenderDynamic();
-      } catch (e) { if (seq === dpLoadSeq && !dpRestarting) dpHint(`读取桌宠状态失败：${e.message}`, true); }
-      finally { dpLoading = false; }
-    }, 4000);
+    startDpPolling();
   } catch (e) {
     if (seq === dpLoadSeq) {
       dpHint(`桌面伙伴暂时不可用：${e.message}`, true);
@@ -691,6 +736,11 @@ async function dpClick(event) {
       await dpRefresh({ fill: true, sections: ['motion', ...(!dpDirtySections.has('display') ? ['display'] : [])] });
       dpHint(`已选择「${selected.name || selected.id}」，桌面窗口会自动加载。`);
     }
+    else if (action === 'reopen') {
+      await dpRequest('reopen', {}, { timeoutMs: 30000 });
+      await dpRefresh({ fill: true });
+      dpHint('已重新打开桌宠窗口。');
+    }
     else if (action === 'compat-mode') {
       // 2026-10-28：软件渲染下桌宠起不来的唯一出路。必须让用户知情 ——
       // 这是拿"渲染沙箱"换"桌宠能显示"，不是普通开关。
@@ -716,6 +766,9 @@ async function dpClick(event) {
         dpRestarting = false;
         dpHint('没等到重启完成。兼容模式已经保存，请手动关掉软件再打开一次即可生效。', true);
         dpRenderDynamic();
+        // 2026-11-24 修（P2）：进程没真的重启、页面未重载时要恢复轮询，
+        //   否则状态永久冻结在此刻，直到用户切走再切回。
+        startDpPolling();
       }, 90000);
     }
     else if (action === 'toggle-visible') {

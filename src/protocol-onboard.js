@@ -65,6 +65,11 @@ export function createProtocolOnboard({
    * 所以失败后进入退避窗口，窗口内直接返回上次的结论，不再真的发登录请求。
    */
   let loginBlockedUntil = 0;
+  // 2026-11-27 修（P2）：退避改存"起始时刻 + 时长"，判据用 withinWindow。
+  // 原实现存绝对截止时刻 + `Date.now() < until`，时钟回拨后截止时刻落在未来、
+  // 恒真 → 登录退避永不过期，向导永久停在"密码错误"。
+  let loginBlockedAt = 0;
+  let loginBlockedMs = 0;
   let loginFailKind = '';
   let loginFailMessage = '';
 
@@ -88,31 +93,35 @@ export function createProtocolOnboard({
     try { return await isPortOpen('127.0.0.1', 5099, 800); } catch { return null; }
   }
 
-  /** 等控制台端口就绪（协议端刚启动时 5099 要几秒）。 */
-  async function waitControlPort(timeoutMs = waitMs) {
-    const deadline = Date.now() + Math.max(500, timeoutMs);
-    while (Date.now() < deadline) {
-      if (await controlPortOpen()) return true;
-      await new Promise((r) => setTimeout(r, 400));
-    }
-    return false;
-  }
-
   /** 登录：优先用刚输入的密码 → 配置里存的 → 启动日志里的初始凭据。 */
-  async function ensureToken(inputPassword = '') {
+  // 2026-11-19 修（第十二轮 P3）：force=true 时跳过 30 秒退避窗口 —— 仅用于用户
+  //   显式提交了新密码的场景（connect 传非空 password）。status() 的空密码轮询仍受
+  //   退避保护，不增加尝试次数消耗。
+  async function ensureToken(inputPassword = '', force = false) {
     if (token && withinWindow(tokenAt, 10 * 60_000)) return { ok: true, token };
 
-    // 退避窗口内不再真的发登录请求（见 loginBlockedUntil 的注释）
-    if (Date.now() < loginBlockedUntil) {
+    // 退避窗口内不再真的发登录请求（见 loginBlockedUntil 的注释）。
+    // 但用户刚显式输对了新密码时必须立即验证，不能被上一次错误的退避挡 30 秒。
+    if (!force && loginBlockedMs > 0 && withinWindow(loginBlockedAt, loginBlockedMs)) {
       return { ok: false, kind: loginFailKind, message: loginFailMessage, backoff: true };
     }
 
+    // 2026-11-25 修（P2）：三个来源的密码常常完全相同（用户粘贴的就是已保存的；
+    // 首次登录后日志密码又被存进 config）。旧实现不去重，同一个错密码会被连续
+    // 提交 2~3 次，每次都消耗 SnowLuma 的尝试次数（5 次锁 15 分钟）——用户什么
+    // 多余操作都没做就被锁。按密码值去重，每个候选只试一次。
     const candidates = [];
-    if (inputPassword) candidates.push({ pw: inputPassword, from: 'input' });
-    if (savedPassword()) candidates.push({ pw: savedPassword(), from: 'config' });
+    const seenPw = new Set();
+    const addCandidate = (pw, from) => {
+      if (!pw || seenPw.has(pw)) return;
+      seenPw.add(pw);
+      candidates.push({ pw, from });
+    };
+    addCandidate(inputPassword, 'input');
+    addCandidate(savedPassword(), 'config');
     // 初始凭据只在该次启动的日志里出现，改过密码后就没有了
     const fromLog = extractInitialCredentials(launcher?.logs?.(400) || []);
-    if (fromLog?.password) candidates.push({ pw: fromLog.password, from: 'log' });
+    addCandidate(fromLog?.password, 'log');
 
     if (!candidates.length) return { ok: false, kind: STAGE.NEED_PASSWORD };
 
@@ -120,9 +129,10 @@ export function createProtocolOnboard({
       loginFailKind = kind;
       loginFailMessage = message || '';
       // 只有真的消耗了尝试次数的失败才退避；"要同意/要改密码/要动态码"不消耗
-      if (kind === STAGE.NEED_PASSWORD) loginBlockedUntil = Date.now() + 30_000;
-      else if (kind === STAGE.LOCKED) loginBlockedUntil = Date.now() + 15 * 60_000;
-      else loginBlockedUntil = 0;
+      // 2026-11-27：同步维护截止时刻（兼容旧读法）与新的起始时刻+时长（时钟回拨安全）
+      if (kind === STAGE.NEED_PASSWORD) { loginBlockedAt = Date.now(); loginBlockedMs = 30_000; loginBlockedUntil = loginBlockedAt + loginBlockedMs; }
+      else if (kind === STAGE.LOCKED) { loginBlockedAt = Date.now(); loginBlockedMs = 15 * 60_000; loginBlockedUntil = loginBlockedAt + loginBlockedMs; }
+      else { loginBlockedAt = 0; loginBlockedMs = 0; loginBlockedUntil = 0; }
       return { ok: false, kind, message };
     };
 
@@ -133,7 +143,7 @@ export function createProtocolOnboard({
         token = r.token;
         tokenAt = Date.now();
         lastError = '';
-        loginBlockedUntil = 0;
+        loginBlockedAt = 0; loginBlockedMs = 0; loginBlockedUntil = 0;
         passwordSource = c.from;
         // 用日志里的初始密码登进去了 → 说明用户还没改过，顺手存下来免得下次再找
         if (c.from === 'log' && !savedPassword()) savePassword(c.pw);
@@ -184,6 +194,10 @@ export function createProtocolOnboard({
         };
       }
       if (target) return { stage: STAGE.CAN_INJECT, pid: target.pid, uin: target.uin, nickname: target.nickname };
+      // 2026-11-19 修（第十二轮 P2）：配置了 lastUin 但目标不在进程表（机器人换号/退出），
+      //   原代码穿透整个 if(pref) 块落到下方 list.length===1 分支，把桌上唯一的
+      //   个人号判成 CAN_INJECT → 机器人用主人个人号发言。既有 pref 就绝不自动注入别的号。
+      return { stage: STAGE.PICK, candidates: list, reason: 'target-missing', expectedUin: pref };
     }
 
     if (injected.length) {
@@ -279,12 +293,19 @@ export function createProtocolOnboard({
    * @param {{password?:string, totp?:string, pid?:number}} opts
    */
   async function connect({ password = '', pid = 0 } = {}) {
-    if (password) { savePassword(password); loginBlockedUntil = 0; }   // 用户重填了密码 → 解除退避
-    const auth = await ensureToken(password);
+    // ⚠️ 2026-11-18 修（P2）：密码必须在**验证成功之后**才落盘。原来先存后验，
+    //   用户打错一个字符 → 原来那份正确的密码被覆盖 → 之后 status() 拿错密码
+    //   反复重试，5 次后 SnowLuma 锁 15 分钟，用户以为"软件坏了"。
+    const auth = await ensureToken(password, Boolean(password));
     if (!auth.ok) {
       // 失败路径用 snapshot：再走一次 status() 会重复登录（见 snapshot 的注释）
       return { ok: false, stage: auth.kind, message: auth.message || '', status: snapshot(auth.kind, auth.message || '') };
     }
+    // ⚠️ 2026-11-22 修（P1）：这里不能再无条件 savePassword(password)。
+    //   ensureToken 在“输入密码验证成功”时已经保存（见 `c.from === 'input'`）；
+    //   如果输入密码是错的、但配置里的旧密码登录成功，这里会把错误密码写回，
+    //   10 分钟 token 过期后状态轮询开始用错密码，最终触发 SnowLuma 锁定。
+    if (password) { loginBlockedAt = 0; loginBlockedMs = 0; loginBlockedUntil = 0; }
 
     const list = await client.processes(auth.token);
     if (!list.ok) {
@@ -297,7 +318,23 @@ export function createProtocolOnboard({
 
     const pref = preferredUin();
     const decided = decideStage(list.list, pref);
-    const targetPid = Number(pid) || decided.pid || 0;
+    // ⚠️ 2026-11-18 修（P2）：客户端传的 pid 必须真的在进程表里。decideStage 特意为
+    //   "注入了别的号（多半是个人号）"给出 WRONG_TARGET，而这里原来直接采信 pid ——
+    //   传一个过期/任意 pid 就能把用户的个人 QQ 注入成机器人。
+    const requestedPid = Number(pid) || 0;
+    const pidExists = requestedPid && list.list.some((p) => Number(p.pid) === requestedPid);
+    if (requestedPid && !pidExists) {
+      const msg = '所选 QQ 进程已不在（可能已退出或重启），请刷新列表后重新选择';
+      return { ok: false, stage: STAGE.PICK, message: msg, status: { ...snapshot(STAGE.PICK, msg), processes: list.list } };
+    }
+    const targetPid = requestedPid || decided.pid || 0;
+    // 2026-11-19 修（第十二轮 P2）：自动注入路径（客户端没指定 pid）在 pref 非空时，
+    //   decided 的目标 uin 必须就是 lastUin，否则拒绝 —— 与 decideStage 的
+    //   "target-missing → PICK" 形成双保险，杜绝陈旧 lastUin 导致注入个人号。
+    if (!requestedPid && pref && decided.uin && String(decided.uin) !== String(pref)) {
+      const msg = '配置的机器人 QQ 当前不在线，请重新选择要注入的号（避免误用个人号）';
+      return { ok: false, stage: STAGE.PICK, message: msg, status: { ...snapshot(STAGE.PICK, msg), processes: list.list } };
+    }
 
     if (!targetPid) {
       const msg = decided.stage === STAGE.PICK
@@ -311,7 +348,25 @@ export function createProtocolOnboard({
     for (const p of list.list) {
       if (p.injected && p.pid !== targetPid) {
         log(`[protocol] 先卸载另一个已注入的号（pid=${p.pid} uin=${p.uin || '?'}）`);
-        await client.unload(auth.token, p.pid);
+        // 2026-11-24 修（第五轮 P3）：unload 结果原先不检查也无日志，失败（该 QQ 恰在
+        //   退出/瞬时网络错误）后继续 load 会双注入抢 3001 —— 本模块注释自认
+        //   「时好时坏，比不注入更难查」。改为失败即中止注入并带原因返回。
+        const u = await client.unload(auth.token, p.pid);
+        if (!u?.ok) {
+          // 2026-11-24 复审改：unload 失败有两种情形——目标进程恰在卸载窗口内退出
+          //   （无害，旧代码此场景注入成功）与真没卸掉（双注入抢 3001，必须中止）。
+          //   重拉进程表区分：该 pid 已不在表中视为已退出，继续注入；仍在则中止。
+          const relist = await client.processes(auth.token).catch(() => null);
+          const stillInjected = Array.isArray(relist?.list)
+            && relist.list.some((p2) => Number(p2.pid) === Number(p.pid) && p2.injected);
+          if (stillInjected) {
+            const msg = `卸载另一个已注入的号（pid=${p.pid} uin=${p.uin || '?'}）失败：${u?.message || '未知原因'}。为避免双注入抢 3001 端口，本次注入已中止，请稍后重试。`;
+            log(`[protocol] ${msg}`);
+            const s = await status();
+            return { ok: false, stage: s.stage, message: msg, status: s };
+          }
+          log(`[protocol] 卸载另一个号（pid=${p.pid}）返回失败，但该进程已不在表中，视为已退出，继续注入`);
+        }
       }
     }
 

@@ -168,7 +168,9 @@ function renderPersonaShell() {
     <div class="mk-head">
       <div class="mk-title">
         <h2>人设市场</h2>
-        <span class="mk-sub" id="pm-sub">${st.loaded ? `共 ${counts.all} 个人设` : '正在连接市场…'}</span>
+        <span class="mk-sub" id="pm-sub">${st.loaded
+          ? `共 ${counts.all} 个人设`
+          : (st.all.length && st.error ? `刷新失败：${esc(st.error)}（下面是上次结果）` : '正在连接市场…')}</span>
       </div>
       <div class="mk-head-actions">
         ${personaTryBackup
@@ -228,16 +230,20 @@ function renderPersonaList() {
     return;
   }
   const list = personaVisible();
+  const staleBar = (st.error && st.all.length)
+    ? `<div class="mk-empty mk-err">刷新失败：${esc(st.error)}（下面是上次成功加载的结果）<br><button class="btn" type="button" data-pm-refresh>重试</button></div>`
+    : '';
   if (!list.length) {
-    box.innerHTML = st.all.length
+    box.innerHTML = staleBar + (st.all.length
       ? '<div class="mk-empty">没有匹配的人设，换个关键词或分类试试。</div>'
-      : '<div class="mk-empty">人设市场里还没有上架的条目。</div>';
+      : '<div class="mk-empty">人设市场里还没有上架的条目。</div>');
+    if (staleBar) bindPersonaList();
     return;
   }
 
   const applied = personaAppliedIds();
 
-  box.innerHTML = list.map((x) => {
+  box.innerHTML = staleBar + list.map((x) => {
     const isApplied = applied.has(x.id);
     const hue = personaHueOf(x.id || x.title);
     const desc = String(x.description || '暂无简介').replace(/\s+/g, ' ').trim();
@@ -343,7 +349,10 @@ async function loadPersonaMarket({ force = false } = {}) {
   if (st.loaded && !force) { renderPersonaShell(); return; }
   st.loading = true;
   st.error = '';
-  renderPersonaShell();
+  // 2026-11-29（静默失败专项 S2-4）：渲染放在 try 之外 —— 一旦它抛错，下面的
+  //   finally 不会执行，st.loading 永久为 true，此后 `if (st.loading) return`
+  //   把「刷新」按钮也静默吞掉（同型 bug 在 16-market.js 已修过）。
+  try { renderPersonaShell(); } catch { st.loading = false; throw new Error('人设市场渲染失败，已恢复'); }
   try {
     // 115s：与后端 marketFetch 的 90s 预算对齐（2026-10-20，详见 16-market.js 同处注释）
     const r = await api('/api/persona-market/list', { timeoutMs: 115000 });
@@ -448,15 +457,21 @@ function openPersonaPreview({ title, text, author = '', trigger = null, action =
   try { panel.querySelector('.pm-prev-x')?.focus(); } catch { /* 焦点失败不影响显示 */ }
 }
 
+// 2026-11-18 修（P2）：预览请求要带代际号 —— 连点 A、B 两张卡时，A 的慢响应会把
+// B 的预览盖掉，而按钮绑的还是 A。
+let personaPreviewSeq = 0;
+
 async function personaPreview(id, btn) {
   const pid = String(id || '');
   const meta = personaState.all.find((x) => x.id === pid);
   const title = meta?.title || pid;
+  const seq = ++personaPreviewSeq;
 
   const old = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = '读取中…'; }
   try {
     const item = await personaFetchPrompt(pid);
+    if (seq !== personaPreviewSeq) return;   // 已经切到别的卡片，丢弃过期响应
     openPersonaPreview({
       title,
       text: String(item.prompt || ''),
@@ -477,6 +492,11 @@ async function personaPreview(id, btn) {
    监听无条件移除（放在最前面）：页面被整体重渲染后 #pm-preview 可能已换过节点，
    若先判 hidden 就 return，旧监听会一直挂在 document 上。 */
 function closePersonaPreview() {
+  // ⚠️ 2026-11-20 修（P2）：关闭的同时作废在途的预览请求。
+  //    此前只有「再点另一张卡」会推进代际号；点完预览立刻切页（switchTab 会调
+  //    这里关浮层）时，几秒后到达的响应仍然通过 seq 守卫，把浮层凭空弹到
+  //    聊天页上、还抢走焦点。
+  personaPreviewSeq++;
   document.removeEventListener('keydown', personaPreviewEsc, true);
   const panel = document.getElementById('pm-preview');
   if (panel && !panel.hidden) {
@@ -494,6 +514,7 @@ function closePersonaPreview() {
    不拦一下会「关掉预览的同时把底下的页面也退一层」。 */
 function personaPreviewEsc(e) {
   if (e.key !== 'Escape') return;
+  if (e.defaultPrevented) return;   // 自绘下拉/其它层已消费
   const panel = document.getElementById('pm-preview');
   // getClientRects 为空 = 已被祖先 display:none 藏起来。
   // 注意不能用 offsetParent 判断：fixed 元素的 offsetParent 恒为 null。
@@ -558,12 +579,25 @@ function syncPersonaTrialBar() {
   nav.appendChild(btn);
 }
 
+let personaApplyInFlight = false;
+let personaUndoInFlight = false;
 async function personaApply(id, { applyNow = false } = {}, btn) {
   const pid = String(id || '');
   const meta = personaState.all.find((x) => x.id === pid);
   const name = meta?.title || pid;
   const label = applyNow ? '试用中' : '应用中';
 
+  // 2026-11-19 修（第三轮 P2）：函数级并发锁。personaTryBackup 是全局单例且
+  // applyNow 无并发防护 —— 快速连点 A、B 两卡试用时，A 建备份、B 因备份已存在
+  // 而跳过建（下方 if (applyNow && !personaTryBackup)），A 失败的 catch 把
+  // personaTryBackup 回滚成 A 调用前的 null，而 B 已成功改了 roleText → 唯一
+  // 还原入口被移除，后续试用因该条件永不再重建备份。串行化后该时序不可能发生。
+  if (personaApplyInFlight || personaUndoInFlight) {
+    personaToast('上一次试用/应用/还原还在进行中，稍候再试', 'warn');
+    if (btn) btn.disabled = false;
+    return;
+  }
+  personaApplyInFlight = true;
   const old = btn?.textContent;
   const bakBefore = personaTryBackup;   // 试用请求失败时要回滚（别留下指向"没成功的试用"的还原入口）
   if (btn) { btn.disabled = true; btn.textContent = `${label}…`; }
@@ -594,6 +628,15 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
       const d = await api('/api/config');
       if (d && typeof d === 'object' && d.persona) state.config = d;
     } catch { /* 刷新失败不阻塞：本次操作本身已成功 */ }
+    // 2026-11-25 修（P1）：每次试用成功都要刷新 appliedRoleText（原实现只在
+    //   backup.id === pid 时写）。A→B 连续试用时备份仍指向 A，appliedRoleText
+    //   停在 A；还原时 cur(B) ≠ A → 被误判成"用户自己改过"，原人设入口被清掉。
+    //   GET 失败时写入空串 = 本轮不做文本比对（宁可允许还原，也不误判）。
+    if (applyNow && personaTryBackup) {
+      personaTryBackup.appliedRoleText = String(state.config?.persona?.roleText || '');
+      personaTryBackup.appliedId = pid;
+      personaTryBackup.title = name;   // 顶栏还原条显示当前试用的人设
+    }
     personaToast(
       applyNow
         // 2026-11-16：文案给出**具体位置**。还原入口现在是顶栏常驻按钮（见
@@ -622,18 +665,41 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
     }
     personaToast(`${label}失败：${e?.message || e}`, 'err');
     if (btn) { btn.disabled = false; btn.textContent = old; }
+  } finally {
+    personaApplyInFlight = false;
   }
 }
 
 /** 还原试用：把 persona.roleText 换回试用前那一份。 */
 async function personaUndoTry() {
   if (!personaTryBackup) return;
+  // 2026-11-25 修（P2）：还原与在途试用互斥。原实现只看 personaApplyInFlight
+  //   管 apply，还原自己不看锁 —— 试用 B 在途时点还原，还原先成功并移除入口，
+  //   B 回包后 final roleText=B，用户看到“已还原”却回不去。
+  if (personaApplyInFlight) {
+    personaToast('上一次试用/应用还在进行中，稍候再还原', 'warn');
+    return;
+  }
+  if (personaUndoInFlight) return;
+  personaUndoInFlight = true;
   const bak = personaTryBackup;
   try {
     const cfg = (typeof state !== 'undefined' && state.config) || {};
     const cur = String(cfg?.persona?.roleText || '');
     if (cur === bak.roleText) {
       personaToast('当前已经是试用前的人设了', 'warn');
+      // 2026-11-19 修（第三轮 P3）：早退不清 personaTryBackup、不同步顶栏 ——
+      // 「已是试用前状态」时顶栏还原入口永久残留（每次点都进这个分支）。
+      personaTryBackup = null;
+      try { syncPersonaTrialBar(); } catch { /* 忽略 */ }
+      return;
+    }
+    // 2026-11-23 修（P2）：只有“当前人设仍是这次试用写进去的那一张”才允许还原。
+    //   用户后来在「已安装 → 人设」里主动换了别人时，直接还原会把刚选的覆盖掉。
+    if (bak.appliedRoleText && cur !== bak.appliedRoleText) {
+      personaTryBackup = null;
+      try { syncPersonaTrialBar(); } catch { /* 忽略 */ }
+      personaToast('当前人设已经被你改过了（不是试用中的那一张），已取消还原，避免覆盖你后来选的人设。', 'warn');
       return;
     }
     // 走 POST /api/config（深合并，routes.js:3239）—— 只带 persona 这一个键，
@@ -649,6 +715,8 @@ async function personaUndoTry() {
     try { syncPersonaTrialBar(); } catch { /* 顶栏入口失败不影响还原本身 */ }
   } catch (e) {
     personaToast(`还原失败：${e?.message || e}`, 'err');
+  } finally {
+    personaUndoInFlight = false;
   }
 }
 

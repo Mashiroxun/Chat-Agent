@@ -15,7 +15,7 @@
 //   这三件事都符合"可插拔能力"的定位，而"决定走哪条路"是核心的职责。
 
 import { extractFrames, findFfmpeg, probeDuration } from './frames.js';
-import { withinWindow } from '../../src/elapsed.js';
+import { withinWindow, expiredSince } from '../../src/elapsed.js';
 
 let cfg = () => ({});
 let log = () => {};
@@ -97,7 +97,7 @@ function probeFfmpegInBackground() {
  */
 export function available() {
   // 失败结果超 60 秒自动重探：用户后来装好 ffmpeg 不需要重启就能恢复
-  if (ffmpegKnown === '' && Date.now() - probeAt > PROBE_RETRY_MS) ffmpegKnown = null;
+  if (ffmpegKnown === '' && expiredSince(probeAt, PROBE_RETRY_MS)) ffmpegKnown = null;
   if (ffmpegKnown === null) {
     probeFfmpegInBackground();
     // 「还在探测」= 尚不可用（保持悲观）。旧实现这里返回 ok:true，

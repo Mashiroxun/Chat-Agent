@@ -41,6 +41,7 @@ test('各类内容审查措辞都能认出来', () => {
     'flagged by the safety system',
     'moderation blocked',
     'sensitive content detected',
+    'Inappropriate input/output rejected for security reasons',
     '内容审核未通过',
     '请求触发内容安全策略',
   ];

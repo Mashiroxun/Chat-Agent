@@ -17,6 +17,9 @@ logs/
 docs/
 .workbuddy/
 plugin-data/
+# 审查/调试中间产物：曾因 electron/.zwork 里的旧 desktop-pet.js 被整树打进
+# 发布包、其悬空 import 让 check-package FAIL 卡死发版（2026-11-25）。
+.zwork/
 
 # ── 构建产物 ──────────────────────────────────────
 dist/

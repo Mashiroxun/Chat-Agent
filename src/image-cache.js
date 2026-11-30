@@ -8,11 +8,12 @@
 //
 // 所以：**入库时就地下载**（那时 url 是新鲜的 —— app.js 的注释里自己也写着
 // "媒体里的 url 此时是新鲜的"），落到 data/image-cache/，看图工具优先读本地缓存，
-// url 只作兜底。下载是**后台队列**（串行、不阻塞 ingest），失败就放弃（不重试，
+// url 只作兜底。下载是**后台队列**（2026-11-23 起 3 路并发，不阻塞 ingest），失败就放弃（不重试，
 // 免得拿过期 url 反复打 CDN）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { withinWindow } from './elapsed.js';
+import crypto from 'node:crypto';
+import { withinWindow, expiredSince, expiredSinceFile } from './elapsed.js';
 import { DATA_DIR, getConfig } from './config.js';
 import { logger } from './logger.js';
 import { validateImageUrl, safeFetchBinary } from './safe-fetch.js';
@@ -25,6 +26,13 @@ const PRUNE_INTERVAL_MS = 10 * 60 * 1000;           // 顺手清理的节流
 // r92：总量闸。TTL 之外的第二道防线 —— 活跃大群 3 天窗口内的入库量只受消息量
 // 约束，无字节上限时极端场景可到 GB 级。超限按 ts 最旧优先淘汰。
 const MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024;
+// 孤儿文件的最小年龄：文件先落盘、后写索引，中间有个窗口；
+// 太新的无主文件可能正在写，不能一刀切删掉。
+const ORPHAN_MIN_AGE_MS = 60 * 60 * 1000;
+// 缓存文件名：sha1 前 16 位（旧版 djb2 是 8 位）+ 图片扩展名。
+// 孤儿扫描只能碰这个形状的文件 —— 否则 index.json / *.tmp / 用户手放的文件
+// 都会被当成“无索引归属”删掉。
+const CACHE_FILE_RE = /^[0-9a-f]{8,32}\.(?:png|jpe?g|gif|webp|bmp)$/i;
 
 const dir = () => path.join(DATA_DIR, 'image-cache');
 const indexPath = () => path.join(dir(), 'index.json');
@@ -44,14 +52,66 @@ function extOf(contentType) {
   return '.jpg';
 }
 
+// 2026-11-18 修（P1）：索引读失败时不能拿空索引回写。
+//   原实现 `catch { index = {} }` 不区分"首次（ENOENT）"与"读不出来/解析失败"，
+//   下一次 saveIndex 就把空对象整份写回 index.json —— 此前登记的全部条目丢失，
+//   磁盘上的图片全部变成孤儿（prune 按索引遍历，永远清不到它们）。
+let indexDegraded = false;
+
 function loadIndex() {
-  if (index) return index;
-  try { index = JSON.parse(fs.readFileSync(indexPath(), 'utf8')) || {}; } catch { index = {}; }
+  // 2026-11-27 BUGHUNT-V2 BUG-C2：此前降级后 `if (index) return index` 让内存
+  // 永久停在 {}，磁盘索引即使修好也不再重读；saveIndex/prune 也全被 indexDegraded
+  // 锁死。现在允许重试：indexDegraded 只表示"上次读失败、暂不可写"，不阻止重读。
+  if (index && !indexDegraded) return index;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(indexPath(), 'utf8'));
+    // 合法 JSON 但根本不是对象（[] / null / 数字 / 字符串）同样不可用：
+    // 旧写法 `|| {}` 只兜住 null，数组会被当成索引继续用 —— JSON.stringify 会
+    // 丢掉挂在数组上的键，等于每次保存都"成功"但什么都没留下，分配/查找全错。
+    // 统一按"坏索引"处理，走下面的隔离重建。
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new SyntaxError('索引内容不是对象');
+    }
+    index = parsed;
+    if (indexDegraded) {
+      indexDegraded = false;
+      dirty = true;                     // 恢复后让后续 save/prune 正常工作
+      logger.info('image-cache', '索引读取已恢复');
+    }
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      // 文件真的不存在：首次启动或已被清理，空索引正常；若此前降级过则保持降级
+      index = indexDegraded ? (index || {}) : {};
+    } else if (error instanceof SyntaxError) {
+      // 2026-11-29 修（P2）：索引是空/NUL/坏 JSON 时旧实现永久降级、每次图片
+      //   缓存都打一条 error，却永远不重建。图片索引是可再生缓存：隔离坏文件、
+      //   从空索引重建即可，别让整个图片缓存永久停摆。
+      const bad = indexPath();
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      let moved = '';
+      try { moved = `${bad}.corrupt-${stamp}`; fs.renameSync(bad, moved); } catch { moved = ''; }
+      if (moved) {
+        index = {};
+        indexDegraded = false;
+        dirty = true;
+        logger.warn('image-cache', `索引损坏（${error?.message || error}），已隔离为 ${path.basename(moved)}，将重建索引`);
+      } else {
+        indexDegraded = true;
+        index = index || {};
+        logger.error('image-cache', `索引损坏且无法隔离（${error?.message || error}），本次运行不写索引`);
+      }
+    } else {
+      indexDegraded = true;
+      index = index || {};
+      logger.error('image-cache', `索引读取失败（${error?.code || error?.name || '解析失败'}：${error?.message || error}），本次运行不写索引，避免用空索引覆盖既有登记`);
+    }
+  }
   return index;
 }
 
 function saveIndex() {
   if (!dirty) return;
+  if (indexDegraded) return;            // 读失败过 → 一律不覆盖
   try {
     fs.mkdirSync(dir(), { recursive: true });
     const tmp = `${indexPath()}.tmp-${process.pid}`;
@@ -67,9 +127,11 @@ function keyOf(chatKey, mid, i) { return `${chatKey}|${mid}|${i}`; }
 
 /** 文件名：key 的散列 + 扩展名（不拿原文当文件名，免得奇形怪状的 mid 造出怪路径）。 */
 function fileNameOf(key, contentType) {
-  let h = 5381;
-  for (let i = 0; i < key.length; i++) h = ((h << 5) + h + key.charCodeAt(i)) >>> 0;
-  return `${h.toString(36)}${extOf(contentType)}`;
+  // ⚠️ 2026-11-18 修（P2）：原来是 32 位 djb2。按 2GB / 单图 ~200KB 估算约 1 万条目，
+  //   生日界下至少一次碰撞的概率约 1%（6.5 万条时 50%）。撞上就是后写的覆盖前一张，
+  //   而且 prune 删其中一条会把另一条的文件一起删掉。改用 sha1 前 16 位（64 bit）。
+  //   改名只影响新入库的文件；旧文件仍在索引里按原名引用，到期后被 TTL / 孤儿扫描清掉。
+  return `${crypto.createHash('sha1').update(key).digest('hex').slice(0, 16)}${extOf(contentType)}`;
 }
 
 function enabled() {
@@ -88,11 +150,16 @@ async function downloadOne(task) {
     const { buffer, contentType } = await safeFetchBinary(safeUrl);
     if (!buffer || !buffer.length) throw new Error('图片内容为空');
     if (buffer.length > MAX_BYTES) throw new Error(`图片超过 ${Math.round(MAX_BYTES / 1024 / 1024)}MB，不入缓存`);
+    // 2026-11-27 BUGHUNT-V1 BUG-3：CDN 错误页（HTTP 200 + text/html）此前被当图片
+    // 落盘，取缓存时拼成 data:text/html;base64,... 发给视觉模型。url 兜底路径有
+    // sniffImageType 校验，缓存路径漏了 —— 以**魔数探测**为准，不信响应头。
+    const mime = detectMime(buffer);
+    if (!mime) throw new Error(`响应不是图片（Content-Type=${String(contentType || '').slice(0, 40)}）`);
     const idx = loadIndex();
-    const file = fileNameOf(key, contentType);
+    const file = fileNameOf(key, mime);
     fs.mkdirSync(dir(), { recursive: true });
     fs.writeFileSync(path.join(dir(), file), buffer);
-    idx[key] = { file, contentType: String(contentType || 'image/jpeg').split(';')[0], bytes: buffer.length, ts: Date.now() };
+    idx[key] = { file, contentType: mime, bytes: buffer.length, ts: Date.now() };
     dirty = true;
     saveIndex();
     logger.info('image-cache', `已缓存 ${key}（${(buffer.length / 1024).toFixed(0)}KB）`);
@@ -106,12 +173,23 @@ async function downloadOne(task) {
 function pump() {
   if (pumping) return;
   pumping = true;
-  (async () => {
+  // 2026-11-23 修（P2）：原来逐张串行，繁忙群 60+ 张图排队时后面的图可能等到
+  // URL 过期（日志 8 天 62 次入库超时）。改成 3 路并发；saveIndex/writeFileSync
+  // 都是同步的，事件循环天然把落盘串起来，不会互相写坏。
+  const drain = async () => {
     while (queue.length) {
       const task = queue.shift();
       await downloadOne(task);
     }
-    pumping = false;
+  };
+  (async () => {
+    try {
+      await Promise.all(Array.from({ length: 3 }, drain));
+    } finally {
+      pumping = false;
+      // 收尾瞬间新入队的任务：enqueue 看到 pumping=true 会直接返回，这里补一脚。
+      if (queue.length) pump();
+    }
   })().catch(() => { pumping = false; });
 }
 
@@ -120,9 +198,12 @@ function prune() {
   if (withinWindow(lastPrune, PRUNE_INTERVAL_MS, now)) return;
   lastPrune = now;
   const idx = loadIndex();
+  // 索引读取失败时，内存里的 index 是空对象，磁盘上那份登记仍完整。
+  // 这时任何按索引做的删除（TTL / 总量 / 孤儿）都会把图片全部误删。
+  if (indexDegraded) return;
   let removed = 0;
   for (const [k, v] of Object.entries(idx)) {
-    if (now - Number(v.ts || 0) > MAX_AGE_MS) {
+    if (expiredSince(Number(v.ts || 0), MAX_AGE_MS, now)) {
       try { fs.unlinkSync(path.join(dir(), v.file)); } catch { /* 已经不在了 */ }
       delete idx[k];
       removed += 1;
@@ -141,6 +222,29 @@ function prune() {
     }
     if (removed) logger.info('image-cache', `缓存超过总量上限，已淘汰最旧的 ${removed} 张`);
   }
+  // 2026-11-18 修（P2）：扫一遍孤儿文件。
+  //   原 prune 只遍历索引条目，于是「文件已落盘、索引没写成 / 进程被杀」留下的
+  //   文件既不计入 bytes，也不会被 TTL 或总量闸淘汰 —— 磁盘上会慢慢堆积看不见的
+  //   垃圾（image-cache 曾是 data 目录最大的增长点）。这里按目录扫，删掉不在索引里
+  //   且已存在超过 1 小时的文件。
+  try {
+    const known = new Set(Object.values(idx).map((v) => String(v?.file || '')));
+    // 2026-11-27：文件 mtime 用 expiredSinceFile（带时钟偏差容差）
+    const orphanExpired = (mtimeMs) => expiredSinceFile(mtimeMs, ORPHAN_MIN_AGE_MS);
+    let orphans = 0;
+    for (const f of fs.readdirSync(dir())) {
+      if (known.has(f)) continue;
+      // 只清理“看起来像缓存图片”的文件。index.json 自身、写入中的 *.tmp、
+      // 以及用户/其它模块放在目录里的文件一律不动。
+      if (f === 'index.json' || /\.tmp$/i.test(f) || !CACHE_FILE_RE.test(f)) continue;
+      try {
+        const st = fs.statSync(path.join(dir(), f));
+        if (orphanExpired(st.mtimeMs)) { fs.unlinkSync(path.join(dir(), f)); orphans += 1; }
+      } catch { /* 并发删掉了 / 读不了：跳过 */ }
+    }
+    if (orphans) logger.info('image-cache', `清理无索引归属的缓存文件 ${orphans} 个`);
+  } catch { /* 目录不存在 */ }
+
   if (removed) { dirty = true; saveIndex(); logger.info('image-cache', `清理过期缓存 ${removed} 张`); }
 }
 
@@ -200,7 +304,16 @@ export function cacheLocalImage(chatKey, mid, index_, absPath, contentType = '')
     //    buildOwnerAttachments）已经按扩展名分过类，走到这里还认不出来的
     //    （伪装扩展名、空文件、损坏文件）本就不是图 —— 兜底成 jpg 会让一个
     //    .txt 也被当成图片收进缓存，模型那边得到一张打不开的"图"。
-    const mime = String(contentType || detectMime(buffer) || '').split(';')[0].trim();
+    // 2026-11-28 修（审查 P3）：原来只信调用方的 contentType（`^image\/` 即过）——
+    // 传 image/svg+xml 这类魔数识别不出的类型时照存，读回 detectMime=null 摘索引
+    // 变孤儿（indexDegraded 期间孤儿清理也被跳过）。现在魔数优先：能探出来就
+    // 用探测值；探不出来且 contentType 也不在常见位图白名单内 → 拒收。
+    const sniffed = detectMime(buffer);
+    const claimed = String(contentType || '').split(';')[0].trim();
+    const mime = sniffed || claimed;
+    if (!sniffed && !/^image\/(?:png|jpeg|gif|webp|bmp|avif)$/i.test(claimed)) {
+      return { ok: false, error: '不是图片文件（魔数与类型声明均无法识别）' };
+    }
     if (!/^image\//i.test(mime)) return { ok: false, error: '不是图片文件' };
     if (!enabled()) return { ok: false, error: '图片缓存已关闭（或磁盘紧张）' };
     const key = keyOf(chatKey, String(mid ?? ''), Number(index_) || 0);
@@ -229,11 +342,22 @@ export function lookupCachedImage(chatKey, mid, index_) {
   if (!v) return null;
   try {
     const buffer = fs.readFileSync(path.join(dir(), v.file));
-    return { buffer, contentType: v.contentType || 'image/jpeg' };
-  } catch {
-    delete idx[key];                             // 文件没了（被手动清掉/盘异常）：顺手摘掉索引
-    dirty = true;
-    saveIndex();
+    // BUG-3 兜底：历史污染缓存（旧版本无魔数校验写入的 HTML）在读时再验一次，
+    // 非图片直接当未命中，让调用方走 url 兜底；同时摘掉索引避免反复读到坏档。
+    const mime = detectMime(buffer);
+    if (!mime) {
+      delete idx[key]; dirty = true; saveIndex();
+      return null;
+    }
+    return { buffer, contentType: mime };
+  } catch (error) {
+    // 只有“文件真的不存在”才摘索引。EBUSY/EPERM 是杀软/索引器临时占用，
+    // 当成没了会把一份还能用的缓存永久删掉。
+    if (error?.code === 'ENOENT') {
+      delete idx[key];
+      dirty = true;
+      saveIndex();
+    }
     return null;
   }
 }

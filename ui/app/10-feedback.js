@@ -14,10 +14,17 @@ function openBlocklistModal() {
   const pending = structuredClone(cfg.blocklist || {});
   // 全局屏蔽名单（所有群+私聊都生效）的工作副本
   let pendingGlobal = new Set((cfg.globalBlocklist || []).map(String));
+  // 回包前用户点过 ⊘ 的号码：云端回包只能以云端为底、这些号码保留本地选择，
+  // 否则"以为屏蔽了"但回包把 ⊘ 冲掉，结果根本没保存（R13 P2）。
+  const globalTouched = new Set();
   // 云端是全局名单的权威来源；打开弹窗时先刷新一次，失败继续显示本地缓存。
   api('/api/community/blocklist').then((d) => {
     if (!d.ok || !Array.isArray(d.ids)) return;
-    pendingGlobal = new Set(d.ids.map(String));
+    const merged = new Set(d.ids.map(String));
+    for (const id of globalTouched) {
+      if (pendingGlobal.has(id)) merged.add(id); else merged.delete(id);
+    }
+    pendingGlobal = merged;
     // ⚠️ 2026-11-16 审查修复：成员还没拉回来时**不要重绘** —— 那会把
     // "正在拉取群成员…"的 loading 态冲掉，列表变成"没有匹配的群员"，
     // 看起来像这个群没人（其实是还没到）。等成员就绪后那次渲染自然会带上 ⊘ 状态。
@@ -119,6 +126,7 @@ function openBlocklistModal() {
         e.stopPropagation();
         const uid = String(btn.dataset.uid);
         if (pendingGlobal.has(uid)) pendingGlobal.delete(uid); else pendingGlobal.add(uid);
+        globalTouched.add(uid);
         statusEl.textContent = pendingGlobal.size ? `全局屏蔽 ${pendingGlobal.size} 人（所有群+私聊）` : '';
         renderRight();
       });
@@ -153,10 +161,15 @@ function openBlocklistModal() {
     }
   }
 
-  overlay.querySelector('#bl-cancel').addEventListener('click', () => closeModelModal(overlay));
+  const blCancel = overlay.querySelector('#bl-cancel');
+  blCancel.addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#bl-save').addEventListener('click', async () => {
     const saveBtn = overlay.querySelector('#bl-save');
     saveBtn.disabled = true;
+    // 2026-11-25 修（P2）：保存期间禁止取消/×/Esc 关闭。原实现本地配置已经落盘，
+    //   云端名单还在途；用户此时关窗会看不到"云端更新失败"，且弹窗状态与实际不符。
+    overlay.__blockClose = true;
+    try { if (blCancel) blCancel.disabled = true; } catch { /* ignore */ }
     statusEl.textContent = '保存中…';
     try {
       // 群级屏蔽仍保存在本机；全局名单改走云端共享接口。
@@ -167,14 +180,27 @@ function openBlocklistModal() {
       state.config = localData.config;
       const cloud = await api('/api/community/blocklist', {
         method: 'POST',
-        body: JSON.stringify({ ids: [...pendingGlobal], mode: 'replace' })
+        body: JSON.stringify({ ids: [...pendingGlobal], mode: 'replace' }),
+        timeoutMs: 15000
       });
       if (!cloud.ok) throw new Error(cloud.error || '云端名单更新失败');
       if (cloud.warning) qaAlert(`注意：${cloud.warning}`);
+      overlay.__blockClose = false;   // 允许 closeModelModal 真正关闭
       closeModelModal(overlay);
     } catch (e) {
       statusEl.textContent = `保存失败：${e.message}`;
       saveBtn.disabled = false;
+    } finally {
+      overlay.__blockClose = false;
+      try { if (blCancel) blCancel.disabled = false; } catch { /* ignore */ }
+      // 2026-11-25 修（P2）：保存期间用户按 Esc/× 想关窗，被 __blockClose 挡下后
+      // requestClose 记了 __closeRequested。这里保存已收尾，兑现那次关闭请求 ——
+      // 避免弹窗卡在"关不掉"的状态（closeModelModal 自带 _closingDone 幂等守卫，
+      // 成功分支已主动关过的话这里再调用是安全的空操作）。
+      if (overlay.__closeRequested) {
+        overlay.__closeRequested = false;
+        closeModelModal(overlay);
+      }
     }
   });
 
@@ -294,11 +320,21 @@ function openFeedbackModal() {
   $q('#fb-text').addEventListener('input', saveDraft);
 
   // ── 图片九宫格 ──
+  // 2026-11-19 修（首轮 P3）：state2.images 正常路径来自 canvas.toDataURL
+  // （安全 base64），但**草稿恢复**时来自 localStorage，只做 slice(0,9) 未校验
+  // 格式 —— 篡改本地存储可让 `src="${d}"` 逃逸属性（内联事件被 CSP 拦、利用
+  // 受限，属防御性缺口）。渲染前只放行 data:image/ 与 http(s) 两类，其余丢弃。
+  const fbImgSrcOk = (d) => /^data:image\//.test(d) || /^https?:\/\//i.test(d);
   function renderImgs() {
     const cnt = $q('#fb-img-count');
+    const imgs = state2.images.filter(fbImgSrcOk);
+    if (imgs.length !== state2.images.length) {
+      state2.images = imgs;
+      saveDraft();
+    }
     if (cnt) cnt.textContent = state2.images.length;
     $q('#fb-imgs').innerHTML = state2.images.map((d, i) => `
-      <div class="fb-img"><img src="${d}" alt="附图${i + 1}" />
+      <div class="fb-img"><img src="${esc(d)}" alt="附图${i + 1}" />
         <button class="fb-img-del" type="button" data-i="${i}" aria-label="移除这张图片" title="移除">×</button></div>`).join('');
     $q('#fb-imgs').querySelectorAll('.fb-img-del').forEach((el) => {
       el.addEventListener('click', () => {
@@ -381,26 +417,43 @@ function openFeedbackModal() {
       submitBtn.disabled = false;
       return;
     }
+    // 2026-11-23 修（P2）：验证码等待期间用户可能已经关掉弹窗。旧代码继续上传，
+    // 还会对已移除的 overlay 调 closeModelModal 并弹“已上传”。关掉就彻底停手。
+    if (overlay._closingDone || !overlay.isConnected) return;
+    // 2026-11-25 修（P2）：上传期间冻结"返回修改"。请求体在这一刻已经序列化，
+    // 用户回退改字/删图不会进请求，成功后草稿却被清掉 —— 静默丢内容。
+    const payload = {
+      nickname: $q('#fb-nickname').value.trim(),
+      text: $q('#fb-text').value.trim(),
+      images: Array.isArray(state2.images) ? state2.images.slice() : []
+    };
+    backBtn.disabled = true;
+    const ac = new AbortController();
+    overlay.__onClose = () => { try { ac.abort(new Error('窗口已关闭')); } catch { /* ignore */ } };
     hint.textContent = '上传中…';
     try {
       const res = await fetch(`${COMMUNITY_API}/comment`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({
-          nickname: $q('#fb-nickname').value.trim(),
-          text: $q('#fb-text').value.trim(),
-          images: state2.images,
-          captchaVerifyParam
-        })
+        body: JSON.stringify({ ...payload, captchaVerifyParam }),
+        signal: ac.signal
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) throw new Error(data.error || httpStatusText(res.status));
+      // 关窗/取消：请求已中止或结果已无意义。不删草稿、不弹成功。
+      if (ac.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
+      if (!res.ok || data.ok !== true) throw new Error(data.error || httpStatusText(res.status));
       localStorage.removeItem(FB_DRAFT_KEY);   // 上传成功才清草稿
+      overlay.__onClose = null;
       closeModelModal(overlay);
       showUploadToast('意见已上传，感谢反馈！', 'https://kondius.cn/qq-agent/comments');
     } catch (err) {
+      if (ac.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
       hint.textContent = `上传失败：${err.message}（内容已保存在本机，可稍后再试）`;
       submitBtn.disabled = false;
+      backBtn.disabled = false;
+    } finally {
+      overlay.__onClose = null;
+      if (overlay.isConnected) backBtn.disabled = false;
     }
   });
 }
@@ -496,7 +549,19 @@ function enterQuoteMode() {
   } catch { /* 全屏页模块没加载时忽略 */ }
   syncQuoteButtons();
   switchTab('chats');
-  if (state.currentChatKey) renderChatMessages();   // 重建出勾选框
+  if (state.currentChatKey) {
+    // 2026-11-23 修（P2）：原来调 renderChatMessages() 会把分页重置为第一页并
+    //   整块重建（scrollTop 归零）。用户刚往下翻了几页找金句，一进勾选模式就
+    //   弹回顶部。这里只重建 tbody 并保留 chatMsgLimit / 滚动位置。
+    const box = $('#chat-detail');
+    const keepTop = box ? box.scrollTop : 0;
+    if ($('#chat-msg-body')) {
+      updateChatMessagesBody(false);
+      if (box) box.scrollTop = keepTop;
+    } else {
+      renderChatMessages();
+    }
+  }
 }
 
 function exitQuoteMode() {
@@ -532,7 +597,7 @@ function openQuoteConfirmModal() {
         <input type="text" id="q-nickname" maxlength="32" placeholder="怎么称呼你" value="${esc(lastNickname)}" /></div>
       <div style="max-height:320px;overflow-y:auto;border:none;border-radius:10px;padding:10px;font-size:12.5px;box-shadow:var(--press-sm)">
         ${picked.map((m) => `<div style="margin-bottom:8px">
-          <span class="muted">${esc(m.self ? '🤖 ' : '')}${esc(m.senderName || '?')}：</span>${esc(String(m.text || '').slice(0, 200))}
+          <span class="muted">${esc(m.self ? '🤖 ' : '')}${esc(m.senderName || '?')}：</span>${esc(clipChars(m.text, 200))}
         </div>`).join('')}
       </div>
       <div id="q-hint" class="muted" style="font-size:12px"></div>`,
@@ -546,21 +611,26 @@ function openQuoteConfirmModal() {
     const hint = overlay.querySelector('#q-hint');
     if (!nickname) { hint.textContent = '先填个昵称'; return; }
     overlay.querySelector('#q-submit').disabled = true;
+    let uploadAc = null;
     try {
       // ── 先取图：QQ 图床 URL 会过期（老消息全网 400），
       //    让本地后端走 OneBot get_image 从 NapCat 缓存里把原图读出来转 dataURL，
       //      随消息一起上传 —— 服务器不再依赖 URL 时效。
       const mediaItems = [];
-      const mediaOwners = [];   // 记录每个 item 属于哪条消息，方便回填
+      const mediaOwner = [];    // 每个 item 属于哪条消息
+      const mediaSlot = [];     // 每个 item 是这条消息里**第几张**（保持原顺序）
       for (const m of picked) {
+        let slot = 0;
         for (const x of (Array.isArray(m.media) ? m.media : [])) {
           if (x && (x.url || x.file)) {
             mediaItems.push({ file: x.file || '', url: x.url || '' });
-            mediaOwners.push(m);
+            mediaOwner.push(m);
+            mediaSlot.push(slot++);
           }
         }
       }
-      const dataUrls = new Map();   // message -> [dataUrl,...]
+      // message -> 按媒体下标对齐的数据（失败项留空，不能把后面的图前移）
+      const dataUrls = new Map();
       if (mediaItems.length) {
         hint.textContent = `正在从本地缓存取图（${mediaItems.length} 张）…`;
         try {
@@ -568,17 +638,20 @@ function openQuoteConfirmModal() {
             method: 'POST', body: JSON.stringify({ items: mediaItems })
           });
           (r.results || []).forEach((res, i) => {
-            if (res?.dataUrl) {
-              const m = mediaOwners[i];
-              if (!dataUrls.has(m)) dataUrls.set(m, []);
-              dataUrls.get(m).push(res.dataUrl);
-            }
+            if (!res?.dataUrl) return;
+            const m = mediaOwner[i];
+            if (!m) return;
+            if (!dataUrls.has(m)) dataUrls.set(m, []);
+            dataUrls.get(m)[mediaSlot[i]] = res.dataUrl;
           });
           hint.textContent = `取到 ${[...dataUrls.values()].flat().length}/${mediaItems.length} 张图，上传中…`;
         } catch { hint.textContent = '取图失败（按无图上传），上传中…'; }
       } else {
         hint.textContent = '上传中…';
       }
+      // 2026-11-25 修（P3）：取图后、弹人机验证前再判一次活。用户可能在取图
+      //   期间关窗；原实现会对着已关闭的窗口凭空弹滑块，白做一次验证。
+      if (overlay._closingDone || !overlay.isConnected) return;
       // ── 人机验证（2026-10-17）：kondius.cn 上传端点强制校验 captchaVerifyParam，
       //    缺失一律 403「请先完成人机验证」。弹滑块通过后把 param 带上。
       hint.textContent = '请完成人机验证…';
@@ -590,42 +663,65 @@ function openQuoteConfirmModal() {
         overlay.querySelector('#q-submit').disabled = false;
         return;
       }
+      // 2026-11-23 修（P2）：验证码期间关窗（×/Esc/取消）后不要继续上传。
+      if (overlay._closingDone || !overlay.isConnected) return;
       hint.textContent = '上传中…';
+      // 2026-11-25 修（P1）：上传请求可中止。关窗后不再让请求跑完并静默提交，
+      //   否则用户以为取消了，金句墙却多一条 / 意见草稿被删。
+      const ac = new AbortController();
+      uploadAc = ac;
+      overlay.__onClose = () => { try { ac.abort(new Error('窗口已关闭')); } catch { /* ignore */ } };
       const res = await fetch(`${COMMUNITY_API}/holyshits`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
+        signal: ac.signal,
         body: JSON.stringify({
           nickname,
           captchaVerifyParam,
           // 不传 chatKey / chatName：金句墙只展示时间和收录人，群信息不出本机
           messages: picked.map((m) => {
             const dus = dataUrls.get(m) || [];
-            let di = 0;
+            let slot = 0;
             return {
               ts: m.ts, senderName: m.senderName, text: m.text,
               self: !!m.self,
               media: (Array.isArray(m.media) ? m.media : [])
                 .filter((x) => x && (x.url || x.file))
-                .map((x) => ({
-                  kind: 'image',
-                  url: x.url || '',
-                  file: x.file || '',
-                  // 取到就带上（服务器直接落盘）；取不到服务器再尝试 URL 下载
-                  ...(dus[di] ? { dataUrl: dus[di++] } : {})
-                }))
+                .map((x) => {
+                  const du = dus[slot++];
+                  // 2026-11-27 BUGHUNT-Y3 BUG-3：本机媒体 file 常是
+                  // C:/Users/.../NapCat/cache/xxx.jpg 这样的绝对路径，原样发往公开
+                  // 服务器会泄露用户目录结构与昵称。有 dataUrl 时根本不需要 file；
+                  // 没有时只传文件名（basename），绝不传路径。
+                  const safeFile = x.file ? String(x.file).split(/[\\/]/).pop() : '';
+                  return {
+                    kind: 'image',
+                    url: x.url || '',
+                    file: du ? '' : safeFile,
+                    // 取到就带上（服务器直接落盘）；取不到服务器再尝试 URL 下载。
+                    // 用**原媒体下标**回填：前一张失败时，后一张不能顶到它的位置。
+                    ...(du ? { dataUrl: du } : {})
+                  };
+                })
             };
           })
         })
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || data.ok === false) throw new Error(data.error || httpStatusText(res.status));
+      if (uploadAc?.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
+      if (!res.ok || data.ok !== true) throw new Error(data.error || httpStatusText(res.status));
       localStorage.setItem('qqa-quote-nickname', nickname);
+      overlay.__onClose = null;
       closeModelModal(overlay);
       exitQuoteMode();
       showUploadToast('金句已收录！', 'https://kondius.cn/qq-agent/holyshits');
     } catch (err) {
+      if (uploadAc?.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
       hint.textContent = `上传失败：${err.message}`;
       overlay.querySelector('#q-submit').disabled = false;
+    } finally {
+      overlay.__onClose = null;
+      uploadAc = null;
     }
   });
 }
@@ -662,8 +758,22 @@ $('#session-clear-btn')?.addEventListener('click', async () => {
   })) return;
   try {
     const r = await api('/api/sessions/clear-finished', { method: 'POST' });
-    state.currentSessionId = null;
-    $('#session-detail').innerHTML = '<div class="empty-hint">← 选择左侧会话查看完整过程</div>';
+    // ⚠️ 2026-11-20 修（P2）：只在"当前选中的会话确实会被清掉 / 本来没选中"时
+    // 才清空选中态。清空在途期间用户可能已经点开一条**运行中**的会话 ——
+    // 那条不会被删，选择不该被这次响应覆盖（否则高亮消失、详情停止刷新）。
+    const cur = (state.sessions || []).find((s) => s.id === state.currentSessionId);
+    const curGone = !cur || (cur.status !== 'running' && cur.status !== 'waiting');
+    if (curGone) {
+      state.currentSessionId = null;
+      state.sessionDetail = null;
+      if (typeof lastDetailFp !== 'undefined') lastDetailFp = null;
+    }
+    // 全屏会话页（15 号）里 #session-detail 装着 #cc-cards 骨架，直写会冲掉它；
+    // 紧接着的 loadSessions 会让 15 号自愈重建，这里只处理普通控制台页。
+    const detailEl = $('#session-detail');
+    if (curGone && detailEl && !detailEl.querySelector('#cc-cards')) {
+      detailEl.innerHTML = '<div class="empty-hint">← 选择左侧会话查看完整过程</div>';
+    }
     await loadSessions({ quiet: true });
     renderSessionList();
   } catch (e) {
@@ -771,6 +881,10 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
     sendBtn.disabled = true;
     sendBtn.setAttribute('aria-busy', 'true');
     if (cancelBtn) cancelBtn.disabled = true;
+    // 2026-11-29（SILENT-5 S4）：循环里两处 `if (!overlay.isConnected) return`
+    //   会跳过函数末尾的 sending=false —— sending 永久为真，closeBroadcast 的
+    //   `if (sending) return` 让 Esc/遮罩/关闭键全废。用 try/finally 兜住复位。
+    try {
     const results = [];
     for (const key of picked) {
       // ⚠️ 每轮开头判活：弹窗若已从文档移除（页面重渲染 / 别的路径关掉了它），
@@ -815,6 +929,8 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
       // 明确接到「关闭」上。
       try { cancelBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
     }
-    sending = false;
+    } finally {
+      sending = false;
+    }
   });
 });

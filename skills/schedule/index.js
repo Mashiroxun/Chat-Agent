@@ -37,6 +37,12 @@ const dataFile = () => path.join(DATA_DIR, 'skills', 'schedule', 'schedules.json
 /** 工具 ctx 里才拿得到的东西，第一次调用工具时存下来给后台轮询用。 */
 const captured = { reminders: null, sender: null, chatKey: '' };
 let timer = null;
+let firstTimer = null;   // 首跑定时器（deactivate 时一并清）
+
+/** 当前会话标识。日程按会话隔离，缺失就不读/不写——不能退化成全局。 */
+function ownerKeyOf(ctx) {
+  return String(ctx?.chatKey || '').trim();
+}
 
 // ── 时间解析（纯函数） ────────────────────────────────────────────────────
 
@@ -76,13 +82,17 @@ export function parseClock(text) {
   }
   const cn = t.match(/(\d{1,2}|[一二两三四五六七八九十]{1,3})\s*[点时]\s*(半|一刻|(\d{1,2}|[一二三四五六七八九十]{1,3})\s*分?)?/);
   if (cn) {
-    const h = cnNum(cn[1]);
-    if (Number.isFinite(h) && h <= 23) {
+    const raw = cnNum(cn[1]);
+    // 2026-11-24 修（P3）："今晚24点 / 晚上24点"是次日零点的口语写法。
+    //   原来这里要求 h<=23，"24点"被拒 → clock=null → 落到默认 19:00。
+    //   归一为 0 点，is24=true 防止 applyMeridian 再按"小数字算下午"猜测。
+    if (Number.isFinite(raw) && raw <= 24) {
+      const h = raw === 24 ? 0 : raw;
       let m = 0;
       if (cn[2] === '半') m = 30;
       else if (cn[2] === '一刻') m = 15;
       else if (cn[3]) m = cnNum(cn[3]);
-      return { h, m: Number.isFinite(m) ? Math.min(59, m) : 0, is24: false };
+      return { h, m: Number.isFinite(m) ? Math.min(59, m) : 0, is24: raw === 24 };
     }
   }
   return null;
@@ -95,11 +105,20 @@ export function parseClock(text) {
 export function applyMeridian(h, m, text, policy = 'pm', is24 = false) {
   const t = normText(text);
   let hh = h;
-  if (/凌晨|清晨|早上|早晨|上午/.test(t)) {
+  if (/凌晨|清晨|早上|早晨|上午|明早|明晨/.test(t)) {
     if (hh === 12) hh = 0;
   } else if (/中午|晌午|正午/.test(t)) {
-    if (hh < 12) hh = 12;
-  } else if (/下午|傍晚|晚上|夜里|夜晚|半夜|今晚|明晚/.test(t)) {
+    // 2026-11-24 修（P3）："中午1点"是下午 13:00，不是 12:00。
+    if (hh >= 1 && hh < 12) hh += 12;
+  } else if (/晚上|夜里|夜晚|半夜|今晚|明晚/.test(t)) {
+    // ⚠️ 2026-11-23 修（P2）：晚上/半夜 12 点 = 次日 00:00，不是中午 12:00。
+    //   原来这里 `hh < 12` 不成立就原样保留 12，于是“今晚12点关灯”被排到中午。
+    // 2026-11-24 修（P2）：0 点同属"夜里"语义，不能当 1~11 点 +12 变成中午 12:00；
+    //   "今晚0点""明晚0点"应归到 00:00，由步骤③.5 顺延到次日。
+    if (hh === 0 || hh === 12) hh = 0;
+    else if (hh < 12) hh += 12;
+  } else if (/下午|傍晚/.test(t)) {
+    // 下午 12 点仍是中午 12:00（与“晚上 12 点”区分开）
     if (hh < 12) hh += 12;
   } else if (!is24 && policy === 'pm' && hh >= 1 && hh <= 7) {
     hh += 12;                                       // "三点开会" 默认按下午三点
@@ -113,10 +132,19 @@ export function applyMeridian(h, m, text, policy = 'pm', is24 = false) {
  */
 export function parseOffset(text) {
   const t = normText(text);
+  // 2026-11-27 BUGHUNT-X2 BUG-1：此前只匹配"(非数字)半…小时"，
+  // "一个半小时/两个半小时"里的"半"前面是"个"，会命中 30 分钟（应为 90/150）。
+  // 先处理"N 个半小时"，再处理单独的"半小时"。
+  const halfHour = t.match(/(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*个?\s*半\s*个?\s*小时/);
+  if (halfHour) {
+    const n = cnNum(halfHour[1]);
+    if (Number.isFinite(n) && n > 0) return (n * 60 + 30) * 60000;
+  }
   if (/(?:^|[^\d])半\s*个?\s*小时/.test(t)) return 30 * 60000;
-  const h = t.match(/(\d{1,3}|[一二三四五六七八九十]{1,3})\s*(?:个小时|小时|钟头|h)\s*[后後]?/i);
+  const h = t.match(/(\d{1,3}(?:\.\d+)?|[一二三四五六七八九十]{1,3})\s*(?:个小时|小时|钟头|h)\s*[后後]?/i);
   if (h) {
-    const n = cnNum(h[1]);
+    // "1.5小时后" 不能只取小数点后的 5（R13 P2）；cnNum 不认小数，单独走 Number。
+    const n = /^\d+(?:\.\d+)?$/.test(h[1]) ? Number(h[1]) : cnNum(h[1]);
     if (Number.isFinite(n)) return n * 3600000;
   }
   const mi = t.match(/(\d{1,3}|[一二三四五六七八九十]{1,3})\s*分钟\s*[后後]?/);
@@ -138,9 +166,16 @@ export function parseDay(text, now = Date.now()) {
   d.setHours(0, 0, 0, 0);
   const none = { date: d, fromWeekday: false, next: false };
 
+  // 2026-11-24 修（P2）：日期回读校验。setFullYear/setMonth 会把不存在的日期
+  //   （非闰年 2 月 29 日、4 月 31 日）静默溢出到别的月份，随后顺推又推到明年，
+  //   用户看到"已添加"却设错。这里统一回读，溢出则标 invalidDate 交给 parseWhen 报错。
+  const bad = (label) => ({ ...none, invalidDate: label });
   const full = t.match(/(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?/);
   if (full) {
-    d.setFullYear(Number(full[1]), Number(full[2]) - 1, Number(full[3]));
+    const y = Number(full[1]); const mo = Number(full[2]); const da = Number(full[3]);
+    const probe = new Date(y, mo - 1, da);
+    if (probe.getFullYear() !== y || probe.getMonth() !== mo - 1 || probe.getDate() !== da) return bad(full[0]);
+    d.setFullYear(y, mo - 1, da);
     return { date: d, fromWeekday: false, next: false };
   }
   const md = t.match(/(?:^|[^\d:])(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?/);
@@ -148,6 +183,23 @@ export function parseDay(text, now = Date.now()) {
     const mo = Number(md[1]);
     const da = Number(md[2]);
     if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
+      const probe = new Date(d.getFullYear(), mo - 1, da);
+      if (probe.getMonth() !== mo - 1 || probe.getDate() !== da) {
+        // 2026-11-25 修（历轮暂缓项复核）：没写年份的"2月29日"按当前年 probe 会
+        //   失败（2027 年报"日期不存在"，而用户本意常是下一个闰年 2028）。
+        //   既有测试明确要求非闰年 2/29 返回不可解析，故不改判据、只在文案里
+        //   提示写年份（给出下一个闰年），既不破坏测试又让用户能一次改对。
+        if (mo === 2 && da === 29) {
+          const thisYear = d.getFullYear();
+          for (let k = 1; k <= 8; k += 1) {
+            const y = thisYear + k;
+            if (new Date(y, 1, 29).getDate() === 29) {
+              return { ...bad(md[0]), leapHint: y };
+            }
+          }
+        }
+        return bad(md[0]);
+      }
       d.setMonth(mo - 1, da);
       if (d.getTime() < new Date(now).setHours(0, 0, 0, 0)) d.setFullYear(d.getFullYear() + 1);
       return { date: d, fromWeekday: false, next: false };
@@ -156,20 +208,38 @@ export function parseDay(text, now = Date.now()) {
 
   if (/大后天/.test(t)) d.setDate(d.getDate() + 3);
   else if (/后天/.test(t)) d.setDate(d.getDate() + 2);
-  else if (/明日|明天/.test(t)) d.setDate(d.getDate() + 1);
+  // 2026-11-23 修（P2）：明晚/明早/明晨也是“明天”，旧实现只认“明天/明日”。
+  //   于是“明早7点”日期停在今天、还被 applyMeridian 当成下午 7 点。
+  else if (/明日|明天|明晚|明早|明晨/.test(t)) d.setDate(d.getDate() + 1);
   else if (/今天|今日|今晚|今早|今夜|今晨/.test(t)) { /* 就是今天 */ }
   else {
-    const rel = t.match(/(\d{1,3}|[一二三四五六七八九十]{1,3})\s*(?:天|日)\s*[后後]/);
+    // 2026-11-27 BUGHUNT-X2 BUG-2：此前只认"天/日"，"一周后/两周后/3周后"
+    // 落到今天（且 past=false，无过期提示）。补认周单位，按 7 天换算。
+    const rel = t.match(/(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(天|日|周|星期|礼拜)\s*[后後]/);
     if (rel) {
       const n = cnNum(rel[1]);
-      if (Number.isFinite(n)) { d.setDate(d.getDate() + n); return { date: d, fromWeekday: false, next: false }; }
+      const mult = /周|星期|礼拜/.test(rel[2]) ? 7 : 1;
+      if (Number.isFinite(n)) { d.setDate(d.getDate() + n * mult); return { date: d, fromWeekday: false, next: false }; }
     }
-    const wm = t.match(/(下)?\s*(?:周|星期|礼拜)\s*([一二三四五六日天末1-7])/);
+    // 2026-11-28 修（P2）：`周` 后面紧跟的数字可能只是时钟（“每周 20:00”），
+    //   旧正则把 2 当成周二，于是“每周 20:00”被排到周二。
+    //   1-7 后面若还是数字/冒号/“点”，说明是时间，不是星期。
+    const wm = t.match(/(下)?\s*(?:周|星期|礼拜)\s*([一二三四五六日天末]|[1-7](?![\d:：点]))/);
     if (wm) {
       const target = /[1-7]/.test(wm[2]) ? Number(wm[2]) % 7 : WEEK[wm[2]];
-      let diff = target - d.getDay();
-      if (wm[1] === '下') diff += 7;
-      if (diff < 0) diff += 7;
+      // 2026-11-26 外部审查（P2）：旧实现先归到“今天或之后的下一次出现”，再无条件 +7。
+      //   当目标星期早于今天时，那次出现**已经在下周**，再 +7 就跳到下下周：
+      //   周二说“下周一”被排到 13 天后（应为 6 天后）。
+      //   正确语义：先找“下周一”这个锚点，再加目标星期在本周内的偏移。
+      let diff;
+      if (wm[1] === '下') {
+        const toNextMonday = ((8 - d.getDay()) % 7) || 7;   // 周一→7，周二→6，周日→1
+        const offset = target === 0 ? 6 : target - 1;       // 周一=0 … 周日=6
+        diff = toNextMonday + offset;
+      } else {
+        diff = target - d.getDay();
+        if (diff < 0) diff += 7;
+      }
       d.setDate(d.getDate() + diff);
       return { date: d, fromWeekday: true, next: wm[1] === '下' };
     }
@@ -181,7 +251,16 @@ export function parseDay(text, now = Date.now()) {
 export function parseRepeat(text) {
   const t = normText(text);
   if (/每\s*个?\s*工作日|工作日|(?:周|星期)一到(?:周|星期)五/.test(t)) return { type: 'weekdays' };
-  const wm = t.match(/每\s*(?:周|星期|礼拜)\s*([一二三四五六日天末1-7])/);
+  // 2026-11-28 修（P2）：“每周 20:00”里的 2 是时钟不是周二；
+  //   同时补上“每两周 / 每隔一周”这类按周计的间隔（旧实现落到一次性且时间已过）。
+  const iw = t.match(/每\s*(隔)?\s*(\d{1,3}|[一二三四五六七八九十两]{1,3})\s*(?:周|星期|礼拜)/);
+  if (iw) {
+    const n = cnNum(iw[2]);
+    if (Number.isFinite(n) && n > 0) {
+      return { type: 'interval', days: (iw[1] ? n + 1 : n) * 7 };
+    }
+  }
+  const wm = t.match(/每\s*(?:周|星期|礼拜)\s*([一二三四五六日天末]|[1-7](?![\d:：点]))/);
   if (wm) return { type: 'weekly', weekday: /[1-7]/.test(wm[1]) ? Number(wm[1]) % 7 : WEEK[wm[1]] };
   if (/每\s*(?:周|星期|礼拜)/.test(t)) return { type: 'weekly' };        // 星期几由起始日期决定
   const mm = t.match(/每\s*(?:个?月|月)\s*(\d{1,2}|[一二三四五六七八九十]{1,3})\s*[号日]/);
@@ -267,8 +346,14 @@ export function parseWhen(input, opts = {}) {
 
   // ② 日期 + 时刻
   const day = parseDay(t, now);
+  if (day.invalidDate) return {
+    ok: false,
+    // 2026-11-25：2月29日附带下一个闰年提示，避免用户反复踩"日期不存在"。
+    error: `没有 ${day.invalidDate} 这一天（日期不存在或该年不是闰年），换个日期试试。`
+      + (day.leapHint ? `想设闰日请写明年份，如 ${day.leapHint}-02-29。` : '')
+  };
   const clock = parseClock(t);
-  const hasDateWord = /(今天|今日|今晚|明天|明日|后天|大后天|\d{4}|周|星期|礼拜|天后|日後)/.test(t)
+  const hasDateWord = /(今天|今日|今晚|明天|明日|明晚|明早|明晨|后天|大后天|\d{4}|周|星期|礼拜|天后|日後)/.test(t)
     || Boolean(t.match(/(?:^|[^\d:])(\d{1,2})\s*[-/.月]\s*(\d{1,2})/));
   const hasTimeWord = Boolean(clock)
     || /\d{1,2}\s*[:：]\s*\d{2}/.test(t)
@@ -285,7 +370,14 @@ export function parseWhen(input, opts = {}) {
     h = a.h;
     mi = a.m;
   } else {
-    h = Number(s.defaultHour ?? 9);
+    // 只有「下午 / 晚上」这类时段词、没给具体时刻：按语义取默认时刻，
+    // 不能一律用 defaultHour=9 —— 「明天下午开会」会被排到早上 9 点（R13 P2）。
+    const def = Number(s.defaultHour ?? 9);
+    if (/晚上|夜里|夜晚|今晚|明晚|半夜/.test(t)) h = Math.max(def, 19);
+    else if (/下午|傍晚/.test(t)) h = Math.max(def, 14);
+    else if (/中午|晌午|正午/.test(t)) h = Math.max(def, 12);
+    else if (/凌晨|清晨/.test(t)) h = Math.min(def, 6);
+    else h = def;
     mi = Number(s.defaultMinute ?? 0);
   }
 
@@ -293,6 +385,19 @@ export function parseWhen(input, opts = {}) {
   at0.setHours(h, mi, 0, 0);
   if (!Number.isFinite(at0.getTime())) return { ok: false, error: '算出来的时间不合法' };
   let at = at0.getTime();
+
+  // ③.5 "晚上 / 半夜的零点"= 次日 00:00。中文里"今晚12点""今晚0点""今晚24点"
+  //     都指今天入夜之后跨过去的那一天零点，必须顺延一天，否则落在当天零点
+  //     （不是已过去就是与"今晚"语义矛盾）。applyMeridian 已把这些写法统一成 h=0。
+  //     2026-11-24 修（P2）：原实现有两个错——
+  //       ① 只看 clock.h===12 且排除"明晚"，导致"今晚0点"不推进、"明晚12点"
+  //          与"今晚12点"撞到同一天；
+  //       ② 只要 h 归到 0 且带"晚上"语义就应推进，与"明/后"前缀无关（parseDay
+  //          已按前缀推进了基准日，这里再 +1 正是"入夜跨日"的语义）。
+  //     判据用 applyMeridian 归一后的 h===0 且原句含"晚上"语义，不再看原 clock.h。
+  if (h === 0 && /晚上|夜里|夜晚|半夜|今晚|明晚|明夜/.test(t)) {
+    at = new Date(at).setDate(new Date(at).getDate() + 1);
+  }
 
   // ③ "周三 09:00" 而今天就是周三且 09:00 已过 → 按下周三算
   if (day.fromWeekday && !day.next && at <= now) at = new Date(at).setDate(new Date(at).getDate() + 7);
@@ -337,10 +442,24 @@ export function describeRepeat(repeat) {
 /** 提醒文案：核心会在前面加「⏰ 提醒：」。 */
 export function renderReminderText(item, tpl = '{title}{note}') {
   const note = item?.note ? `（${item.note}）` : '';
-  return String(tpl ?? '{title}{note}')
-    .replace(/\{title\}/g, item?.title ?? '')
-    .replace(/\{note\}/g, note)
-    .replace(/\{time\}/g, formatAt(item?.repeat ? item.nextAt ?? item.at : item.at));
+  // 2026-11-24 修（P2）：标题 / 备注由模型按用户话语写入，原先直接作 replace 的
+  //   replacement 字符串 —— 里面的 $& / $' / $` 会被当成替换模式，且链式 replace
+  //   会让标题里的 "{note}" 被二次展开。改为：先一次性分词替换成不会碰撞的哨兵，
+  //   最后再把哨兵换回原值（函数式 replacement，用户输入永远不被解释）。
+  const values = { title: String(item?.title ?? ''), note, time: formatAt(item?.repeat ? item.nextAt ?? item.at : item.at) };
+  const slots = [];
+  // 哨兵用"索引 + 随机前缀"，保证不会与用户输入碰撞；收集后再逐个换回，
+  // 全程用函数式 replacement，用户输入里的 $& / $' / {note} 都保持字面量。
+  let n = 0;
+  let out = String(tpl ?? '{title}{note}').replace(/\{(title|note|time)\}/g, (_, k) => {
+    slots.push(values[k] ?? '');
+    return `\u0000QQA_REM_SLOT_${n++}\u0000`;
+  });
+  // 倒序回填：先填高索引，避免先填入的用户内容里恰好含低索引哨兵而被二次替换。
+  for (let i = slots.length - 1; i >= 0; i -= 1) {
+    out = out.split(`\u0000QQA_REM_SLOT_${i}\u0000`).join(slots[i]);
+  }
+  return out;
 }
 
 // ── 存储 ──────────────────────────────────────────────────────────────────
@@ -428,6 +547,7 @@ export async function tick(opts = {}) {
   let advanced = 0;
   let sent = 0;
   let pruned = 0;
+  const pendingSeeds = [];
 
   for (const it of data.items) {
     if (it.enabled === false || it.done) continue;
@@ -435,16 +555,54 @@ export async function tick(opts = {}) {
     if (!(dueAt > 0) || now < dueAt) continue;      // 还没到点
 
     if (reminders?.add) {
-      if (!it.repeat) continue;                     // 一次性的早塞进核心了，交给它发
+      if (!it.repeat) {
+        // ⚠️ 2026-11-18 修（P2）：一次性日程交给核心提醒后这里直接 continue ——
+        //   核心发完不会回调，"完成"永远没人写：条目永久留在 schedules.json，
+        //   schedule_list 仍把它当"未到时间"，findItem 也把它算作有效。
+        //   保守收敛：过期超过 24 小时的一次性日程直接标记完成（此时核心早已处理过）。
+        if (now - dueAt > 24 * 3600 * 1000) {
+          it.done = true;
+          it.firedAt = it.firedAt || dueAt;
+          changed = true;
+        }
+        continue;                     // 一次性的早塞进核心了，交给它发
+      }
       // 关机太久错过的那次作废，别让核心补一条几天前的提醒
-      if (now - dueAt > stale && it.coreReminderId && reminders.cancel) {
-        try { reminders.cancel(it.coreReminderId); } catch { /* 已经没了 */ }
+      // 2026-11-27 BUGHUNT-X2 BUG-3：此前只有 when-due 超过 stale 才撤销旧提醒，
+      // 正常推进时旧 core 提醒不撤、ID 被新提醒覆盖 → 旧提醒成孤儿。核心暂停/
+      // 禁言/离线期间每天堆一条，恢复后一次性连发。
+      // 2026-11-28 修（P1）：但也不能在到点的瞬间无条件撤销 —— 核心提醒循环每 20s
+      //   才轮询一次，本定时器每 30s 一次；谁先跑不确定。tick 先跑时旧提醒还没发，
+      //   直接 cancel 会把这一次提醒永久吞掉（无日志）。旧提醒仍 pending 且未超 stale
+      //   时先跳过，等核心发完（pending 里消失）再推进；只有超过 stale 才当孤儿撤销。
+      const prevCoreIdOld = it.coreReminderId;
+      if (prevCoreIdOld && reminders.cancel) {
+        let stillPending = false;
+        try {
+          const pend = typeof reminders.pending === 'function' ? reminders.pending() : null;
+          stillPending = Array.isArray(pend) && pend.some((r) => r && r.id === prevCoreIdOld);
+        } catch { /* 查不到就按旧行为处理 */ }
+        if (stillPending && now - dueAt < stale) continue;   // 这一轮还没发，别推进
+        try { reminders.cancel(prevCoreIdOld); } catch { /* 已经 fired / 不存在 */ }
       }
       let t = dueAt;
       let guard = 0;
       while (t <= now && guard < 500) { t = nextAfter(t, it.repeat, now); guard += 1; }
+      const prevNextAt = it.nextAt;
+      const prevCoreId = it.coreReminderId;
       it.nextAt = t;
-      it.coreReminderId = seedReminder(reminders, it, s);
+      const newId = seedReminder(reminders, it, s);
+      // 2026-11-26 终审：核心提醒写入失败时**不要推进** —— 否则磁盘上 nextAt 已经
+      //   跳到下一次，这一轮的提醒却根本没进 ReminderStore（这一轮永久丢失）。
+      //   保持原 nextAt，下一轮 tick 会重试。
+      if (!newId) {
+        it.nextAt = prevNextAt;
+        it.coreReminderId = prevCoreId;
+        continue;
+      }
+      it.coreReminderId = newId;
+      // 记下本轮推进，写盘失败时要撤销新提醒并回滚内存（见下方 saveData 分支）。
+      pendingSeeds.push({ item: it, prevNextAt, prevCoreId, newId });
       advanced += 1;
       changed = true;
     } else if (sender?.sendTextBatch) {
@@ -469,17 +627,59 @@ export async function tick(opts = {}) {
     }
   }
 
+  const removedIds = new Set();
   if (keepMs > 0) {
     const before = data.items.length;
     data.items = data.items.filter((it) => {
-      if (it.repeat || !it.done) return true;
-      return !(it.firedAt && now - it.firedAt > keepMs);
+      const drop = !it.repeat && it.done && it.firedAt && now - it.firedAt > keepMs;
+      if (drop) removedIds.add(it.id);
+      return !drop;
     });
     pruned = before - data.items.length;
     if (pruned) changed = true;
   }
 
-  if (changed && !opts.data) saveData(data);
+  if (changed && !opts.data) {
+    // 2026-11-19 修（第十三轮 P3）：上方兜底分支的 await sendTextBatch 会让出事件循环，
+    //   期间 schedule_add/del 可能同步 load→push→save 落盘；若直接用旧 data 覆盖，
+    //   并发增删的日程被静默回滚（lost update）。写盘前重读磁盘，按 id 把 tick 改动
+    //   的字段合并进最新快照；被并发删掉的条目不再写回。
+    const latest = loadData();
+    const byId = new Map(data.items.map((it) => [it.id, it]));
+    const merged = {
+      ...latest,
+      items: latest.items.map((it) => {
+        const mine = byId.get(it.id);
+        return mine ? {
+          ...it,
+          nextAt: mine.nextAt, done: mine.done, firedAt: mine.firedAt,
+          firedCount: mine.firedCount, coreReminderId: mine.coreReminderId
+        } : it;
+      })
+    };
+    // prune 删除的条目：从合并结果里同步剔除。
+    // ⚠️ 2026-11-22 修（P2）：旧实现从**已经被过滤过的** data.items 里重算 removed，
+    //   结果恒为空 —— 历史日程永远删不掉，而且每次 tick 都 changed=true 重写一遍。
+    if (removedIds.size) {
+      merged.items = merged.items.filter((it) => !removedIds.has(it.id));
+    }
+    if (!saveData(merged)) {
+      // 2026-11-26 终审（P2）：写盘失败时本轮已 seed 的新提醒必须撤掉，
+      //   并把内存里的推进回滚 —— 磁盘仍是旧 nextAt，下一轮 tick 会再次推进并
+      //   再 seed 一条，旧提醒又没人取消，结果是同一条日程堆出多份提醒。
+      for (const p of pendingSeeds) {
+        try { reminders?.cancel?.(p.newId); } catch { /* 已经没了 */ }
+        p.item.nextAt = p.prevNextAt;
+        // X2 BUG-3：推进前已无条件撤销旧提醒；回滚时若旧 ID 非空，须重新 seed
+        // 一条挂回去，否则回滚后 coreReminderId 指向已取消的提醒 → 永远不响。
+        p.item.coreReminderId = p.prevCoreId
+          ? (seedReminder(reminders, p.item, s) || p.prevCoreId)
+          : p.prevCoreId;
+      }
+      log('日程写盘失败：本轮推进已回滚，下一轮重试');
+      return { advanced: 0, sent, pruned: 0, changed: false, saveFailed: true };
+    }
+  }
   return { advanced, sent, pruned, changed };
 }
 
@@ -491,10 +691,12 @@ function startTicker() {
     tick().catch((error) => log(`日程轮询出错：${error?.message ?? error}`));
   }, ms);
   timer.unref?.();
-  const first = setTimeout(() => {
+  // 2026-11-18 修（P2）：首跑定时器原来没保存引用，deactivate() 只清 interval ——
+  // 禁用/热重载后还会多跑一次 tick()。
+  firstTimer = setTimeout(() => {
     tick().catch((error) => log(`日程轮询出错：${error?.message ?? error}`));
   }, 1500);
-  first.unref?.();
+  firstTimer.unref?.();
   log(`日程轮询已启动：每 ${Math.round(ms / 1000)} 秒检查重复日程`);
 }
 
@@ -513,14 +715,25 @@ export function findItem(items, query, now = Date.now()) {
   const q = String(query ?? '').trim();
   if (!q) return { match: null, candidates: [] };
   const alive = items.filter((it) => !it.done && it.enabled !== false);
-  const exact = alive.find((it) => it.id === q || it.id.endsWith(q));
+  // ⚠️ 2026-11-22 修（P2）：旧实现先做 `id.endsWith(q)` 再做数字序号 —— 日程 id
+  //   是 `s_` + base36，可能正好以 "1" 结尾，用户照列表说「删第 1 个」时会被
+  //   随机 id 抢走，删掉另一条。现在：完整 id > 纯数字序号 > 非数字后缀。
+  const exact = alive.find((it) => it.id === q);
   if (exact) return { match: exact, candidates: [exact] };
 
-  const idx = Number(q);
-  if (Number.isFinite(idx) && idx >= 1 && idx <= alive.length) {
-    const sorted = [...alive].sort((a, b) => (a.repeat ? a.nextAt : a.at) - (b.repeat ? b.nextAt : b.at));
-    return { match: sorted[idx - 1], candidates: [sorted[idx - 1]] };
+  if (/^\d+$/.test(q)) {
+    const idx = Number(q);
+    if (Number.isFinite(idx) && idx >= 1) {
+      // 序号按用户「看到的列表」口径解：schedule_list 默认 future + 20 条截断，
+      // 全量 alive 排序后的第 N 条可能根本不在列表里 → 删错条目（R13 P2）。
+      const visible = listSchedules(items, { now, scope: 'future', limit: 20 });
+      if (idx <= visible.length) return { match: visible[idx - 1], candidates: [visible[idx - 1]] };
+    }
+    return { match: null, candidates: [] };
   }
+
+  const suffix = alive.find((it) => it.id.endsWith(q));
+  if (suffix) return { match: suffix, candidates: [suffix] };
 
   const hits = alive.filter((it) => String(it.title ?? '').includes(q) || String(it.note ?? '').includes(q));
   if (hits.length === 1) return { match: hits[0], candidates: hits };
@@ -581,6 +794,10 @@ export function setup(api) {
     async execute(ctx, args) {
       try {
         ensureTicker(ctx);
+        const ownerKey = ownerKeyOf(ctx);
+        if (!ownerKey) {
+          return { content: '缺少会话标识，没法把日程绑到当前群/私聊。请在会话里再试一次。', isError: true };
+        }
         const s = cfg();
         const title = String(args?.title ?? '').trim();
         if (!title) return { content: '得先说日程叫什么。', isError: true };
@@ -590,8 +807,22 @@ export function setup(api) {
         if (!parsed.ok) return { content: parsed.error, isError: true };
         let repeat = parsed.repeat;
         if (!repeat && args?.repeat) {
-          const w = /^weekly$/i.test(String(args.repeat)) ? { type: 'weekly' } : null;
-          repeat = w || { type: String(args.repeat).toLowerCase() };
+          // 2026-11-23 修（P2）：模型可能把“每周一/每周/每月5号”直接填进 repeat，
+          //   旧代码 `{ type: String(args.repeat).toLowerCase() }` 把它变成未知 type，
+          //   nextAfter 落到 default 分支 → 每天都提醒。先按同一套中文规则归一，
+          //   再接受英文白名单；实在认不出就报错，别静默退化成“每天”。
+          const rawRepeat = String(args.repeat).trim();
+          repeat = parseRepeat(rawRepeat);
+          if (!repeat) {
+            const lower = rawRepeat.toLowerCase();
+            if (['daily', 'weekly', 'monthly', 'weekdays'].includes(lower)) repeat = { type: lower };
+          }
+          if (!repeat) {
+            return {
+              content: `没认出重复规则「${rawRepeat}」。请写 daily / weekly / monthly / weekdays，或直接在时间那句里写「每天」「每周一」「每月5号」这类。`,
+              isError: true
+            };
+          }
         }
 
         const now = Date.now();
@@ -599,7 +830,7 @@ export function setup(api) {
           id: newId(),
           title,
           note: String(args?.note ?? '').trim(),
-          chatKey: ctx.chatKey,
+          chatKey: ownerKey,
           createdBy: String(ctx.selfId ?? ''),
           createdAt: now,
           at: parsed.at,
@@ -613,7 +844,21 @@ export function setup(api) {
         const data = loadData();
         data.items.push(item);
         item.coreReminderId = seedReminder(captured.reminders, item, s);
-        saveData(data);
+        // 2026-11-26 外部审查（P3）：seedReminder 失败会返回空串，旧实现仍落盘并回复
+        //   “到点我会提醒” —— 实际核心提醒没写进去，一次性日程到点又直接 continue，
+        //   永远不会发。核心提醒可用但没拿到 id，就按失败处理，不保存日程。
+        if (captured.reminders?.add && !item.coreReminderId) {
+          return { content: '日程没有保存：写入核心提醒失败（磁盘不可写或被占用）。请稍后重试。', isError: true };
+        }
+        // 2026-11-19 修（第十三轮 P2）：saveData 失败返回 false 不抛，原代码丢弃返回值——
+        //   核心提醒已 seed 生效但日程未落盘，重启后「幽灵提醒」照发、日程表里却没有。
+        //   写失败就撤销刚 seed 的提醒并如实报错，保证两侧一致。
+        if (!saveData(data)) {
+          if (item.coreReminderId && captured.reminders?.cancel) {
+            try { captured.reminders.cancel(item.coreReminderId); } catch { /* ignore */ }
+          }
+          return { content: '日程写入失败（磁盘不可写或文件被占用），已撤销该提醒，请稍后重试', isError: true };
+        }
 
         const when = formatAt(item.at, now);
         const rep = describeRepeat(item.repeat);
@@ -641,9 +886,14 @@ export function setup(api) {
     async execute(ctx, args) {
       try {
         ensureTicker(ctx);
+        const ownerKey = ownerKeyOf(ctx);
+        if (!ownerKey) return { content: '缺少会话标识，没法查看当前群的日程。', isError: true };
         const s = cfg();
         const scope = String(args?.scope ?? 'future').toLowerCase();
-        const items = listSchedules(loadData().items, { scope: ['today', 'week', 'all'].includes(scope) ? scope : 'future', limit: s.listLimit ?? 20 });
+        // 2026-11-26 外部审查（P2）：日程按 chatKey 隔离。旧实现读全表，B 群能看到
+        //   并删除 A 群的日程（隐私泄露 + 误删别人的提醒）。缺 chatKey 一律不读。
+        const mine = loadData().items.filter((it) => String(it.chatKey || '') === ownerKey);
+        const items = listSchedules(mine, { scope: ['today', 'week', 'all'].includes(scope) ? scope : 'future', limit: s.listLimit ?? 20 });
         return { content: renderList(items) };
       } catch (error) {
         return { content: `查看日程失败：${error?.message ?? error}`, isError: true };
@@ -667,19 +917,42 @@ export function setup(api) {
     async execute(ctx, args) {
       try {
         ensureTicker(ctx);
+        const ownerKey = ownerKeyOf(ctx);
+        if (!ownerKey) return { content: '缺少会话标识，没法删除当前群的日程。', isError: true };
         const data = loadData();
-        const { match, candidates } = findItem(data.items, args?.query);
+        // 2026-11-26 外部审查（P2）：只允许查/删本会话的日程。
+        const mine = data.items.filter((it) => String(it.chatKey || '') === ownerKey);
+        const { match, candidates } = findItem(mine, args?.query);
         if (!match) {
           if (candidates.length > 1) {
             return { content: `有 ${candidates.length} 条都匹配「${args?.query}」，说清楚要删哪条：\n${renderList(candidates)}`, isError: true };
           }
           return { content: `没找到匹配「${args?.query}」的日程。可以用 schedule_list 先看看有哪些。`, isError: true };
         }
-        if (match.coreReminderId && captured.reminders?.cancel) {
-          try { captured.reminders.cancel(match.coreReminderId); } catch { /* 已经触发了 */ }
-        }
         data.items = data.items.filter((it) => it.id !== match.id);
-        saveData(data);
+        // 2026-11-19 修（第十三轮 P2）：写盘失败必须回滚整个删除。
+        // 2026-11-26 终审（P2）改成**先落盘、再撤提醒**：
+        //   旧顺序「先 cancel → 再 saveData」在写盘失败时只能重新 seed，而新提醒 id
+        //   写不回磁盘 —— 下一次删除从磁盘读到旧 id，cancel(旧 id) 是 no-op，
+        //   于是留下「日程已删、提醒照发」的幽灵提醒。
+        //   先写日程：失败时提醒根本没动，日程与提醒都保持原样，最简单也最一致。
+        if (!saveData(data)) {
+          data.items.push(match);
+          return { content: '日程删除失败（磁盘不可写或文件被占用），该日程与提醒都保持原样，请稍后重试', isError: true };
+        }
+        // 日程已落盘删除，再撤提醒。cancel 写盘失败时它自己会回滚内存（ReminderStore），
+        // 把日程也恢复回去即可回到一致状态，不会留下幽灵提醒。
+        if (match.coreReminderId && captured.reminders?.cancel) {
+          try {
+            captured.reminders.cancel(match.coreReminderId);
+          } catch (error) {
+            data.items.push(match);
+            if (saveData(data)) {
+              return { content: `日程删除失败：撤销提醒时磁盘不可写（${error?.message ?? error}），已恢复该日程，请稍后重试`, isError: true };
+            }
+            return { content: `日程删除失败：撤销提醒时磁盘不可写（${error?.message ?? error}），且日程状态未能恢复，请重启后检查日程列表`, isError: true };
+          }
+        }
         log(`删除日程：${match.title}（${match.id}）`);
         return { content: `已删除日程：${match.title}（${formatAt(match.repeat ? match.nextAt : match.at)}）。` };
       } catch (error) {
@@ -713,7 +986,13 @@ export function promptSections(ctx) {
  * 热重载失败时核心会补一次 activate（plugin-loader.js:375），
  * 这时把后台轮询接回去；平时由工具 ctx 触发启动，这里就是个兜底。
  */
-export function activate() {
+export function activate(ctx = {}) {
+  // 启动/热重载时核心会把 reminders/sender 放进 context。旧实现没有参数，
+  // captured 一直是 null，只有用户调用过 schedule 工具才会起 ticker ——
+  // 重启后没人调工具，重复日程发完这一次就再也不会续期。
+  if (ctx?.reminders) captured.reminders = ctx.reminders;
+  if (ctx?.sender) captured.sender = ctx.sender;
+  if (ctx?.chatKey) captured.chatKey = ctx.chatKey;
   if (!timer && (captured.reminders || captured.sender)) startTicker();
 }
 
@@ -722,6 +1001,10 @@ export function deactivate() {
   if (timer) {
     clearInterval(timer);
     timer = null;
+  }
+  if (firstTimer) {
+    clearTimeout(firstTimer);
+    firstTimer = null;
   }
 }
 

@@ -8,8 +8,10 @@
 //   - 无 ffmpeg：原样返回（不压缩，保持旧行为）
 // 判断"是否过大"：优先按像素（需 ffprobe/ffmpeg 读尺寸），读不到尺寸时按字节数兜底。
 import fs from 'node:fs';
+import { expiredSince } from './elapsed.js';
 import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { detectImageType, mimeToExt } from './image-type.js';
 import { logger } from './logger.js';
 import { spawn } from 'node:child_process';
@@ -43,13 +45,16 @@ function run(cmd, args, timeoutMs = 20000) {
  * 试它，找不到再回退 PATH。这样图片压缩在任何机器上都能生效，
  * 不依赖用户是否装过 ffmpeg、也不依赖 PATH。
  */
-function bundledFf(name) {
+export function bundledFf(name) {
   const exe = process.platform === 'win32' ? `${name}.exe` : name;
+  // ⚠️ 不能用 URL 的 pathname：安装路径含空格时它会变成 %20，
+  // fs.existsSync 会找不到随包二进制，压缩在 Program Files 场景下静默失效。
+  const here = path.dirname(fileURLToPath(import.meta.url));
   const roots = [
     // 源码运行：src/ 的上一级就是 app/
-    path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', 'runtime', exe),
-    // 打包后：app.asar 里的 src/ → 同一层
-    path.join(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')), '..', '..', 'runtime', exe),
+    path.join(here, '..', 'runtime', exe),
+    // 打包后：app.asar 里的 src/ → 再上一层
+    path.join(here, '..', '..', 'runtime', exe),
   ];
   for (const p of roots) {
     try { if (fs.existsSync(p)) return p; } catch { /* ignore */ }
@@ -65,12 +70,18 @@ async function ensureFf() {
   // 缓存策略：探测到的东西终身缓存（二进制不会中途消失）；但探测不到的不缓存
   // 终身 —— 首次探测时 ffmpeg 可能还没装（先启动 App、后装工具链是正常顺序），
   // 旧实现一旦探空就永远探空。缺失项最多每 60s 重探一次（探测本身要 spawn 子进程）。
-  const needReprobe = (_ffmpeg == null || _ffprobe == null) && Date.now() - _checkedAt >= REPROBE_MS;
+  const needReprobe = (_ffmpeg == null || _ffprobe == null) && expiredSince(_checkedAt, REPROBE_MS);
   if (_checkedAt && !needReprobe) return { ffmpeg: _ffmpeg, ffprobe: _ffprobe };
   _checkedAt = Date.now();
   // ① 先用自带的（保证任何机器都能压缩，不依赖用户环境）
-  _ffmpeg = bundledFf('ffmpeg');
-  _ffprobe = bundledFf('ffprobe');
+  // 2026-11-28 修（审查 P2）：原来 existsSync 即信并终身缓存 —— 随包二进制
+  // 被杀软剥壳/损坏时 _ffmpeg 恒非空，下面"未找到 ffmpeg"的告警永远不触发，
+  // 每次压缩静默失败且无任何日志线索。现在自带路径也跑一次 -version 实测，
+  // 跑不通就按"没找到"处理（回落 PATH + 60s 重探 + 明确告警）。
+  const bundledFfmpeg = bundledFf('ffmpeg');
+  _ffmpeg = (bundledFfmpeg && await run(bundledFfmpeg, ['-version'], 5000)) ? bundledFfmpeg : null;
+  const bundledFfprobe = bundledFf('ffprobe');
+  _ffprobe = (bundledFfprobe && await run(bundledFfprobe, ['-version'], 5000)) ? bundledFfprobe : null;
   // ② 自带没有再找 PATH
   if (!_ffmpeg) {
     for (const name of ['ffmpeg', 'ffmpeg.exe']) {
@@ -204,6 +215,11 @@ export async function compressImage(buffer, { maxDim = 1568, maxBytes = 512 * 10
       '-y', '-i', tmpIn,
       '-vf', `scale='min(${maxDim},iw)':'min(${maxDim},ih)':force_original_aspect_ratio=decrease`,
       '-q:v', String(quality),
+      // 2026-11-28 修（审查 P1）：输出是单文件 .jpg（image2 muxer），多帧输入
+      // （动图 GIF / 动态 WebP）必然报 "Error submitting a packet to the muxer"
+      // 非零退出 → 静默返回原图直发（实测 20.6MB GIF 原样 20MB 进请求体）。
+      // 限取首帧后动图也能压成一张合法 JPEG；静态输入本来就只有一帧，不受影响。
+      '-frames:v', '1',
       tmpOut
     ], 25000);
     if (okRun && fs.existsSync(tmpOut)) {

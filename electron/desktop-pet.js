@@ -23,6 +23,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
   let petWindow = null;
   let state = null;
   let started = false;
+let startInFlight = null;   // start() 的共享 Promise 守卫（2026-11-29 加，见 start() 头部注释）
   let closed = false;
   let rendererReady = false;
   let origin = '';
@@ -31,6 +32,24 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
   let serviceTimer = null;
   let boundService = null;
   let dragTimer = null;
+
+// ── 透明窗口的 setOpacity 守卫（2026-11-18 修，P2）─────────────────────────
+// Windows 上 SetOpacity 会无条件给窗口挂 WS_EX_LAYERED + LWA_ALPHA，与逐像素 alpha
+// 互斥 —— 透明窗口之后只画第一帧（R46 查清的"只显示第一帧就冻结"）。主窗口那条已经
+// 用两道守卫挡掉（渲染侧"值不变不发"、主进程"100% 且从没调低过直接 return"），
+// 桌宠是唯一没设防的透明窗口：applyState() 每次都会在默认 opacity=1 时打一次。
+const opacityGuard = new WeakMap();
+function applyPetOpacity(win, value) {
+  if (!win || (typeof win.isDestroyed === 'function' && win.isDestroyed())) return;
+  const v = Math.min(1, Math.max(0.2, Number(value) || 1));
+  const s = opacityGuard.get(win) || { layered: false, last: null };
+  if (v >= 1 && !s.layered) return;   // 100% 且从未调低过 → 一次都不要打
+  if (s.last === v) return;           // 值没变 → 不重复打
+  if (v < 1) s.layered = true;
+  s.last = v;
+  opacityGuard.set(win, s);
+  try { win.setOpacity(v); } catch { /* 窗口已销毁 / 平台不支持 */ }
+}
   let drag = null;
   let saveTimer = null;
   let applyingBounds = false;
@@ -53,6 +72,27 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
   let chatWindow = null;
   let chatReady = false;
   let chatBusy = false;
+  // 2026-11-26 终审（P3）：对话窗能发的文件必须**是用户亲自选过的**。
+  //   原来 qqa-chat:send 直接信任渲染进程传来的 files[].path，主进程一层校验都没有 ——
+  //   一旦对话窗出现任意脚本执行（当前 CSP 严格、渲染全用 textContent，暂未找到注入点，
+  //   但这属于"只靠上游不出错"的假设），就能传 data/config.json 之类路径，由核心读出来
+  //   当附件发进主人私聊。这里改成登记制：只有 pick-files（原生对话框）与
+  //   register-dropped-file（preload 用 webUtils 解析真实拖放 File 后登记）返回过的
+  //   路径才允许发送，且 30 分钟内有效。
+  const pickedChatFiles = new Map();   // 绝对路径 → 登记时刻
+  const PICKED_FILE_TTL_MS = 30 * 60 * 1000;
+  const rememberPickedFile = (p) => {
+    const abs = String(p || '');
+    if (!abs) return;
+    const now = Date.now();
+    // 顺手清理过期项，避免长期运行后 Map 无界增长
+    for (const [k, t] of pickedChatFiles) if (!(now >= t && now - t <= PICKED_FILE_TTL_MS)) pickedChatFiles.delete(k);   // 2026-11-27：未来时间戳视为过期
+    pickedChatFiles.set(abs, now);
+  };
+  const isPickedFile = (p) => {
+    const t = pickedChatFiles.get(String(p || ''));
+    return Number.isFinite(t) && Date.now() >= t && Date.now() - t <= PICKED_FILE_TTL_MS;   // 2026-11-27：未来时间戳视为过期
+  };
   let windowLayout = null;
   let captureInProgress = false;
   const ipcListeners = [];
@@ -106,6 +146,35 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     if (!chatAlive() || event.sender !== chatWindow.webContents || event.senderFrame !== chatWindow.webContents.mainFrame) return false;
     try { const url = new URL(event.senderFrame.url); return url.origin === origin && url.pathname === '/desktop-pet/pet-chat.html'; } catch { return false; }
   }
+  // 2026-11-24 修（工作流第 1 轮 P3）：用量卡/工单/对话/气泡四个子窗的渲染进程崩溃
+  // 原来只置 ready 标志并写日志，窗口既不复载也不重建（ensureXxxWindow 首行
+  // `if (xAlive()) return …` 还会复用已崩窗口），气泡永久静默、子窗空白无响应，
+  // 只能重启应用。对齐 petWindow 的恢复策略（2026-11-23 P2）：首次崩溃延迟 800ms
+  // 重载一次（页面重新握手后 ready 标志自然恢复），稳定 60 秒后重置预算；同一窗口
+  // 再崩则销毁窗口（closed 监听置空引用并复位 ready），用量/工单/对话下次打开时
+  // 由各自的 ensureXxxWindow 重建。
+  function attachChildRecovery(win, { label, setReady, onGiveUp = null }) {
+    let reloads = 0;
+    let healthyTimer = null;
+    win.webContents.on('did-finish-load', () => {
+      if (healthyTimer) clearTimeout(healthyTimer);
+      healthyTimer = setTimeout(() => { healthyTimer = null; reloads = 0; }, 60_000);
+      healthyTimer.unref?.();
+    });
+    win.webContents.on('render-process-gone', (_event, details) => {
+      if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+      setReady(false);
+      if (!closed && !win.isDestroyed() && reloads < 1) {
+        reloads += 1;
+        report(`${label}渲染进程停止（${details.reason}），800ms 后自动重载一次…`);
+        setTimeout(() => { try { if (!win.isDestroyed()) win.webContents.reload(); } catch { /* 窗口可能已关 */ } }, 800).unref?.();
+        return;
+      }
+      report(`${label}渲染进程反复停止（${details.reason}），已销毁该窗口`);
+      try { onGiveUp?.(); } catch { /* ignore */ }
+      try { win.destroy(); } catch { /* 已销毁 */ }
+    });
+  }
   /** 把浮窗贴到桌宠旁边（上方优先，放不下就夹进工作区）。 */
   function anchorNearPet(win, size, place = 'above') {
     const display = baseBounds ? screen.getDisplayMatching(baseBounds) : screen.getPrimaryDisplay();
@@ -135,7 +204,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     usageWindow.webContents.on('will-navigate', (event, url) => { if (url !== `${origin}/desktop-pet/usage-card.html`) event.preventDefault(); });
     usageWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
     usageWindow.webContents.on('did-start-loading', () => { usageReady = false; });
-    usageWindow.webContents.on('render-process-gone', (_event, details) => { usageReady = false; report(`用量卡片渲染进程停止：${details.reason}`); });
+    attachChildRecovery(usageWindow, { label: '用量卡片', setReady: (v) => { usageReady = v; } });
     usageWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`用量卡片 preload 加载失败：${error?.message || error}`));
     usageWindow.on('closed', () => { usageWindow = null; usageReady = false; });
     usageWindow.loadURL(`${origin}/desktop-pet/usage-card.html`).catch((error) => report(`用量卡片加载失败：${error?.message || error}`));
@@ -155,7 +224,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     devWindow.webContents.on('will-navigate', (event, url) => { if (url !== `${origin}/desktop-pet/dev-chat.html`) event.preventDefault(); });
     devWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
     devWindow.webContents.on('did-start-loading', () => { devReady = false; });
-    devWindow.webContents.on('render-process-gone', (_event, details) => { devReady = false; report(`开发工单窗渲染进程停止：${details.reason}`); });
+    attachChildRecovery(devWindow, { label: '开发工单窗', setReady: (v) => { devReady = v; } });
     devWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`开发工单窗 preload 加载失败：${error?.message || error}`));
     devWindow.on('close', (event) => { if (!closed) { event.preventDefault(); devWindow.hide(); } });
     devWindow.on('closed', () => { devWindow = null; devReady = false; });
@@ -176,7 +245,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     chatWindow.webContents.on('will-navigate', (event, url) => { if (url !== `${origin}/desktop-pet/pet-chat.html`) event.preventDefault(); });
     chatWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
     chatWindow.webContents.on('did-start-loading', () => { chatReady = false; });
-    chatWindow.webContents.on('render-process-gone', (_event, details) => { chatReady = false; report(`对话窗渲染进程停止：${details.reason}`); });
+    attachChildRecovery(chatWindow, { label: '对话窗', setReady: (v) => { chatReady = v; } });
     chatWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`对话窗 preload 加载失败：${error?.message || error}`));
     chatWindow.on('close', (event) => { if (!closed) { event.preventDefault(); chatWindow.hide(); } });
     chatWindow.on('closed', () => { chatWindow = null; chatReady = false; chatBusy = false; });
@@ -407,8 +476,17 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     dragTimer = setInterval(() => { if (drag && Date.now() - drag.lastTick > 80) tickDrag(); }, 32);
   }
   async function importModel() {
-    const filename = await host.pickModel();
-    if (filename) { try { await service()?.importModel?.(filename); } catch (error) { report(error); host.command({ type: 'speech', text: `导入失败：${error.message}` }); } }
+    // 2026-11-24 修（工作流第 1 轮 P3）：pickModel 对非 .model3.json 后缀会 throw，
+    // 原来这个 await 在 try 之外，菜单 click（void importModel）又丢弃 rejection，
+    // 用户选错文件后界面零反馈（错误只落到 fatal 日志）。把选文件一并纳入
+    // try/catch，沿用下方 catch 的 speech 气泡出口提示用户。
+    try {
+      const filename = await host.pickModel();
+      if (filename) await service()?.importModel?.(filename);
+    } catch (error) {
+      report(error);
+      host.command({ type: 'speech', text: `导入失败：${error.message}` });
+    }
   }
   function contextMenu() {
     if (!alive()) return;
@@ -438,13 +516,13 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     const cfg = settings();
     if (cfg.positionLocked || cfg.mouseThrough) endDrag();
     petWindow.setAlwaysOnTop(cfg.alwaysOnTop !== false, 'floating');
-    petWindow.setOpacity(Math.min(1, Math.max(0.2, Number(cfg.opacity) || 1)));
+    applyPetOpacity(petWindow, cfg.opacity);
     petWindow.setIgnoreMouseEvents(!!cfg.mouseThrough, { forward: true });
     const visible = state.enabled !== false && cfg.visible !== false;
     if (!visible) clearSpeechSize();
     if (speechAlive()) {
       speechWindow.setAlwaysOnTop(cfg.alwaysOnTop !== false, 'floating');
-      speechWindow.setOpacity(Math.min(1, Math.max(0.2, Number(cfg.opacity) || 1)));
+      applyPetOpacity(speechWindow, cfg.opacity);
       speechWindow.setIgnoreMouseEvents(!!cfg.mouseThrough, { forward: true });
     }
     if (!drag) {
@@ -497,6 +575,8 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
   // 主动跳过建窗，此时 available 为 false —— 但界面原来只会说"请通过桌面程序
   // 打开桌宠"，是错的，用户会以为软件坏了。把真实原因带出去给界面显示。
   let hostUnavailableReason = '';
+  // 最近一次 start 的参数：崩溃/手动关闭后，界面上的「重新打开桌宠」用它重建窗口。
+  let lastStartOpts = null;
   const host = {
     // ⚠️ 必须是**严格布尔**。原来写的是 `started && !closed && Boolean(alive())`，
     //    未启动时整个表达式是 undefined；而 service 侧判的是
@@ -508,9 +588,23 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     get unavailableReason() { return hostUnavailableReason; },
     markUnavailable(reason) { hostUnavailableReason = String(reason || ''); return host; },
     async start({ port, consoleToken = '' }) {
-      if (started && !closed) return host;
+      // 2026-11-29 修（回归复查 P2）：11-28 把 started 提交挪到链路就绪后，顺带
+      // 失去了原来"开头置位"充当的重入闸 —— 从进入 start() 到 loadURL 完成
+      // 约 1 秒+的窗口内，第二个 start()（两个控制台页同时点"重新打开"、或启动
+      // 链在途时收到 reopen）会双重进入：ipcMain.handle 重复注册抛错、先建的
+      // 窗口被模块级变量覆盖成隐藏僵尸窗。加共享 Promise 守卫：在途的 start()
+      // 直接复用同一个 Promise，不开第二次。
+      if (startInFlight) return startInFlight;
+      if (started && !closed) return Promise.resolve(host);
       if (!Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('桌宠服务端口无效');
-      started = true;
+      const run = (async () => {
+      lastStartOpts = { port, consoleToken };
+      // 2026-11-28 修（审查 P2）：started/closed 原来在窗口创建**之前**提交 ——
+      // session.fromPartition / new BrowserWindow 阶段抛错时 started=true 残留：
+      // 后续所有 start() 被首行 `started && !closed` 短路成 no-op，reopen() 还会
+      // 假报成功（{ok:true} 但什么都没发生、hostUnavailableReason 还被清空）。
+      // 状态提交挪到窗口链路全部就绪之后（见函数尾）—— 中段失败时 started 保持
+      // false，允许重试；loadURL 失败路径本就有 host.close() 收尾 + 重抛。
       closed = false;
       origin = `http://127.0.0.1:${Number(port)}`;
       petSession = session.fromPartition('qqa-desktop-pet');
@@ -540,10 +634,36 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
         const source = String(details.sourceId || '').split(/[?#]/)[0].slice(-160);
         log(`[desktop-pet renderer:${details.level ?? 'log'}] ${String(details.message || '').slice(0, 1800)}${source ? ` (${source}:${details.lineNumber || 0})` : ''}`);
       });
-      petWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`桌宠 preload 加载失败：${error?.message || error}`));
+      petWindow.webContents.on('preload-error', (_event, _preloadPath, error) => {
+        report(`桌宠 preload 加载失败：${error?.message || error}`);
+        // preload 挂了 → 页面永远不会发 qqa-pet:ready → rendererReady 恒 false →
+        // 窗口永远不显示，但 available 仍为 true（控制台显示"已就绪"）。整组收掉。
+        try { host.close(); } catch { /* ignore */ }
+      });
       petWindow.webContents.on('did-fail-load', (_event, code, description, _url, isMainFrame) => report(`桌宠${isMainFrame ? '页面' : '资源'}加载失败（${code}）：${description}`));
       petWindow.webContents.on('did-start-loading', () => { rendererReady = false; endDrag(); clearSpeechSize(); cancelPreviews('桌宠页面已重新加载，请稍后重试'); });
-      petWindow.webContents.on('render-process-gone', (_event, details) => { rendererReady = false; endDrag(); clearSpeechSize(); cancelPreviews('桌宠渲染进程已停止'); report(`桌宠渲染进程停止：${details.reason}`); });
+      // 2026-11-23 修（P2）：渲染进程崩了不能只把 rendererReady 置 false ——
+      // available 仍是 true，控制台显示“可用”，send() 却一直往 pendingCommands 里堆。
+      // 稳定加载 60 秒后才恢复重载预算；第一次崩自动重载一次，再崩就整组收掉。
+      let rendererReloads = 0;
+      let rendererHealthyTimer = null;
+      petWindow.webContents.on('did-finish-load', () => {
+        if (rendererHealthyTimer) clearTimeout(rendererHealthyTimer);
+        rendererHealthyTimer = setTimeout(() => { rendererHealthyTimer = null; rendererReloads = 0; }, 60_000);
+        rendererHealthyTimer.unref?.();
+      });
+      petWindow.webContents.on('render-process-gone', (_event, details) => {
+        if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
+        rendererReady = false; endDrag(); clearSpeechSize(); cancelPreviews('桌宠渲染进程已停止');
+        if (!closed && alive() && rendererReloads < 1) {
+          rendererReloads += 1;
+          report(`桌宠渲染进程停止（${details.reason}），正在自动重载一次…`);
+          setTimeout(() => { try { if (alive()) petWindow.webContents.reload(); } catch { /* 窗口可能已关 */ } }, 800).unref?.();
+        } else {
+          report(`桌宠渲染进程反复停止（${details.reason}），已关闭桌宠窗口，请从设置里重新打开`);
+          try { host.close(); } catch { /* ignore */ }
+        }
+      });
       petWindow.on('show', () => send('qqa-pet:visibility', true));
       petWindow.on('hide', () => { endDrag(); clearSpeechSize(); cancelPreviews('桌宠已隐藏，预览已停止'); send('qqa-pet:visibility', false); });
       petWindow.on('move', () => {
@@ -647,7 +767,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
         if (!api) return { ok: false, available: false, error: '对话不可用（核心尚未就绪）' };
         if (chatBusy) return { ok: false, error: '上一条还在回复中' };
         const text = String(value?.text || '').slice(0, 2000);
-        const files = (Array.isArray(value?.files) ? value.files : [])
+        const incoming = (Array.isArray(value?.files) ? value.files : [])
           .map((f) => ({
             path: String(f?.path || ''),
             name: String(f?.name || ''),
@@ -655,6 +775,11 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
           }))
           .filter((f) => f.path)
           .slice(0, 8);
+        // 只放行用户亲自选过的文件（见 pickedChatFiles 的注释）
+        const files = incoming.filter((f) => isPickedFile(f.path));
+        if (incoming.length && !files.length) {
+          return { ok: false, error: '这个文件没有经过选择流程，请重新用「+」选一次' };
+        }
         if (!text.trim() && !files.length) return { ok: false, error: '说点什么吧，或者带个文件' };
         chatBusy = true;
         // 让窗口立刻进"正在输入"，而不是等模型回完才有反应
@@ -686,6 +811,7 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
         const files = result.filePaths.slice(0, 8).map((p) => {
           let size = 0;
           try { size = fs.statSync(p).size; } catch { /* 读不到体积就当 0，后端还会再校验 */ }
+          rememberPickedFile(p);
           return { path: p, name: path.basename(p), size };
         });
         return { ok: true, files };
@@ -699,7 +825,23 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
           if (!p) return { ok: false, error: '取不到这个文件的路径' };
           let size = 0;
           try { size = fs.statSync(p).size; } catch { /* 同上 */ }
+          rememberPickedFile(p);   // 拖放进来的文件同样登记，send 才放行
           return { ok: true, path: p, name: path.basename(p), size };
+        } catch (error) {
+          return { ok: false, error: String(error?.message || error) };
+        }
+      });
+      // 2026-11-26 补漏：preload 用 webUtils 解析拖放 File 后走这条专用通道登记。
+      // 渲染进程没有 ipcRenderer，不能自己调用它；webUtils 不认构造器伪造的 File，
+      // 所以这条通道只接受"真实拖放 + preload 解析"出来的绝对路径。
+      handleChat('qqa-chat:register-dropped-file', (p) => {
+        const abs = typeof p === 'string' ? p : '';
+        if (!abs || !path.isAbsolute(abs)) return { ok: false, error: '文件路径无效' };
+        try {
+          const st = fs.statSync(abs);
+          if (!st.isFile()) return { ok: false, error: '只能发送文件' };
+          rememberPickedFile(abs);
+          return { ok: true, path: abs, name: path.basename(abs), size: st.size };
         } catch (error) {
           return { ok: false, error: String(error?.message || error) };
         }
@@ -779,13 +921,41 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
       speechWindow.webContents.on('will-navigate', (event, url) => { if (url !== `${origin}/desktop-pet/speech.html`) event.preventDefault(); });
       speechWindow.webContents.on('will-attach-webview', (event) => event.preventDefault());
       speechWindow.webContents.on('did-start-loading', () => { speechReady = false; if (speechAlive()) speechWindow.hide(); });
-      speechWindow.webContents.on('render-process-gone', (_event, details) => { speechReady = false; clearSpeechSize(); report(`桌宠气泡渲染进程停止：${details.reason}`); });
+      // 气泡窗只在 start() 创建一次、没有 ensure 重建路径：再崩销毁后要重启应用才能恢复，
+      // 至少清掉残留气泡状态并弹窗告知用户，而不是继续静默吞掉所有回复（2026-11-24 修）。
+      attachChildRecovery(speechWindow, {
+        label: '桌宠气泡',
+        setReady: (v) => { speechReady = v; },
+        onGiveUp: () => {
+          clearSpeechSize();
+          if (!closed && alive()) void dialog.showMessageBox(petWindow, { type: 'warning', title: 'QQ Agent 桌宠', message: '桌宠回复气泡反复崩溃，已停止显示回复气泡，重启应用后可恢复。', buttons: ['好'] }).catch(() => {});
+        },
+      });
       speechWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`桌宠气泡 preload 加载失败：${error?.message || error}`));
       speechWindow.on('close', (event) => { if (!closed) { event.preventDefault(); clearSpeechSize(); } });
       speechWindow.on('closed', () => { speechWindow = null; speechReady = false; });
       applyState();
-      await Promise.all([petWindow.loadURL(`${origin}/desktop-pet/pet.html`), speechWindow.loadURL(`${origin}/desktop-pet/speech.html`)]);
+      try {
+        await Promise.all([petWindow.loadURL(`${origin}/desktop-pet/pet.html`), speechWindow.loadURL(`${origin}/desktop-pet/speech.html`)]);
+      } catch (error) {
+        // ⚠️ 2026-11-18 修（P2）：原来 loadURL 失败会直接抛出去，而此前已经建好了
+        //   petWindow / speechWindow / cursorTimer / serviceTimer / screen 监听 /
+        //   ipcMain.handle —— 一组隐藏窗口 + 常驻定时器留在进程里，且 start() 下次会被
+        //   `started && !closed` 挡回，桌宠再也起不来。这里整体收掉，允许重试。
+        report(`桌宠页面加载失败：${error?.message || error}`);
+        try { host.close(); } catch { /* 关闭失败也只能这样 */ }
+        throw error;
+      }
+      // 2026-11-28 修（审查 P2）：窗口/IPC/定时器全部就绪且页面加载成功后才提交
+      // "已启动"状态（见上方 start() 头部的注释）。
+      started = true;
+      closed = false;
       return host;
+      })();
+      // 守卫收尾：无论成败都清掉在途标记（失败要允许重试；成功时 started 已置位，
+      // 首行 `started && !closed` 守卫接管）。
+      startInFlight = run;
+      return run.finally(() => { if (startInFlight === run) startInFlight = null; });
     },
     sync(nextState) {
       if (nextState?.enabled === false) cancelPreviews('桌宠插件已停用');
@@ -841,7 +1011,22 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
         display ||= alive() ? screen.getDisplayMatching(baseBounds || petWindow.getBounds()) : screen.getPrimaryDisplay();
         const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1280, height: 720 }, fetchWindowIcons: false });
         if (signal?.aborted) throw new Error('屏幕观察已取消');
-        const source = sources.find((item) => String(item.display_id) === String(display.id)) || (sources.length === 1 ? sources[0] : null);
+        // 2026-11-18 修（P2）：部分显卡/会话下 desktopCapturer 返回的 display_id 是空的，
+        // 多屏时按 display_id 匹配必然失败 → 用户看到的是"请检查屏幕录制权限"（误导）。
+        // 2026-11-27 复核 BUG-4：此前 display_id 匹配失败就直接按索引取 sources[idx]，
+        // 但 Electron 不保证 getSources 与 getAllDisplays 顺序一致（官方 issue
+        // #12312/#42031）—— 多屏热插拔后可能把另一块屏的缩略图交给模型。
+        // 改成先用多种 display_id 形态匹配，索引只作最后兜底且必须是单屏。
+        const normId = (v) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        let source = sources.find((item) => String(item.display_id) === String(display.id)
+          || normId(item.display_id) === normId(display.id));
+        if (!source) {
+          // display_id 常见形态 "display1:1"，display.id 是 "\\.\DISPLAY1" —— 抽末尾序号再比
+          const num = String(display.id).match(/(\d+)\s*$/)?.[1];
+          if (num) source = sources.find((item) => normId(item.display_id).endsWith(`display${num}`)
+            || String(item.display_id).includes(`:${num}`));
+        }
+        if (!source && sources.length === 1) source = sources[0];
         if (!source || source.thumbnail.isEmpty()) throw new Error('无法读取所选屏幕，请检查系统屏幕录制权限');
         const image = source.thumbnail;
         const bitmap = image.resize({ width: 16, height: 9, quality: 'good' }).toBitmap({ scaleFactor: 1 });
@@ -852,6 +1037,20 @@ export function createDesktopPetHost({ getMainWindow, showMainWindow, getService
     },
     getDisplays() { return screen.getAllDisplays().map((d) => ({ id: String(d.id), name: d.label || `屏幕 ${d.id}`, width: d.size.width, height: d.size.height, primary: d.id === screen.getPrimaryDisplay().id })); },
     getIdleSeconds() { return powerMonitor.getSystemIdleTime(); },
+    /**
+     * 重新打开被崩溃关闭的桌宠窗口（2026-11-23 修 P2）。
+     *
+     * 第二次渲染崩溃后 host.close() 会置 closed=true，available 恒 false；
+     * 原来本会话内没有任何重开入口，只能重启应用。这里用最近一次 start 参数
+     * 重建整套窗口/IPC/定时器（start 自己会重置 closed 并重新注册）。
+     */
+    async reopen() {
+      if (started && !closed && alive()) return { ok: true, alreadyOpen: true };
+      if (!lastStartOpts) throw new Error('桌宠尚未启动过，请重启 QQ Agent 后再试');
+      await host.start(lastStartOpts);
+      hostUnavailableReason = '';
+      return { ok: true };
+    },
     close() {
       if (closed) return;
       closed = true;

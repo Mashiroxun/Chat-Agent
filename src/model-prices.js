@@ -312,7 +312,12 @@ export function resolveOfficialPrice(modelId) {
   if (!raw) return null;
 
   const table = EFFECTIVE_PRICES;
-  if (table[raw]) return { ...table[raw], matched: raw };
+  // 2026-11-27 BUGHUNT-Y2 BUG-4：table[raw] 会走原型链，模型名恰好是
+  // "__proto__"/"constructor" 时被当成官方价格条目（in/out 为 undefined）。
+  // 只认自有属性。
+  if (Object.prototype.hasOwnProperty.call(table, raw) && table[raw]) {
+    return { ...table[raw], matched: raw };
+  }
 
   // 去掉 provider 前缀：openai/gpt-5.6-luna → gpt-5.6-luna
   const bare = bareModelId(raw);
@@ -344,14 +349,38 @@ let EFFECTIVE_PRICES = OFFICIAL_PRICES;    // 内置 + 远程的合并视图
 /** 注入远程价格表（已校验的条目）。传 {} 即退回纯内置表。 */
 export function setRemotePrices(map) {
   REMOTE_OVERRIDES = (map && typeof map === 'object') ? map : {};
-  EFFECTIVE_PRICES = Object.keys(REMOTE_OVERRIDES).length
-    ? { ...OFFICIAL_PRICES, ...REMOTE_OVERRIDES }
-    : OFFICIAL_PRICES;
+  // 2026-11-27 BUGHUNT-Y2 BUG-3：远程条目此前整条替换内置条目，只更新 in/out
+  // 时会丢掉内置的峰谷档（peak）与图片计费规则（image）—— DeepSeek 高峰不翻倍、
+  // 图片成本不计。改为同名条目浅合并：内置打底、远程覆盖它实际给出的字段。
+  const merged = { ...OFFICIAL_PRICES };
+  for (const [key, remote] of Object.entries(REMOTE_OVERRIDES)) {
+    const builtIn = merged[key];
+    merged[key] = (builtIn && typeof builtIn === 'object' && remote && typeof remote === 'object')
+      ? { ...builtIn, ...remote }
+      : remote;
+  }
+  EFFECTIVE_PRICES = Object.keys(REMOTE_OVERRIDES).length ? merged : OFFICIAL_PRICES;
 }
 
 /** 当前生效的远程覆盖条目数（状态展示用）。 */
 export function remoteOverrideCount() {
   return Object.keys(REMOTE_OVERRIDES).length;
+}
+
+/**
+ * 远程价格表的确定性指纹：键与值都参与（条目数不变但单价变了也必须触发缓存失效）。
+ * 排序外层模型 id 与每个条目的内层字段，避免 JSON 键序差异造成假变化。
+ */
+export function remotePricesSignature() {
+  const outer = Object.keys(REMOTE_OVERRIDES).sort();
+  return outer.map((id) => {
+    const entry = REMOTE_OVERRIDES[id];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `${id}=${JSON.stringify(entry ?? null)}`;
+    }
+    const inner = Object.keys(entry).sort();
+    return `${id}={${inner.map((k) => `${k}:${JSON.stringify(entry[k])}`).join(',')}}`;
+  }).join(';');
 }
 
 /** 列出全部价格条目（给设置页展示/提示用）。远程覆盖的条目带 remote:true。 */
@@ -416,12 +445,17 @@ export function isPeakHour(at = Date.now()) {
 export function priceAt(price, at = Date.now()) {
   const peak = isPeakHour(at);
   if (peak && price?.peak) {
+    // 2026-11-27 BUGHUNT-S3 BUG-1：显式 0 是合法价格（高峰免费促销），不能被
+    // `||` 当成"未设置"回落到基础价 —— 那会在高峰时段多收钱。
+    // 口径与 price-feed.normEntry 一致：只接受有限数字，0 原样保留。
+    const finite = (x) => { const n = Number(x); return Number.isFinite(n) ? n : null; };
+    const pick = (a, b) => finite(a) ?? finite(b) ?? 0;
     return {
-      in: Number(price.peak.in) || Number(price.in) || 0,
-      out: Number(price.peak.out) || Number(price.out) || 0,
+      in: pick(price.peak.in, price.in),
+      out: pick(price.peak.out, price.out),
       cached: price.peak.cached == null
-        ? (price.cached == null ? Number(price.peak.in) || 0 : Number(price.cached) || 0)
-        : Number(price.peak.cached) || 0,
+        ? (price.cached == null ? pick(price.peak.in, 0) : pick(price.cached, 0))
+        : pick(price.peak.cached, 0),
       peak: true
     };
   }
@@ -490,8 +524,10 @@ export function imageTokens(price, width, height) {
     const divisor = Number(img.divisor) || 1024;
     const base = Number(img.base) || 0;
     const maxPx = Number(img.maxPixels) || 0;
-    if (!width || !height) return null;   // 没给尺寸算不了
-    let px = Number(width) * Number(height);
+    // 2026-11-27 BUGHUNT-S3 BUG-4：负数/非有限尺寸会算出负 token 数
+    const w = Number(width), h = Number(height);
+    if (!(w > 0) || !Number.isFinite(w) || !(h > 0) || !Number.isFinite(h)) return null;
+    let px = w * h;
     if (maxPx) px = Math.min(px, maxPx);
     return Math.floor(px / divisor) + base;
   }
@@ -563,8 +599,22 @@ export function resolveModelPrice(modelId, cfg, priceTable = null) {
   //     开关开启时直接 return 官方表 —— 用户自定义价静默失效，成本看板
   //     给出错误数字（走中转站时特别常见）。现按文档口径修正：
   //     自定义价命中 > 官方表 > 全局兜底。
-  const custom = (api.modelPrices || {})[id];
-  const hasCustom = !!(custom && (Number(custom.in) || Number(custom.out)));
+  // 2026-11-27 BUGHUNT-Y2 BUG-5：自定义价此前按 id 原样查（大小写敏感），
+  // 而用量统计侧传的是归一化后的键 —— 同一模型在"今日成本卡片"与"用量统计"
+  // 给出不同价格。与 matchPriceTable 同口径：先精确、再 trim+lowercase 兜底。
+  let custom = (api.modelPrices || {})[id];
+  if (!custom) {
+    const key = id.trim().toLowerCase();
+    for (const [k, v] of Object.entries(api.modelPrices || {})) {
+      if (String(k).trim().toLowerCase() === key) { custom = v; break; }
+    }
+  }
+  // 2026-11-25 修（P2）：旧判据 `Number(in) || Number(out)` 把显式设置的
+  // 0/0（免费模型）当成"未设置"——价格表本身就有 0 价条目（glm-4.7-flash 等），
+  // 用户给自建/免费中转设 0 单价时被退回兜底价，成本大幅高估。改为判断字段
+  // 是否显式存在且为有限数（0 是合法价格），不再用值的真假当开关。
+  const hasNumber = (v) => v !== undefined && v !== null && v !== '' && Number.isFinite(Number(v));
+  const hasCustom = !!(custom && (hasNumber(custom.in) || hasNumber(custom.out) || hasNumber(custom.cached)));
   if (hasCustom) {
     return {
       in: Number(custom.in) || 0,
@@ -648,9 +698,16 @@ export function matchPriceTable(modelId, table) {
   //    整串（同一 id 在 UI 这里查不到、后端 resolveOfficialPrice 却查得到 ——
   //    两边对同一个模型给出不同结论）。现在统一走 bare + prefixHit。
   let best = null;
+  let bestLen = 0;
   for (const x of list) {
     const xid = normalizeModelId(x?.id).toLowerCase();
-    if (prefixHit(bare, xid) && (!best || xid.length > String(best.id).length)) best = x;
+    if (!prefixHit(bare, xid)) continue;
+    // 2026-11-29 修（回归复查 P2）：与 ui/vendor/price-match.js 同步 —— 候选按
+    // 归一化长度、在位者却按**原始 id** 长度时两边不可比（价格表 id 带连续空白/
+    // 全角冒号时归一化会改变长度），两边对同一模型给出不同结论。统一按归一化
+    // 长度比较；本文件是三处同步契约的规则来源之一（model-key.js / 本文件 /
+    // ui 镜像），tests/model-key.test.mjs 的镜像一致性测试盯住这里。
+    if (!best || xid.length > bestLen) { best = x; bestLen = xid.length; }
   }
   if (best) return { ...best, matched: best.id };
   return null;

@@ -22,7 +22,7 @@ const { listModels } = await import('../src/llm.js');
 
 after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ } });
 
-test('sessions 默认 limit 收敛到 200，传更大值仍被封顶', async () => {
+test('sessions limit 与前端全量请求契约一致（不再硬砍到 200）', async () => {
   let seen = null;
   const routes = sessionsRoutes({
     sessions: { listSummaries: (n) => { seen = n; return []; }, listKnownChats: () => [] }
@@ -33,9 +33,13 @@ test('sessions 默认 limit 收敛到 200，传更大值仍被封顶', async () 
     res: {}, json: (_res, _code, body) => body, url: new URL(`http://localhost/api/sessions${qs}`)
   });
   assert.deepEqual(await call(), { sessions: [], knownChats: [] });
-  assert.equal(seen, 200, '默认必须是 200');
+  // 前端 02-sse-sessions.js 按一次全取请求 limit=1048576；后端 cap 必须 >= 前端 SESSION_KEEP(400)，
+  // 否则第 201 条往后的老会话会被静默砍掉、再也无法在列表里恢复。曾一度收窄到 200 造成该回归。
+  assert.equal(seen, 1048576, '默认必须放行全量（旧值 200 会砍掉老会话）');
   await call('?limit=999999');
-  assert.equal(seen, 200, '超限仍应封顶 200');
+  assert.equal(seen, 999999, '上限内按请求值返回');
+  await call('?limit=9999999');
+  assert.equal(seen, 1048576, '超过硬上限仍封顶 1048576（防超大序列化）');
 });
 
 test('trustedPlugins：非数组 / 非法 id / 无一次性授予的新增都被吞掉', () => {
@@ -106,7 +110,9 @@ test('fix target containment：拒绝 ../、绝对路径与符号链接逃逸', 
   }
 });
 
-test('bundle inspect：目录外路径一律拒绝，错误不回显绝对路径', () => {
+test('bundle inspect：目录外路径会先复制进受控区，错误仍不回显绝对路径', () => {
+  // 2026-11-22 修（P1-23）：桌面端「选择 zip 文件」给的是任意路径，现在会先复制
+  // 到 data/import-bundles 再解析；这里继续锁住"错误信息不能回显绝对路径"。
   const outside = path.join(os.tmpdir(), 'outside-bundle.zip');
   fs.writeFileSync(outside, 'not a zip');
   try {
@@ -130,18 +136,20 @@ test('bundle inspect：目录外路径一律拒绝，错误不回显绝对路径
 });
 
 test('llm 错误脱敏：不回显内部地址与响应片段，保留状态码/错误类型', async () => {
-  updateConfig({ api: { baseUrl: 'https://internal-secret.invalid/v1', apiKey: 'k', model: 'm' } });
+  // 2026-11-28：listModels 现在和测试连接走同一条守卫链（禁止重定向），
+  // 本机服务仍允许直连；真正的 fetch 由下面的桩接管。
+  updateConfig({ api: { baseUrl: 'http://127.0.0.1:12345/v1', apiKey: 'k', model: 'm' } });
   const orig = globalThis.fetch;
   try {
     globalThis.fetch = async () => new Response('SERVER_SECRET_MARKER', { status: 400, statusText: 'Bad Request' });
     await assert.rejects(() => listModels(), (e) => {
       const msg = String(e?.message ?? e);
-      return msg.includes('400') && !msg.includes('internal-secret.invalid') && !msg.includes('SERVER_SECRET_MARKER');
+      return msg.includes('400') && !msg.includes('127.0.0.1') && !msg.includes('SERVER_SECRET_MARKER');
     });
     globalThis.fetch = async () => new Response('INTERNAL_BODY_SECRET', { status: 200 });
     await assert.rejects(() => listModels(), (e) => {
       const msg = String(e?.message ?? e);
-      return msg.includes('JSON') && !msg.includes('INTERNAL_BODY_SECRET') && !msg.includes('internal-secret.invalid');
+      return msg.includes('JSON') && !msg.includes('INTERNAL_BODY_SECRET') && !msg.includes('127.0.0.1');
     });
   } finally {
     globalThis.fetch = orig;

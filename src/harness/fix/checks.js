@@ -11,8 +11,12 @@
 //
 // ── 为什么不 import extension-forge/gate.js ──
 //   本项目约定：每个扩展自包含，不跨插件 import（plugin-loader.js 把"逃出自包含模型"
-//   列为要防的事）。所以危险模式规则在这里**有意重复一份**，且尺度更严：
+//   列为要防的事）。所以**规则集合 / level / 文案**在这里有意自留一份，且尺度更严：
 //   gate.js 管的是"生成的新扩展"，这里管的是"改现有代码"，后者风险更高。
+//   但**正则**不再是手抄两份（2026-11-29 P2-1）：gate.js 与这里都从
+//   src/harness/danger-rules.mjs import 同一份真源 —— 那是 src/ 内部模块，
+//   与 comment-strip.js 同理，不违反自包含约定。规则条目仍各自持有自己的
+//   level/title/why，只有会漂移的正则共享。
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -20,27 +24,34 @@ import { spawnSync } from 'node:child_process';
 import { stagedPath, resolveTarget, diffStat, sandboxDir, backupPath } from './core.js';
 // 预检模式要用 hunks 在内存里套出"改后文本"（见 P2 段），与 previewAll 同一套逻辑
 import { applyHunks } from './prompt.js';
+// 2026-11-25 修（BUG-1）：P6 全文判定改为复用共享的**字符串感知**注释剥离。
+// 这是 src/ 内部模块（forge/gate.js:23 已先行），不是"跨插件 import"，
+// 不违反本文件头声明的自包含约定；自留的朴素版会把字符串里的 // 当注释。
+import { scrubComments } from '../../comment-strip.js';
+// 2026-11-29（P2-1）：与 forge/gate.js 共用危险正则真源，消灭手抄漂移。
+import { DANGER_PATTERNS } from '../danger-rules.mjs';
 
 // ── 危险模式（block 一票否决 / confirm 标红 / notice 提示）────────────────
 //
-// ⚠️ 这份规则与 `plugins/extension-forge/gate.js` 的 DANGER_RULES 是**同口径的两份**
-//   （项目约定：每个扩展自包含、不跨插件 import，所以只能重复一份）。
-//   2026-10-07 的凭据漏洞修复**只落到了 gate.js**，这份漏了 —— 安全验证实测：
+// ⚠️ 规则条目（level/title/why）仍与 gate.js 各自持有 —— 场景语义不同：
+//   2026-10-07 的凭据漏洞修复曾**只落到 gate.js**，这份漏了 —— 安全验证实测：
 //   `import fs from 'node:fs'` + 读 `config.json` 的改动能通过本协议闸
 //   （`passed: true, blocking: 0`），而协议闸正是 self-fix 落盘前唯一的自动防线。
-//   **改这两张表的任何一张时，必须同步另一张。**
+//   2026-11-29（P2-1）根治：会漂移的**正则**已抽到 ../danger-rules.mjs 共享，
+//   两处 import 同一份真源，不再靠人工同步；新增规则时才需要检查两边口径。
 const DANGER_RULES = [
   { id: 'child-process', level: 'block', re: /\bchild_process\b|\bexecSync\b|\bspawnSync\b|\bexecFileSync\b/,
     title: 'shell 执行（child_process）', why: '修复不应引入系统命令调用 —— 这等于把整台机器交给改动的代码。' },
   // 点号前后允许空白/换行（与 gate.js 同步）：`process\n.exit(` 是合法 JS，字面点号会漏判。
-  { id: 'process-exit', level: 'block', re: /\bprocess\s*\.\s*exit\s*\(|\bprocess\s*\.\s*abort\s*\(/,
+  // 2026-11-29（P2-1）：方括号 / 解构 / 别名等价写法改从共享真源取（原来只认字面点号）。
+  { id: 'process-exit', level: 'block', re: DANGER_PATTERNS.processExit,
     title: '终止进程（process.exit）', why: '会直接杀掉整个应用。要表达"这次调用失败"请 return { isError: true }。' },
   // 凭据：必须覆盖**真实存放凭据的文件名**。
   // 教训（与 gate.js:52 同源）：原规则只认 account.json，而 API Key 实际在
   // data/config.json 里 —— `JSON.parse(fs.readFileSync('data/config.json')).apiKey`
   // 完整地穿了过去。`apiKey\s*[:=]\s*['"]…` 只挡得住"硬编码字面量"。
   { id: 'credential-read', level: 'block',
-    re: /account\.json|config\.json|\.env\b|apiKey\s*[:=]\s*['"][^'"]{8,}|dshProviderKeys|accessToken|httpAccessToken|\bcookie\b/i,
+    re: DANGER_PATTERNS.credentialRead,
     title: '读取凭据', why: '凭据泄露的一票否决项：API Key 在 config.json，网关 token 也在配置里。需要配置请走既有的配置 API。' },
   // 能力闸：字符串黑名单追不上 require('f'+'s') 这类等价写法，但**import 目标本身
   // 是无法等价改写的**（`export … from 'node:fs'` 与变量 import 是已知漏网，见
@@ -51,13 +62,30 @@ const DANGER_RULES = [
     //   完全匹配不到 —— 而它们正是最省事的绕过写法。现改为 `[^\w$]`（不排除 `.`），
     //   并把 require 分支放宽到 `require\s*\)?\s*\(\s*` 以覆盖 `(require)('fs')`。
     //   **改这张表必须同步 gate.js 的同名规则。**
-    re: /(?:^|[^\w$])(?:import\s[\s\S]{0,80}?from\s*|\bexport\s[\s\S]{0,80}?from\s*|import\s*\(?\s*|require\s*\)?\s*\(\s*)['"](?:node:)?(?:fs(?:\/promises)?|child_process|cluster|dgram|net|tls|worker_threads|inspector|v8|vm|module)['"]/,
+    // ⚠️ 2026-11-25 修（BUG-3）：本表与 gate.js:95 漂移 —— 三种等价写法 self-fix 全漏、
+    //   forge 全拦：`import{fs}from'node:fs'`（无空格，原为 `import\s` 强制空白）、
+    //   `require(`node:fs`)`（反引号说明符，原只有 `['"]`）、
+    //   `export * from 'node:fs'`（原 `\bexport\s[\s\S]{0,80}?` 形态不覆盖）。
+    //   现改为与 gate.js 逐字同口径（`import\s*` / `['"\u0060]` / 不限长窗口）。
+    // 2026-11-29（P2-1）：补 http/https/http2/dns/undici/ws —— 从共享真源取，
+    // 与 gate.js 逐字同口径（同一份正则，不再手抄）。
+    re: DANGER_PATTERNS.dangerousImport,
     title: '导入高危 Node 模块（fs / child_process / net / vm 等）',
     why: '修复不应直接读文件、起进程或开 socket —— 那会绕过整套权限体系，也正是凭据泄露与命令执行的入口。' },
-  // 与 gate.js 同步：`process\n.env` 合法且确实访问 process.env，字面点号正则漏判。
-  { id: 'env-read', level: 'block', re: /\bprocess\s*\.\s*env\b/,
+  // 与 gate.js 同步：`process\n.env` 合法且确实访问 process.env，字面点号正则漏判；
+  // 2026-11-18 再补解构与方括号两种最自然的写法（`const { env } = process`）。
+  { id: 'env-read', level: 'block',
+    re: DANGER_PATTERNS.envRead,
     title: '读取环境变量（process.env）', why: '环境变量里有 token / 密钥。与读 config.json 同等级。' },
-  { id: 'path-escape', level: 'block', re: /\.\.\s*[\\/]/,
+  // 与 gate.js 的 builtin-module-bypass 同步（Node 22+ 的不经 import 取模块通道）。
+  { id: 'builtin-module-bypass', level: 'block',
+    // ⚠️ 2026-11-25 修（BUG-3）：与 gate.js:115 漂移 —— 缺末尾 `\bgetBuiltinModule\s*\(`，
+    //   `const p = process; p.getBuiltinModule('fs')` 这类别名写法三种形态全接不住。
+    // 2026-11-29（P2-1）：共享真源含 `\bprocess\s*\[` 兜底（任意方括号访问），
+    // 这正是 `const e2 = process['exit'];` 在 forge 被拦、这里却放行的那条缺口。
+    re: DANGER_PATTERNS.builtinModuleBypass,
+    title: 'process.getBuiltinModule / process.binding', why: '不经 import 直接取内置模块，等于绕开模块检查。' },
+  { id: 'path-escape', level: 'block', re: DANGER_PATTERNS.pathEscape,
     title: '向上穿越路径', why: '改动引入了越出自身目录的路径访问。' },
   { id: 'dynamic-eval', level: 'confirm', re: /\beval\s*\(|new\s+Function\s*\(|vm\.runIn/,
     title: '动态执行（eval / new Function）', why: '入参若可被外部影响，等于任意代码执行。' },
@@ -69,13 +97,11 @@ const DANGER_RULES = [
     title: '残留调试输出', why: '生产代码请用 logger / api.log()。' }
 ];
 
-// 与 gate.js 同口径：全文级危险判定要支持跨行正则（[\s\S]{0,80}?），
-// 又不能被注释里的 "import fs" / "config.json" 误报。注释换成等长空格（保留换行）。
-function scrubComments(src) {
-  return String(src)
-    .replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length))
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
-}
+// 2026-11-25 修（BUG-1）：原自留的 scrubComments 用朴素正则剥注释，
+// 字符串里的 `//`（如 `const u='https://x'; import fs from 'node:fs';`）会被当成
+// 行注释抹到行尾，连同后面的危险调用一起从脱敏文本里消失 —— P6 一票否决整段失明。
+// 现直接复用 ../../comment-strip.js 导出的同名函数（字符串/模板插值感知、等长替换），
+// 与 gate.js 同源，避免两份实现再次漂移。
 
 /** 白名单验证器 —— 模型只能从这张表里选，不能提供任意命令。 */
 export const VERIFIERS = [
@@ -199,6 +225,15 @@ export function runProtocolGate(root, appRoot, dataRoot, rec, opts = {}) {
     if (stat.changed > limit) {
       push('P2', 'warn', `P2 大改动：${c.path}（${stat.changed} 行）`,
         `改动行数 ${stat.changed} 超过阈值 ${limit}（该文件 ${stat.oldLines} 行 × 30%，上限 200）。请确认没有夹带格式化/重命名/顺手重构。`);
+    }
+    // JSON 不走 DANGER_RULES（那是 JS 语法规则），但纯 JSON 改动同样可能
+    // 把明文密钥写进配置：补一条保守的凭据字面检查（R12 P2）。
+    if (/\.json$/i.test(c.path)) {
+      const secretHit = /(?:apiKey|api_key|access[_-]?token|secret|password)\s*:\s*"(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[A-Za-z0-9_-]{32,})"/i.test(after);
+      if (secretHit) {
+        push('P6', 'block', `P6 明文凭据写入 JSON（${c.path}）`,
+          'JSON 里出现疑似真实密钥的明文值。请用占位符 + 设置页填写，不要把密钥写进代码补丁。');
+      }
     }
     if (/\.(js|mjs|cjs)$/i.test(c.path)) {
       const lines = after.split('\n');
@@ -362,15 +397,71 @@ function vTests(root, rec, ctx, args) {
 }
 
 /**
- * 加载冒烟：在**子进程**里 import 沙箱里的插件/技能入口并跑一次 setup()。
- * 为什么必须进子进程：模型改的代码一旦 import 进主进程就有完整权限，
- * 崩了/挂死了会拖垮整个机器人。子进程 + 超时是最低成本的隔离。
+ * 把真实模块目录复制成一份"完整副本"，再用暂存区文件覆盖同相对路径。
+ *
+ * 2026-11-29（P2-3）：原 vLoad 直接 import 暂存区里的入口 —— 暂存区**只有本次
+ * 改动的文件**。多文件模块的入口 `import './sibling.js'` 找不到未改动的兄弟文件，
+ * 子进程报 ERR_MODULE_NOT_FOUND → SMOKE_FAIL → 整轮判死，且提案不变时
+ * reissue→apply→verify 循环救不了（verifyPlan 固定在提案里）。
+ * 修法：复制原目录 → 用暂存文件覆盖 → import 副本入口，兄弟文件自然齐全。
+ *
+ * 只读副本，不碰真实文件；符号链接（junction 循环）跳过，深度/数量设上限。
+ * @param {string} srcDir 真实模块目录
+ * @param {string} destDir 副本目录
+ * @param {Array<[string,string]>} overlay [副本内相对路径, 暂存文件绝对路径]
  */
-function vLoad(root, rec, ctx) {
+function stageModuleCopy(srcDir, destDir, overlay) {
+  const MAX_DEPTH = 8;
+  const MAX_FILES = 400;
+  let copied = 0;
+  const walk = (s, d, depth) => {
+    if (depth > MAX_DEPTH) return;
+    let ents;
+    try { ents = fs.readdirSync(s, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      if (e.isSymbolicLink()) continue;   // junction 循环一律跳过
+      const sp = path.join(s, e.name);
+      const dp = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (e.name === 'node_modules' || e.name === '.git') continue;
+        walk(sp, dp, depth + 1);
+      } else if (e.isFile()) {
+        if (++copied > MAX_FILES) return;
+        try {
+          fs.mkdirSync(path.dirname(dp), { recursive: true });
+          fs.copyFileSync(sp, dp);
+        } catch { /* 读不了的文件不进副本（import 时自然报错，不会静默放行） */ }
+      }
+    }
+  };
+  walk(srcDir, destDir, 0);
+  // 副本落在 DATA_DIR 下，拿不到 appRoot/package.json 的 "type":"module" 上下文：
+  // 不补这一份的话，.js 入口会被 Node 当 CommonJS 解析，import 语句直接 SyntaxError。
+  // 模块自带 package.json（walk 已复制，或暂存覆盖里有）时不覆盖。
+  const pkg = path.join(destDir, 'package.json');
+  if (!fs.existsSync(pkg)) {
+    try { fs.writeFileSync(pkg, '{"type":"module"}\n', 'utf8'); } catch { /* ignore */ }
+  }
+  for (const [rel, staged] of overlay) {
+    const dst = path.join(destDir, ...String(rel).split('/').filter(Boolean));
+    try {
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.copyFileSync(staged, dst);
+    } catch { /* 同上 */ }
+  }
+}
+
+/**
+ * 加载冒烟：在**子进程**里 import "真实模块目录 + 暂存覆盖"合成的副本入口，
+ * 跑一次 setup()。为什么必须进子进程：模型改的代码一旦 import 进主进程就有
+ * 完整权限，崩了/挂死了会拖垮整个机器人。子进程 + 超时是最低成本的隔离。
+ */
+function vLoad(root, appRoot, rec, ctx) {
   const entries = (rec.proposal.changes || [])
     .filter((c) => /^plugins\/[^/]+\/index\.(js|mjs|cjs)$/.test(c.path) || /^skills\/[^/]+\/index\.(js|mjs|cjs)$/.test(c.path));
   if (!entries.length) return [{ file: '(加载冒烟)', status: 'skip', detail: '本次改动不涉及插件/技能入口，无需冒烟' }];
   const sb = sandboxDir(root, rec.id);
+  try { fs.mkdirSync(sb, { recursive: true }); } catch { /* ignore */ }
   const boot = [
     'const path=require("node:path");',
     'const {pathToFileURL}=require("node:url");',
@@ -384,19 +475,43 @@ function vLoad(root, rec, ctx) {
     '}catch(e){console.log("SMOKE_FAIL "+(e&&e.stack||e));process.exitCode=1;}})();'
   ].join('\n');
   const items = [];
-  for (const c of entries) {
+  for (let i = 0; i < entries.length; i++) {
+    const c = entries[i];
     const st = stagedPath(root, rec.id, c);
     if (!fs.existsSync(st)) { items.push({ file: c.path, status: 'fail', detail: '暂存区缺少入口文件' }); continue; }
+    const rel = String(c.path).replace(/\\/g, '/');
+    const moduleRel = path.posix.dirname(rel);                 // 例如 skills/foo
+    const srcModule = path.join(appRoot, ...moduleRel.split('/').filter(Boolean));
+    const copyRoot = path.join(sb, '__vload__', String(i));
+    // 覆盖清单：本次改动里同属这个模块的文件（含入口本身）都盖到副本上。
+    const overlay = (rec.proposal.changes || []).map((ch) => {
+      const r = String(ch?.path || '').replace(/\\/g, '/');
+      const inside = r === rel ? path.posix.basename(rel)
+        : (r.startsWith(`${moduleRel}/`) ? r.slice(moduleRel.length + 1) : null);
+      return inside ? [inside, stagedPath(root, rec.id, ch)] : null;
+    }).filter(Boolean);
+    try {
+      fs.rmSync(copyRoot, { recursive: true, force: true });
+      stageModuleCopy(srcModule, copyRoot, overlay);
+    } catch (e) {
+      items.push({ file: c.path, status: 'fail', detail: `合成模块副本失败：${e?.message || e}` });
+      continue;
+    }
+    const entry = path.join(copyRoot, path.posix.basename(rel));
+    if (!fs.existsSync(entry)) {
+      items.push({ file: c.path, status: 'fail', detail: '合成副本中缺少入口文件' });
+      continue;
+    }
     const res = spawnSync(nodePathOf(ctx), ['--input-type=commonjs', '-e', boot], {
       cwd: sb, timeout: (ctx?.timeoutSec || 30) * 1000, encoding: 'utf8', windowsHide: true,
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FIX_ENTRY: st }
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FIX_ENTRY: entry }
     });
     if (res.error || res.status === null) { items.push({ file: c.path, status: 'skip', detail: '冒烟未完成（超时或未启动）' }); continue; }
     const out = String(res.stdout || '');
     items.push({
       file: c.path,
       status: out.includes('SMOKE_OK') && res.status === 0 ? 'pass' : 'fail',
-      detail: (out.includes('SMOKE_OK') ? 'setup() 正常返回' : 'setup() 抛错'),
+      detail: (out.includes('SMOKE_OK') ? 'setup() 正常返回' : `setup() 抛错${out.includes('ERR_MODULE_NOT_FOUND') ? '（模块副本仍缺兄弟文件）' : ''}`),
       stdout: out.slice(-4000), stderr: String(res.stderr || '').slice(-2000)
     });
   }
@@ -418,7 +533,7 @@ export function runVerifyPlan(root, appRoot, dataRoot, rec, ctx) {
       else if (vid === 'protocol') rows = vProtocol(root, appRoot, dataRoot, rec);
       else if (vid === 'scan') rows = vScan(root, rec, ctx);
       else if (vid === 'tests') rows = vTests(root, rec, ctx, p);
-      else if (vid === 'load') rows = vLoad(root, rec, ctx);
+      else if (vid === 'load') rows = vLoad(root, appRoot, rec, ctx);
       else rows = [{ file: vid || '(未知)', status: 'fail', detail: `不在白名单：${vid}` }];
     } catch (e) {
       rows = [{ file: vid || '(未知)', status: 'fail', detail: `验证器抛错：${e?.message || e}` }];

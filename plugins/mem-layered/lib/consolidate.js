@@ -105,7 +105,13 @@ function snippetOf(m) {
 }
 
 function snippetKey(s) {
-  return String(s.mid ?? s.localId ?? s.ts);
+  // 2026-11-25 修（P2）：无 mid 的本地消息旧实现用 localId（即消息 id）当 key。
+  // 「收紧本地 id」densify 会重排 id，水位检测触发从 0 全量重扫时，同一条消息
+  // 的旧碎片 key=旧id、新碎片 key=新id，互不覆盖 → 重复入库、msgCount 虚高、
+  // summary 被重复内容污染，且此后每轮巩固都保留两份。改为对无 mid 的消息用
+  // 内容指纹（ts+uid+text，都是重排不会变的字段）；有 mid 的仍用 mid（权威标识）。
+  if (s.mid != null) return `m:${s.mid}`;
+  return `c:${s.ts}|${s.uid || ''}|${s.text || ''}`;
 }
 
 /**
@@ -128,12 +134,20 @@ function mergeLinks(a, b, maxNeighbors = 12, maxCount = 20) {
 
 /**
  * 按权重裁剪到上限，但保持时间顺序（信息密度高的先留下）。
+ *
+ * 2026-11-29 BUGHUNT-Z3 BUG-1（P1）：权重并列时稳定排序保留了**时间最早**的一批，
+ * 于是"保留开场与收尾"实际只留开场 —— 一天 60 条只留 40 条时，14 点以后的对话
+ * 全丢且永久进不了记忆（无墓碑、无索引）。权重相同（最常见）时改为优先保留
+ * **最新**的一批：最近说的话与当前语境最相关，也更符合"收尾要留"的语义。
  */
 function capSnippets(list, max) {
   const sorted = [...list].sort((a, b) => Number(a.ts) - Number(b.ts));
   if (sorted.length <= max) return sorted;
   const keep = new Set(
-    [...sorted].sort((a, b) => (b.w || 1) - (a.w || 1)).slice(0, max).map(snippetKey)
+    [...sorted]
+      .sort((a, b) => ((b.w || 1) - (a.w || 1)) || (Number(b.ts) - Number(a.ts)))
+      .slice(0, max)
+      .map(snippetKey)
   );
   return sorted.filter((s) => keep.has(snippetKey(s)));
 }
@@ -215,7 +229,7 @@ export class Consolidator {
     }
 
     const state = this.store.chatState(chatKey);
-    const start = force ? 0 : Math.max(0, Number(state.lastIndexedId) || 0);
+    let start = force ? 0 : Math.max(0, Number(state.lastIndexedId) || 0);
     const stat = statMessages(this.messagesDir, chatKey);
 
     // 文件没动过就不读了 —— 定时器每 10 分钟把一个几 MB 的 JSON 读进来再 parse
@@ -240,7 +254,23 @@ export class Consolidator {
     const rollupCutoff = afterDays > 0 ? Date.now() - afterDays * 86400000 : 0;
 
     if (!unchanged) {
-      const batch = loadMessages(this.messagesDir, chatKey, { batchMax, fromId: start });
+      let batch = loadMessages(this.messagesDir, chatKey, { batchMax, fromId: start });
+
+      // ⚠️ 2026-11-18 修（P1）：水位比现有最大 id 还大 = id 被重排过
+      //   （「收紧本地 id」densify 会重排成 1..n；导入也会按 ts 重排）。
+      //   此时 `filter(id > fromId)` 恒为空，之后新消息拿到的 id 也小于水位 ——
+      //   这一整段**永远进不了记忆库**，而日志里只是 `added: 0`，看起来像没新消息。
+      //   检测到就把水位归零重扫一次（块按 snippetKey 合并，重扫是幂等的）。
+      if (!batch.length && !force && start > 0) {
+        const tailMsgs = loadMessages(this.messagesDir, chatKey, { batchMax: 200, tail: true });
+        const maxId = tailMsgs.reduce((mx, m) => Math.max(mx, Number(m.id) || 0), 0);
+        if (maxId > 0 && maxId < start) {
+          console.warn(`[mem-layered] ${chatKey} 的消息 id 被重排过（水位 ${start} > 现有最大 ${maxId}），本轮从 0 重扫`);
+          state.lastIndexedId = 0;
+          start = 0;
+          batch = loadMessages(this.messagesDir, chatKey, { batchMax, fromId: 0 });
+        }
+      }
 
       if (batch.length) {
         /** @type {Map<string, object[]>} */
@@ -355,8 +385,14 @@ export class Consolidator {
 
     state.lastConsolidatedAt = Date.now();
     state.granularity = 'hour';
-    this.store.saveState();
-    this.store.flushIndex(chatKey, { force: true });
+    // 2026-11-25 修（P1）：先落索引再落水位。旧顺序先 saveState（水位推进）
+    //   再 flushIndex —— 中间崩溃/写失败会让新块永远不在索引里、水位又已越过它们。
+    //   先写索引；索引仍脏、或本轮开始时处于残缺状态，都不推进水位。
+    const wasIncomplete = this.store.isIndexIncomplete(chatKey);
+    const indexFlushed = this.store.flushIndex(chatKey, { force: true });
+    if (indexFlushed || (!wasIncomplete && !this.store.isIndexDirty(chatKey) && !this.store.isIndexIncomplete(chatKey))) {
+      this.store.saveState();
+    }
 
     return {
       chatKey,
@@ -394,11 +430,19 @@ export class Consolidator {
       byDay.get(day).push(entry);
     };
     // ① 内存桶（没落过盘的历史小时块）在前 —— 内容按 mid 去重，先后无所谓
+    const pendingIds = new Set();
     if (pending && pending.size) {
-      for (const [day, list] of pending) for (const e of list) push(day, e);
+      for (const [day, list] of pending) for (const e of list) {
+        pendingIds.add(e.id);
+        push(day, e);
+      }
     }
     // ② 磁盘上已存在的小时块（老路径）
+    // ⚠️ 已在 pending 里的 id 跳过：pending 条目带的是**本轮刚算出的最新 block**
+    //    （可能含本轮新并入的迟到消息），磁盘上的旧版本没有这些新碎片。若这里再
+    //    push 一次，合并时就会用磁盘旧版本把新碎片覆盖掉（静默丢失）。
     for (const [id, meta] of Object.entries(index.blocks)) {
+      if (pendingIds.has(id)) continue;
       if (meta.kind !== 'hour') continue;
       if (!(Number(meta.when) > 0) || Number(meta.when) > cutoff) continue;
       const day = meta.dayKey || dayKeyOf(meta.when);
@@ -439,7 +483,10 @@ export class Consolidator {
             links = mergeLinks(links, meta.links);
             lastReplayAt = Math.max(lastReplayAt, Number(meta.lastReplayAt) || 0);
           }
-          const block = this.store.readBlock(chatKey, id);
+          // pending 条目（本轮刚算出的 block）优先：它含本轮新并入的碎片，
+          // 磁盘旧版本没有。onDisk=true 只表示"合并后要摘索引+删文件"，
+          // 不代表内容要以磁盘为准 —— 之前无条件读盘会丢掉新碎片。
+          const block = entry.block || this.store.readBlock(chatKey, id);
           for (const sn of block?.snippets || []) merged.set(snippetKey(sn), sn);
         } else {
           // 内存桶里的块从没落过盘：没有 meta（权重本就是出厂值），

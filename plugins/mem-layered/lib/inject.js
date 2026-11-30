@@ -19,7 +19,7 @@
 //    静默消失、不报错」。是 tools/bench-tokens.mjs 的「三件套全关」配置
 //    （recallRowWidth: 90）跑出来的。M9 断言钉住这条路径。
 import { formatWhen, num } from './util.js';
-import { withinWindow } from '../../../src/elapsed.js';
+import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 
 const HEADER = '【可能相关的旧事】';
 const FOOTER = '（不确定就别提；要更细可以翻归档）';
@@ -73,14 +73,14 @@ export class Injector {
     m.set(chunkId, Date.now());
     // 顺手清掉过期条目，别让这张表随会话数无限长
     if (m.size > 64) {
-      const cutoff = Date.now() - 6 * 3600000;
-      for (const [k, at] of m) if (at < cutoff) m.delete(k);
+      // 2026-11-27：时钟回拨安全
+      for (const [k, at] of m) if (expiredSince(at, 6 * 3600000)) m.delete(k);
     }
   }
 
   /**
    * @param {{chatKey: string, triggerText: string, kind?: string, budgetScale?: number,
-   *          personIds?: string[]}} ctx
+   *          personIds?: string[], excludeChunkIds?: string[]}} ctx
    * @returns {{text: string, chunkIds: string[], cooldownIds: string[]}}
    *   text        注入文本（可能是空串；**不带前后空行**，由调用方拼接）
    *   chunkIds    真正被写进 text 的块 id（经过冷却过滤 + 预算裁剪之后剩下的）。
@@ -88,7 +88,7 @@ export class Injector {
    *               给它记"被动命中"等于凭空加分。
    *   cooldownIds 该进冷却的块（= chunkIds + 内容被展示覆盖的块）。送达后传给 markInjected。
    */
-  build({ chatKey, triggerText = '', budgetScale = 1, personIds = [], minRel = 0 }) {
+  build({ chatKey, triggerText = '', budgetScale = 1, personIds = [], minRel = 0, excludeChunkIds = [] }) {
     this.lastLines = [];
     const s = this.settings();
     const empty = { text: '', chunkIds: [], cooldownIds: [] };
@@ -139,12 +139,21 @@ export class Injector {
     // 自己没贡献新内容（全是别处已经给过的）的块 —— 内容等价于"已经展示过"
     const covered = new Set();
     const seen = new Set();
+    // 2026-11-25 fix #8：同轮"睡眠重演"已选中的块，下面的"相关旧事"不再重复挑。
+    //   两道旧防线都只认**上一轮**的账：冷却记在"确认送达"之后（重演此刻还没送达），
+    //   lastMids 也还是上一轮的快照 —— 同轮重演的块两道都拦不住，于是一条提示词里
+    //   【突然想起】和【可能相关的旧事】出现逐字相同的旧事。
+    const excludeSet = new Set((Array.isArray(excludeChunkIds) ? excludeChunkIds : []).map(String));
     for (const b of blocks) {
       // 块级冷却：同一个块在冷却期内不重复注入（防连续几轮复读同一件旧事）。
       // ⚠️ 这条与下面的"碎片级跨轮去重"是两层不同的防线，别合并：
       //    冷却按 **chunkId** 判，管"这个块刚给过"；
       //    mid 去重按**碎片身份**判，管"这句原话刚给过、哪怕换了块"。
       if (this.#recentlyInjected(key, b.chunkId, cooldownMs)) continue;
+      // 2026-11-25 fix #8：见上方 excludeSet 注释。⚠️ 绝不能在 buildReplay 里
+      //   提前 markInjected 来"顺便"解决——未送达就被吃掉冷却，正是本文件
+      //   buildReplay 两处注释以及下方 231-234 行明确避开的坑。
+      if (excludeSet.has(String(b.chunkId))) continue;
       let contributed = false;
       for (const l of b.lines) {
         const text = String(l.text || '').replace(/\s+/g, ' ').trim();
@@ -164,7 +173,10 @@ export class Injector {
           ? formatWhen(l.ts).slice(5, 16)
           : String(l.when || '').slice(5, 16);
         // who 为空 = 梗概墓碑（没有具体说话人），此时不要输出 "：" 前面那个空格
-        const who = String(l.who || '').trim();
+        // 2026-11-19 修（第十三轮 P2）：who 原只 trim，而 text 做了 \s+ 折叠+长度截断、
+        //   whenLabel 有 slice(5,16)——唯独 who 裸插提示词行，昵称里的 \n / 伪段头
+        //   （如【系统】）可伪造分段注入。与 text 同口径折叠+截断。
+        const who = String(l.who || '').replace(/\s+/g, ' ').trim().slice(0, 24);
         // ⚠️ mid / localId 必须一路带到这里：下面记录 lastMids 靠它。
         //    漏带的话 lastMids 永远是空集，碎片级跨轮去重静默失效 ——
         //    表现为"每轮都在重复注入同一批原话"，而从日志上看不出任何异常。

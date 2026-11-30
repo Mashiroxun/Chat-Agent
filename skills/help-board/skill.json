@@ -1,7 +1,7 @@
 {
   "id": "help-board",
   "name": "指令一览面板",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "apiVersion": 1,
   "category": "utility",
   "description": "输入 /help 时扫描所有已启用插件的指令、触发话术与「不用下指令就会自己跑」的自动功能，汇总成一张功能一览图发到群里；截图不可用时自动降级为文字列表。",

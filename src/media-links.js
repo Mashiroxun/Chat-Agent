@@ -16,6 +16,33 @@
 export const MAX_MEDIA_LINKS_PER_MESSAGE = 3;
 
 /**
+ * 剥掉链接末尾的「中文说明性括号」：https://b23.tv/abc123(补档) → .../abc123
+ *
+ * 判据刻意收窄：括号内必须含非 ASCII 字符、且不含 ASCII 字母。
+ *   · (补档) / (补档2) → 说明文字，剥掉后才能与裸短链正则的结果去重；
+ *   · (bar) / Foo_(bar) → URL 路径本身（合法），保留，不能截断。
+ *
+ * 必须与下面的裸短链正则一起改：只改一边仍会产生两条候选。
+ */
+function stripTrailingAnnotation(u) {
+  if (!u.endsWith(')')) return u;
+  let depth = 0;
+  let open = -1;
+  for (let i = u.length - 1; i >= 0; i -= 1) {
+    const ch = u[i];
+    if (ch === ')') depth += 1;
+    else if (ch === '(') {
+      depth -= 1;
+      if (depth === 0) { open = i; break; }
+    }
+  }
+  if (open < 0) return u;
+  const inner = u.slice(open + 1, -1);
+  if (!inner || !/[^\x00-\x7f]/.test(inner) || /[A-Za-z]/.test(inner)) return u;
+  return u.slice(0, open);
+}
+
+/**
  * 从文本里挑候选链接。
  *
  * 带协议的 http(s) 全收；另外单独认不带协议的裸短链 —— 群友经常直接粘
@@ -26,9 +53,17 @@ export const MAX_MEDIA_LINKS_PER_MESSAGE = 3;
  */
 export function extractCandidateUrls(text, max = MAX_MEDIA_LINKS_PER_MESSAGE) {
   const s = String(text || '');
+  // 2026-11-25 覆盖盲区修复：排除集补齐中文标点。原集合漏了 ；、：、（ 等，
+  // 中文群里"链接A；链接B"会被吞成一条畸形 URL，第二条视频永远不转发。
+  // ⚠️ 只补中文全角括号：ASCII '(' / ')' 在 URL 路径里合法（如 /Foo_(bar)），
+  //   复审发现加上它们会把这类链接截断（2026-11-25 修）。原集合里的 ASCII ')'
+  //   一并移除——句尾右括号用中文全角 '）' 已能覆盖常见场景。
   const found = [
-    ...(s.match(/https?:\/\/[^\s"'<>，。！？）)】]+/gi) || []),
-    ...(s.match(/(?:b23\.tv|v\.douyin\.com)\/[A-Za-z0-9_-]+/gi) || []).map((u) => `https://${u}`)
+    ...(s.match(/https?:\/\/[^\s"'<>，。！？；：、（）【】]+/gi) || []),
+    // 2026-11-26 修（白板第七轮）：裸短链也要吃下路径里的 () 和 /，
+    // 否则 https://b23.tv/Foo_(bar)/x 会被这条截成 https://b23.tv/Foo_，
+    // 与带协议版本凑成两条候选（同一壁纸/视频处理两次）。
+    ...(s.match(/(?:b23\.tv|v\.douyin\.com)\/[A-Za-z0-9_\-()\/]+/gi) || []).map((u) => `https://${u}`)
   ];
   const seen = new Set();
   const out = [];
@@ -38,7 +73,38 @@ export function extractCandidateUrls(text, max = MAX_MEDIA_LINKS_PER_MESSAGE) {
     // （带协议的匹配保留 `/`，裸短链的匹配不含 `/`），不归一化就会出现
     // `https://v.douyin.com/xxx/` 和 `https://v.douyin.com/xxx` 两条，
     // 于是同一个视频被下载转发两次。
-    const u = String(raw).replace(/[.,;:]+$/, '').replace(/\/+$/, '');
+    // 2026-11-25 补：尾部标点同时覆盖中文全角（；：，。），否则中文注释会被拼进 URL。
+    // 2026-11-25 复审：右括号配平裁剪。排除集不能含 ASCII ')'（否则 /Foo_(bar)
+    // 被截断），但聊天里短链后常有句尾 ')'——带协议正则会把它吞进 URL，与裸
+    // 短链正则的结果无法去重，同一视频被转发两次。
+    // ⚠️ 终审发现：必须先配平括号再剥标点，且反复到稳定 —— `.../abc.)` 先剥
+    // 标点会停在 `.../abc.)`（末字符非标点），再裁 ')' 后暴露的 '.' 不再回扫。
+      let u = String(raw);
+      for (;;) {
+        const before = u;
+        // 中文尾注先剥：否则 "(补档)" 会让带协议版本与裸短链版本无法去重。
+        u = stripTrailingAnnotation(u);
+        u = u.replace(/[.,;:；：，。]+$/, '').replace(/\/+$/, '');
+        // 2026-11-28 修（审查 P3）：原配平只处理"以 ) / ( 结尾"的形态 ——
+        // `.../abc)补档`（ASCII 右括号后紧跟中文，尾注剥不掉时）串尾不是 ')'，
+        // 未配平的右括号留在串里 → 畸形 URL 与干净短链两条候选并存、去重失效，
+        // provider 认领失败还会多发一条失败提示。改为通用扫描：从左到右配平，
+        // 遇到第一个"多出来的右括号"就地截断；尾部未配平的左括号照旧回剥。
+        let opens = 0;
+        let cutAt = -1;
+        for (let i = 0; i < u.length; i++) {
+          const ch = u[i];
+          if (ch === '(') opens++;
+          else if (ch === ')') {
+            if (opens === 0) { cutAt = i; break; }
+            opens--;
+          }
+        }
+        if (cutAt >= 0) u = u.slice(0, cutAt);
+        // 尾部未配平的左括号（'https://b23.tv/abc('）同样剥离
+        while (u.endsWith('(')) u = u.slice(0, -1);
+        if (u === before) break;   // 稳定：标点与括号都已处理干净
+      }
     if (!u || seen.has(u)) continue;
     seen.add(u);
     out.push(u);

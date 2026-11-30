@@ -103,6 +103,10 @@
     'https://o.alicdn.com/captcha-frontend/aliyunCaptcha/AliyunCaptcha.js'
   ];
   let instance = null, ready = false, loading = false, onPass = null, everInited = false;
+  // 看门狗：SDK 脚本若卡在半加载（onload/onerror 都不来），loading 闩锁会永久
+  // 关闭整个验证码功能（后续 show 只入队不再 start）。超时必须走 failAll 复位。
+  let loadTimer = null;
+  function clearLoadTimer() { if (loadTimer) { clearTimeout(loadTimer); loadTimer = null; } }
   const pending = [];
   function dispatch(p) {
     const cb = onPass; onPass = null;
@@ -130,6 +134,7 @@
     } catch { /* ignore */ }
   }
   function failAll(msg) {
+    clearLoadTimer();
     loading = false;
     teardown();
     // 二次 init 若被 SDK 的单例守卫拒绝（INIT_FAIL 之类）→ 硬复位：
@@ -142,7 +147,14 @@
       } catch { /* ignore */ }
     }
     const q = pending.splice(0);
-    q.forEach((cb) => cb(new Error(msg)));
+    // 2026-11-24 修（第五轮 P3）：滑块已弹出（getInstance 已把队首挪进 onPass）时
+    //   SDK onError 走这里，原先只兑现 pending 队列、漏掉已挂起的 onPass ——
+    //   verify() 永久悬挂在「请完成人机验证…」且无任何错误提示，直到用户再次发起
+    //   验证才以误导性文案收场。与 fail 分支显式取走 onPass 的口径对齐。
+    const hung = onPass;
+    onPass = null;
+    if (hung) q.unshift(hung);
+    q.forEach((cb) => { try { cb(new Error(msg)); } catch { /* 一个回调抛错不能挂住其余上传链 */ } });
   }
   function loadScript(src, ok, bad) {
     const s = document.createElement('script');
@@ -182,12 +194,37 @@
         zIndex: 2147483000,
         // 成功即销毁（见 teardown 注释）：param 已交付上传流程，本实例使命结束。
         // 顺序不能反——先 dispatch 把 param 交出去，再拆 DOM，调用方拿到的 param 不受影响。
-        success: (captchaVerifyParam) => { dispatch(captchaVerifyParam); teardown(); },
-        fail: () => { /* 用户滑块失败：SDK 自己会重置滑块，不动队列 */ },
+        // N(第五轮)：一次滑块只 resolve 一个回调。若加载期间攒了多个 pending，
+        // 销毁后还有队列就再 start() 一个新实例服务下一个 —— captchaVerifyParam
+        // 是一次性的，不能靠反复 show 同一个实例（会重放残影，旧实现就是这样丢回调的）。
+        success: (captchaVerifyParam) => {
+          clearLoadTimer();
+          dispatch(captchaVerifyParam);
+          teardown();
+          if (pending.length && !loading) start();
+        },
+        fail: () => {
+          // 用户取消 / SDK 判失败：必须把挂起回调以 Error 兑现，
+          // 原先空操作让 verify() 永久悬着，上传链跟着卡死（R14 P2）。
+          const cb = onPass; onPass = null;
+          if (cb) { try { cb(new Error('人机验证未完成，请重试')); } catch { /* ignore */ } }
+          // ⚠️ 2026-11-20 修（P1）：接力前必须 teardown。旧实现直接 start()，
+          //    而 initSdk 开头 `if (ready || instance) return;` —— 取消滑块时
+          //    instance/ready 仍然有效，于是 start() 只把 loading 置 true 就再没人
+          //    复位：后续 verify 只入队、永不弹窗（看门狗条件是 loading && !ready，
+          //    ready 还是 true 也不触发），整会话卡在「请完成人机验证…」。
+          //    与 success 分支保持同一顺序：先销毁，再服务队列里的下一个。
+          teardown();
+          if (pending.length) start();
+        },
         getInstance: (i) => {
+          clearLoadTimer();
           instance = i; ready = true; loading = false; everInited = true;
-          const q = pending.splice(0);
-          q.forEach((cb) => { onPass = cb; instance.show(); });
+          // 只弹一次、只服务队首；其余 pending 留到本轮成功后由新实例接力。
+          if (pending.length) {
+            onPass = pending.shift();
+            instance.show();
+          }
         },
         onError: (info) => failAll('人机验证初始化失败（' + ((info && (info.msg || info.code)) || '未知错误') + '），请稍后重试'),
         slideStyle: { width: 320, height: 40 },
@@ -199,6 +236,10 @@
   }
   function start() {
     loading = true;
+    clearLoadTimer();
+    loadTimer = setTimeout(() => {
+      if (loading && !ready) failAll('人机验证组件加载超时（15 秒），请检查网络后重试');
+    }, 15000);
     ensureDom();
     // SDK 脚本已加载过（initAliyunCaptcha 还在）就直接 init，不再重复插 <script>
     if (typeof window.initAliyunCaptcha === 'function') { initSdk(); return; }

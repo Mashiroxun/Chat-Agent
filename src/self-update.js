@@ -28,6 +28,7 @@
 //   · 下载有停滞检测（60 秒无新字节即中止）与最多 2 次重试，续传留作后续；
 //   · 每个补丁文件在覆盖前先备份到 .update-old，出错可回滚。
 import fs from 'node:fs';
+import { expiredSince } from './elapsed.js';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
@@ -47,7 +48,7 @@ import { atomicWriteJson } from './atomic-write.js';
 //    后果：单实例锁与日志目录指错地方，首启 data/ 全新的机器上还会复活
 //    「解压后双击打不开」的自愈竞态。这也是 processImageName 必须放在零项目内
 //    依赖的 process-image.js 里的原因。
-import { processImageName } from './process-image.js';
+import { processImageName, processCreationMs } from './process-image.js';
 
 // ── 更新工件名（与 electron/self-update-apply.js 必须保持一致）──────────────
 export const UPDATE_ARTIFACTS = {
@@ -84,6 +85,19 @@ export function isValidPending(obj) {
   if (!obj || typeof obj !== 'object') return false;
   if (obj.type !== 'patch' && obj.type !== 'full') return false;
   if (!obj.staging || !obj.rootDir || !obj.appDir) return false;
+  if ([obj.staging, obj.rootDir, obj.appDir].some((p) => typeof p !== 'string')) return false;
+  // 2026-11-27 BUGHUNT-U2 BUG-3：此前任何非空字符串都算合法，标记里
+  // appDir 指向 C:\Windows\System32 也返回 true，与 BUG-1 叠加可把助手
+  // 指向任意目录。这里挡住明显的系统目录（大小写/斜杠不敏感），并要求
+  // 三个路径互不相同（正常 pending 里 staging 在 rootDir 下、appDir 是应用目录）。
+  const norm = (p) => String(p).replace(/\\/g, '/').toLowerCase();
+  const forbidden = ['/windows', '/windows/system32', 'c:/windows', 'c:/windows/system32',
+    '/system', '/system32', '/usr', '/etc', '/bin', '/boot', '/proc'];
+  for (const p of [obj.staging, obj.rootDir, obj.appDir]) {
+    const n = norm(p);
+    if (forbidden.some((f) => n === f || n.startsWith(f + '/'))) return false;
+  }
+  if (norm(obj.staging) === norm(obj.appDir)) return false;
   return true;
 }
 
@@ -152,9 +166,10 @@ export function isPidAlive(pid) {
 }
 
 /**
- * 读锁文件，统一成 { pid, at, image }；不存在 / 坏 JSON / 无合法 pid → null（当作"无锁"）。
+ * 读锁文件，统一成 { pid, at, image, creationMs, token }；不存在 / 坏 JSON / 无合法 pid → null（当作"无锁"）。
+ * `creationMs` / `token` 是 MULTI-2/3 加固字段：旧锁没有时按 0/'' 处理，判定退回旧行为。
  * @param {string} rootDir
- * @returns {{pid:number, at:number, image:string}|null}
+ * @returns {{pid:number, at:number, image:string, creationMs:number, token:string}|null}
  */
 export function readHelperLock(rootDir) {
   try {
@@ -164,7 +179,9 @@ export function readHelperLock(rootDir) {
     return {
       pid,
       at: Number(obj?.at) || 0,
-      image: String(obj?.image || '').toLowerCase()
+      image: String(obj?.image || '').toLowerCase(),
+      creationMs: Number(obj?.creationMs) || 0,
+      token: String(obj?.token || '')
     };
   } catch { return null; }
 }
@@ -193,13 +210,66 @@ export function readHelperPid(rootDir) {
  * @param {object} [overrides] 测试用：覆盖 image / at，模拟"PID 被别的程序复用"等场景
  * @returns {boolean}
  */
-export function writeHelperLock(rootDir, pid, overrides = {}) {
-  return atomicWriteJson(helperLockPath(rootDir), {
+function helperLockPayload(pid, overrides = {}) {
+  return {
     pid: Number(pid),
     image: path.basename(process.execPath).toLowerCase(),
     at: Date.now(),
+    // MULTI-2：记录"这个 pid 在被锁住的那一刻的进程创建时刻"。探针/测试可用
+    // overrides 注入假值模拟 PID 复用；生产走零依赖的 CIM 探针，查不到就留 0
+    // （isHelperLive 会据此跳过该维度，退回旧的 pid+心跳+镜像判定）。
+    creationMs: processCreationMs(pid) || 0,
+    // MULTI-3：每次抢占生成唯一 token，refresh/clear 都复核它，防止旧助手
+    // 迟到的心跳/清锁踩到新助手的锁。
+    token: String(overrides?.token || ''),
     ...(overrides && typeof overrides === 'object' ? overrides : {})
-  }, 2);
+  };
+}
+
+export function writeHelperLock(rootDir, pid, overrides = {}) {
+  return atomicWriteJson(helperLockPath(rootDir), helperLockPayload(pid, overrides), 2);
+}
+
+/**
+ * MULTI-3：原子**独占创建**助手锁（抢占专用）。
+ *
+ * 原 spawnHelper 是 assertNoLiveHelper（只读）→ clearHelperLock → spawn →
+ * writeHelperLock（无条件覆盖）的 check-then-overwrite。两个实例同时进入时
+ * 双双通过检查、双双写锁成功，各自以为自己是唯一锁主 → 两个助手共用 staging
+ * 互相毁备份。这里改用与 instance-lock.js 同款的 tmp + linkSync 硬链接原子创建：
+ * 要么完整内容一次出现、要么 EEXIST 明确失败，绝不覆盖别人的锁。
+ * 不支持硬链接的文件系统回退到 `wx`（同样是 O_EXCL 独占创建）。
+ *
+ * @returns {{ok:true}|{ok:false, reason:'occupied'|'error', error?:Error}}
+ */
+export function claimHelperLock(rootDir, pid, overrides = {}) {
+  const file = helperLockPath(rootDir);
+  const payload = JSON.stringify(helperLockPayload(pid, overrides), null, 2);
+  let tmp = '';
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    tmp = `${file}.${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    fs.writeFileSync(tmp, payload, 'utf8');
+    try {
+      fs.linkSync(tmp, file);
+      return { ok: true };
+    } catch (error) {
+      if (error?.code === 'EEXIST') return { ok: false, reason: 'occupied' };
+      // 无硬链接支持：退回 wx，语义仍是独占创建
+      try {
+        fs.writeFileSync(file, payload, { flag: 'wx' });
+        return { ok: true };
+      } catch (fallback) {
+        return fallback?.code === 'EEXIST'
+          ? { ok: false, reason: 'occupied' }
+          : { ok: false, reason: 'error', error: fallback };
+      }
+    }
+  } catch (error) {
+    return { ok: false, reason: 'error', error };
+  } finally {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
+  }
 }
 
 /**
@@ -213,7 +283,15 @@ export function refreshHelperLock(rootDir, pid) {
   const lock = readHelperLock(rootDir);
   if (!lock) return false;
   if (Number(lock.pid) !== Number(pid)) return false;
-  return atomicWriteJson(helperLockPath(rootDir), { pid: lock.pid, image: lock.image, at: Date.now() }, 2);
+  // MULTI-2/3：心跳刷新必须保留 creationMs/token —— 否则刷新一次就把身份凭据
+  // 抹掉，PID 复用校验和 token 复核都失效。token 一旦写定就不再变。
+  return atomicWriteJson(helperLockPath(rootDir), {
+    pid: lock.pid,
+    image: lock.image,
+    at: Date.now(),
+    creationMs: lock.creationMs,
+    token: lock.token
+  }, 2);
 }
 
 // 镜像名探测的可替换点（与 instance-lock.js 的 __setIdentityProbeForTest 同一约定）：
@@ -226,6 +304,17 @@ export function __setHelperImageProbeForTest(fn) {
   const prev = imageProbe;
   imageProbe = typeof fn === 'function' ? fn : processImageName;
   return () => { imageProbe = prev; };
+}
+
+// MULTI-2：进程创建时刻探测（比镜像名更硬）。生产走 process-image.js 的 CIM 实现；
+// 单测注入假实现模拟 PID 复用（同一个 pid、同一个镜像，但创建时刻不同）。
+let creationProbe = processCreationMs;
+
+/** 测试接缝：替换进程创建时刻探测实现，返回还原函数。 */
+export function __setHelperCreationProbeForTest(fn) {
+  const prev = creationProbe;
+  creationProbe = typeof fn === 'function' ? fn : processCreationMs;
+  return () => { creationProbe = prev; };
 }
 
 /**
@@ -253,12 +342,21 @@ export function isHelperLive(rootDir) {
   const lock = readHelperLock(rootDir);
   if (!lock) return false;                                    // 没有锁 = 没有助手
   if (!isPidAlive(lock.pid)) return false;                    // 进程没了
-  if (!lock.at || Date.now() - lock.at > HELPER_LOCK_STALE_MS) return false;   // 心跳停了
+  if (!lock.at || expiredSince(lock.at, HELPER_LOCK_STALE_MS)) return false;   // 心跳停了
   if (lock.image) {
     let actual = null;
     try { actual = imageProbe(lock.pid); } catch { actual = null; }
     // 查得到且对不上 = PID 被无关程序复用（不是我们的助手）。查不到就跳过这一条。
     if (actual && String(actual).toLowerCase() !== lock.image) return false;
+  }
+  // MULTI-2：第 4 条证据 —— 进程创建时刻。镜像名相同还不够（PID 可被同镜像的
+  // 新进程复用，心跳又是旧的、仍在 10min 内）。锁里记了创建时刻、且当前能查到
+  // 该 pid 的真实创建时刻时，两者对不上即判定 PID 被复用 → 助手已死 → 允许接管。
+  // 任一时刻查不到就跳过这条（沿用既有 fail-open 折中，最坏 10 分钟后心跳自愈）。
+  if (lock.creationMs > 0) {
+    let actual = null;
+    try { actual = creationProbe(lock.pid); } catch { actual = null; }
+    if (actual && Number.isFinite(actual) && Math.abs(actual - lock.creationMs) > 2000) return false;
   }
   return true;
 }
@@ -269,12 +367,18 @@ export function isHelperLive(rootDir) {
  * @param {number} [onlyPid] 只在锁属于这个 pid 时才删（助手用它，避免误删别人刚写的锁）
  * @returns {boolean}
  */
-export function clearHelperLock(rootDir, onlyPid = null) {
+export function clearHelperLock(rootDir, onlyPid = null, onlyToken = null) {
   const file = helperLockPath(rootDir);
   try {
     if (onlyPid !== null && onlyPid !== undefined) {
       const current = readHelperPid(rootDir);
       if (current !== null && Number(current) !== Number(onlyPid)) return false;
+    }
+    // MULTI-3：token 复核。旧助手迟到的 clear 不能删掉已被新助手抢占的锁 ——
+    // PID 可能已被复用，光比 pid 不够。传了 onlyToken 而锁里 token 对不上就不动。
+    if (onlyToken !== null && onlyToken !== undefined && onlyToken !== '') {
+      const lock = readHelperLock(rootDir);
+      if (lock && lock.token && lock.token !== String(onlyToken)) return false;
     }
     fs.rmSync(file, { force: true });
     return true;
@@ -333,12 +437,34 @@ export function resolveRootDir(appDir) {
 }
 
 /** 递归收集 dir 下全部文件，rel 为 POSIX 相对路径。 */
-export function walkCollect(dir, baseDir = dir, out = []) {
+export function walkCollect(dir, baseDir = dir, out = [], visited = new Set()) {
+  // 2026-11-27 复核 BUG-3：符号链接指向祖先目录时（A/link -> A），下方 symlink
+  // 目录分支会无限递归；RangeError 又被 readdirSync 的 try/catch 静默吞掉，导致
+  // zip-slip 逃逸检查拿到的是被截断的清单（更隐蔽）。用 realpath 去重，环直接跳过。
+  let real = null;
+  try { real = fs.realpathSync(dir); } catch { /* 路径不存在，交给 readdirSync 报错 */ }
+  if (real) {
+    if (visited.has(real)) return out;
+    visited.add(real);
+  }
   let entries = [];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const entry of entries) {
     const abs = path.join(dir, entry.name);
-    if (entry.isDirectory()) walkCollect(abs, baseDir, out);
+    // 2026-11-19 修（第九轮 P3-8）：符号链接原来不进收集集合 —— readdirSync 的
+    // isFile()/isDirectory() 对 symlink 恒 false，于是符号链接指向的文件/目录
+    // 整个脱离 zip-slip 逃逸检查（findEscapePaths 看不到它们）。利用前提是已
+    // 持有 digest 签发权（完整性缺口记录在案），但修法一行：symlink 按目标
+    // stat 后当作文件收进 / 目录继续递归。stat 目标失败（悬空链接）按不可收集
+    // 处理 —— sha256 阶段同样读不到，fail 方向一致。
+    if (entry.isSymbolicLink()) {
+      let st = null;
+      try { st = fs.statSync(abs); } catch { continue; }
+      if (st.isDirectory()) walkCollect(abs, baseDir, out, visited);
+      else out.push({ abs, rel: path.relative(baseDir, abs).split(path.sep).join('/') });
+      continue;
+    }
+    if (entry.isDirectory()) walkCollect(abs, baseDir, out, visited);
     else if (entry.isFile()) out.push({ abs, rel: path.relative(baseDir, abs).split(path.sep).join('/') });
   }
   return out;
@@ -455,6 +581,16 @@ export async function verifyZip({ asset, localSha, picked, log = () => {} }) {
   if (!expected) {
     throw new Error('发布包未提供可用校验和（digest 与 .sha256 均缺失），出于安全考虑已中止更新；请改用「去下载」手动安装');
   }
+  // 2026-11-19 修（第九轮 P3-7，文档/UI 提示项）：自建镜像源的 zip 与 .sha256
+  // **同源** —— 防篡改退化为"防损坏"（改包的人顺手改 .sha256 就能过）。GitHub
+  // 官方源的 asset.digest 是独立通道，不受此影响。这里没有可用的技术手段区分
+  // 官方源与镜像源（mirrorPrefix 场景 releaseApi 本就指向自建域名），如实把
+  // 这层信任边界写进日志：自建源发布方必须在**独立通道**（另行签名/邮件/
+  // 页面公示）公布 digest，UI 的提示由调用方把这条日志带上。
+  if (!parseDigestSha256(asset?.digest) && asset?.url && !/api\.github\.com|github\.com/i.test(String(asset.url))) {
+    log('warn', '[self-update] 当前源疑似自建镜像：zip 与 .sha256 同源，校验和只能防损坏、不能防篡改。'
+      + '自建源发布方请在独立通道公布每版 digest（发布页 / 通知邮件），并核对后再放行更新。');
+  }
   if (expected !== String(localSha || '').toLowerCase()) {
     throw new Error(`校验和不匹配（期望 ${expected.slice(0, 12)}…，实际 ${String(localSha).slice(0, 12)}…）：包可能损坏或被篡改`);
   }
@@ -477,7 +613,14 @@ export function validatePatchManifest(stagingDir, currentVersion) {
   }
   const safeRel = (rel) => {
     const s = String(rel || '');
-    if (!s || path.isAbsolute(s)) throw new Error(`manifest 里有非相对路径：${s}`);
+    // r12 修：与助手进程 electron/self-update-apply.js 的 safeRel 对齐口径。
+    // 原实现只按 '/' 切分，反斜杠（Windows 同样是分隔符）、盘符、NUL 全都放行，
+    // `..\..\evil.js` / `data\config.json` 会绕过这里的第一道闸（真正的写入在
+    // 助手进程被挡住，但这里本该 fail-fast，且"禁触碰 data/"也被反斜杠绕开）。
+    if (!s || s.includes('\0')) throw new Error(`manifest 路径非法（空或含 NUL）：${s}`);
+    if (s.includes('\\')) throw new Error(`manifest 路径含反斜杠（疑似逃逸）：${s}`);
+    if (path.isAbsolute(s)) throw new Error(`manifest 里有非相对路径：${s}`);
+    if (/^[A-Za-z]:/.test(s)) throw new Error(`manifest 路径含盘符：${s}`);
     const segs = s.split('/');
     if (segs.some((seg) => seg === '' || seg === '..' || seg === '.')) throw new Error(`manifest 里有可疑路径：${s}`);
     const top = segs[0];
@@ -515,17 +658,32 @@ function resolveTarBinary() {
 /** 用系统 tar 解 zip（Windows 10 1803+ 自带 bsdtar，支持 zip；跨平台兜底一致）。 */
 function extractZip(zipPath, destDir) {
   return new Promise((resolve, reject) => {
-    execFile(resolveTarBinary(), ['-xf', zipPath, '-C', destDir], { windowsHide: true }, (error, _stdout, stderr) => {
-      if (error) {
-        const msg = String(stderr || error.message || '');
-        reject(new Error(msg.includes('ENOENT') || error.code === 'ENOENT'
-          ? '系统缺少 tar（Windows 10 1803+ 自带）；解压更新包失败'
-          : `解压失败：${msg.slice(0, 200)}`));
-        return;
-      }
-      resolve();
-    });
+    // 2026-11-27 BUGHUNT-W3 BUG-5：此前无 timeout，tar 挂起时更新永久卡在
+    // "正在解压…"，cancel() 也无从中断。execFile 的 timeout 会杀掉子进程并
+    // 以 ETIMEDOUT 回调；同时把 child 挂在 promise 上供取消路径使用。
+    const child = execFile(resolveTarBinary(), ['-xf', zipPath, '-C', destDir],
+      { windowsHide: true, timeout: 5 * 60 * 1000 }, (error, _stdout, stderr) => {
+        if (error) {
+          const msg = String(stderr || error.message || '');
+          reject(new Error(error.code === 'ETIMEDOUT'
+            ? '解压超时（tar 无响应），请重试'
+            : msg.includes('ENOENT') || error.code === 'ENOENT'
+              ? '系统缺少 tar（Windows 10 1803+ 自带）；解压更新包失败'
+              : `解压失败：${msg.slice(0, 200)}`));
+          return;
+        }
+        resolve();
+      });
+    // 取消链路可拿到它主动 kill（cancel 时调用）
+    currentExtractChild = child;
+    child.once('exit', () => { if (currentExtractChild === child) currentExtractChild = null; });
   });
+}
+let currentExtractChild = null;
+
+/** 取消正在进行的解压（更新任务 cancel 时调用）。 */
+export function cancelExtract() {
+  try { currentExtractChild?.kill(); } catch { /* ignore */ }
 }
 
 function rmRf(dir) {
@@ -665,6 +823,29 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   /**
+   * 更新源（version.json）当前公布的版本；读不到返回 ''。
+   *
+   * 只在 Release 侧判定「已是最新」时用，用来区分两种沉默：
+   *   · 真的已是最新；
+   *   · tag 已推、version.json 已推进到新版本，但 Release 仍是 draft（流水线先建
+   *     draft、全量包由人工上传后才发布）。客户端 resolveRelease 读 `releases/latest`，
+   *     看不到 draft，于是直接说「已是最新」—— 而首页/设置页刚刚还在提示有新版，
+   *     用户点完「一键更新」看到这句只会以为更新坏了。
+   * 这个请求只在"看起来没有更新"时发生，正常更新链路一次也不多打。
+   */
+  async function advertisedVersion() {
+    const cfg = getConfig().update ?? {};
+    const checkUrl = String(cfg.checkUrl || 'https://fastly.jsdelivr.net/gh/Mashiroxun/Chat-Agent@main/version.json').trim();
+    if (!checkUrl) return '';
+    try {
+      const r = await fetchWithTimeout(checkUrl, 8000);
+      if (!r.ok) return '';
+      const info = await r.json();
+      return String(info.version || '').trim();
+    } catch { return ''; }
+  }
+
+  /**
    * 单次下载尝试。`attempt` 只用于日志与错误文案。
    *
    * 停滞检测：60 秒没有任何新字节就 abort。旧的 12 小时总超时对"连接建立了但
@@ -688,7 +869,7 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
     let lastDataAt = startedAt;
     let stalled = false;
     const stallTimer = setInterval(() => {
-      if (Date.now() - lastDataAt > stallMs) { stalled = true; ctrl.abort(); }
+      if (expiredSince(lastDataAt, stallMs)) { stalled = true; ctrl.abort(); }   // 2026-11-27：时钟回拨安全
     }, Math.min(5000, stallMs));
     if (typeof stallTimer.unref === 'function') stallTimer.unref();
 
@@ -820,8 +1001,10 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
     const helperScript = path.join(appDir, 'electron', 'self-update-apply.js');
     if (!fs.existsSync(helperScript)) throw new Error('找不到助手脚本 electron/self-update-apply.js');
 
+    // 早失败：有活助手直接拒绝（权威判据见下方 claim）。陈旧锁先清掉，
+    // 但清锁本身不再承担互斥职责 —— 真正的唯一性由 claimHelperLock 的
+    // O_EXCL 原子创建保证（MULTI-3：两个实例都清锁、都 spawn 时，只有一个能抢到）。
     const lockedPid = assertNoLiveHelper(rootDir);
-    // 陈旧锁（写锁的助手已死）：清掉再写，否则留着会让人误以为还有助手在跑。
     if (lockedPid) clearHelperLock(rootDir);
 
     const child = spawn(process.execPath, [helperScript, '--pid', String(process.pid), '--root', rootDir], {
@@ -836,10 +1019,16 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
     });
     const pid = Number(child.pid);
     if (!pid || !Number.isFinite(pid)) throw new Error('助手进程拉起后没有有效 pid（更新已中止，未留下待应用标记）');
-    // 先写锁再 unref：锁写不进去就不该继续（否则"没有锁的助手"等于没有单实例保护）。
-    if (!writeHelperLock(rootDir, pid)) {
+    // MULTI-3：原子独占抢占。抢不到（另一实例刚写过锁）就 kill 掉刚 spawn 的
+    // child —— 绝不允许"没有锁的助手"继续等应用退出（那正是双助手毁备份的源头）。
+    const token = `${pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const claim = claimHelperLock(rootDir, pid, { token });
+    if (!claim.ok) {
       try { process.kill(pid); } catch { /* 已经退了就算了 */ }
-      throw new Error(`无法写入更新助手锁文件（${helperLockPath(rootDir)}）：磁盘可能已满或无写权限，更新已中止`);
+      if (claim.reason === 'occupied') {
+        throw new Error('已有更新助手在等待应用退出（并发抢占：另一个实例已先取得助手锁），本次已中止');
+      }
+      throw new Error(`无法原子写入更新助手锁文件（${helperLockPath(rootDir)}）：磁盘可能已满或无写权限，更新已中止`);
     }
     child.unref();
     log('info', `[self-update] 助手进程已拉起（pid=${pid}），等待应用退出后执行替换`);
@@ -930,6 +1119,15 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
           if (gen !== generation) return;
           job.latest = picked.latest;
           if (picked.hasUpdate === false || compareSemver(picked.latest, current) <= 0) {
+            // 区分「真的已是最新」与「version.json 已推进、Release 还是 draft」
+            // （见 advertisedVersion 注释）。兜底路径 resolveRelease 自己已经读过
+            // version.json，不必再打一次。
+            const advertised = picked.constructed ? String(picked.latest || '') : await advertisedVersion();
+            if (gen !== generation) return;
+            if (advertised && compareSemver(advertised, current) > 0) {
+              fail(`新版本 v${advertised} 正在发布中（GitHub 发布页尚未完成上传），请稍后重试或点「去下载」手动安装`);
+              return;
+            }
             job.state = 'idle'; job.stage = 'idle'; job.message = '已是最新'; job.finishedAt = Date.now();
             return;
           }
@@ -1001,12 +1199,17 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
                   throw error;
                 }
                 // 逐文件校验 sha256（staging 内文件对得上 manifest 才允许覆盖）
+                // 2026-11-28 修（审查 P3）：缺 sha256 的条目原来**跳过校验放行**，
+                // 而助手端 applyPatchFromStaging 对每个文件硬性要求 64 位 hex ——
+                // 坏包/手改包会在用户看到"已就绪，退出即生效"、退出应用之后才被
+                // 拒绝（回滚+重启回旧版，全程无解释）。主进程这里同样强制要求
+                // sha256 存在且匹配：make-patch 产物永远带 sha，只有坏包会踩中。
                 for (const file of validated.files) {
                   const actual = await sha256File(file.abs);
                   if (gen !== generation) return;
-                  if (file.sha256 && actual !== file.sha256) {
+                  if (!/^[a-f0-9]{64}$/.test(String(file.sha256 || '')) || actual !== file.sha256) {
                     rmRf(staging);
-                    throw new Error(`补丁文件校验失败：${file.rel}`);
+                    throw new Error(`补丁文件校验失败（缺 sha256 或不匹配）：${file.rel}`);
                   }
                 }
               }

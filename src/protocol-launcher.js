@@ -303,36 +303,39 @@ export function createProtocolLauncher({
     }
     if (stopping) return { ok: false, error: '正在停止，稍等一下' };
 
-    const wanted = await resolveDir(dir);
-    const probe = probeLaunchDir(wanted);
-    if (!probe.ok) {
-      const msg = !wanted
-        ? '还没指定 SnowLuma 目录：填一下它装在哪（里面有 index.mjs 的那一层），或者点「自动查找」。'
-        : `${wanted} 用不了：${probe.reason}`;
-      pushLine(`[启动失败] ${msg}`, 'stderr');
-      return { ok: false, error: msg };
-    }
-
-    // 目录一确认就落盘：下次启动 / 自动拉起不用再找
-    if (String(launcherCfg().dir || '') !== probe.dir) saveDir(probe.dir);
-
-    // node 运行时：自带 > 系统 Node.js；Electron 里**绝不能**用 process.execPath
-    // （那是 QQ Agent.exe，见 resolveNodeRuntime 的注释）
-    const runtime = resolveNodeRuntime(probe, {
-      findNode: findNodeOverride,
-      // 真实运行时由 process.versions.electron 判定；单测可显式覆盖
-      ...(isElectron === undefined ? {} : { isElectron })
-    });
-    if (!runtime) {
-      const msg = '这个 SnowLuma 目录里没有 node.exe，系统里也没找到 Node.js。'
-        + '请下载 SnowLuma 官方发行包（zip 解压后自带 node.exe），或先安装 Node.js 后再试。'
-        + '注意：QQ Agent 自带的运行时不满足 SnowLuma 的 node 版本要求，不能拿来顶替。';
-      pushLine(`[启动失败] ${msg}`, 'stderr');
-      return { ok: false, error: msg };
-    }
-
+    // N(第五轮)竞态修：launching 必须在第一次 await 之前置位。原实现把它放在
+    // await resolveDir() 之后，两个并发 launch（自动拉起 + 用户手点）都能越过
+    // 上面的检查、各自 spawn 一个进程，先起的那个变成没人能 stop 的孤儿。
     launching = true;
     try {
+      const wanted = await resolveDir(dir);
+      const probe = probeLaunchDir(wanted);
+      if (!probe.ok) {
+        const msg = !wanted
+          ? '还没指定 SnowLuma 目录：填一下它装在哪（里面有 index.mjs 的那一层），或者点「自动查找」。'
+          : `${wanted} 用不了：${probe.reason}`;
+        pushLine(`[启动失败] ${msg}`, 'stderr');
+        return { ok: false, error: msg };
+      }
+
+      // 目录一确认就落盘：下次启动 / 自动拉起不用再找
+      if (String(launcherCfg().dir || '') !== probe.dir) saveDir(probe.dir);
+
+      // node 运行时：自带 > 系统 Node.js；Electron 里**绝不能**用 process.execPath
+      // （那是 QQ Agent.exe，见 resolveNodeRuntime 的注释）
+      const runtime = resolveNodeRuntime(probe, {
+        findNode: findNodeOverride,
+        // 真实运行时由 process.versions.electron 判定；单测可显式覆盖
+        ...(isElectron === undefined ? {} : { isElectron })
+      });
+      if (!runtime) {
+        const msg = '这个 SnowLuma 目录里没有 node.exe，系统里也没找到 Node.js。'
+          + '请下载 SnowLuma 官方发行包（zip 解压后自带 node.exe），或先安装 Node.js 后再试。'
+          + '注意：QQ Agent 自带的运行时不满足 SnowLuma 的 node 版本要求，不能拿来顶替。';
+        pushLine(`[启动失败] ${msg}`, 'stderr');
+        return { ok: false, error: msg };
+      }
+
       const c = spawnImpl(runtime.cmd, [probe.indexFile], {
         cwd: probe.dir,
         // stdin 不给：SnowLuma 没有交互式输入，给了反而可能被它的 readline 卡住
@@ -364,20 +367,42 @@ export function createProtocolLauncher({
       const errSplit = makeLineSplitter('stderr');
       c.stdout?.on('data', (d) => outSplit.feed(String(d)));
       c.stderr?.on('data', (d) => errSplit.feed(String(d)));
+      // N(第五轮)严重修：spawn 失败只触发 'error'+'close'，**不触发 'exit'**
+      // （实测：spawn 不存在的/损坏的 exe → error:ENOENT + close，无 exit）。
+      // 旧实现 error 只记日志、清理全在 exit 里 → child 永不置空 → UI 永远显示
+      // "运行中"、再次启动命中 alreadyRunning，只能重启整个软件。这里让 error
+      // 与 exit 对称清理，并用 child===c 守卫避免并发时清掉另一个进程的引用。
       c.on('error', (error) => {
         pushLine(`[托管] 启动失败：${error?.message ?? error}`, 'stderr');
         log(`[protocol] 启动失败：${error?.message ?? error}`);
+        if (child === c) {
+          outSplit.end();
+          errSplit.end();
+          child = null;
+          stopping = false;
+          lastExit = { code: null, signal: null, at: Date.now(), reason: String(error?.message ?? error) };
+          emit('protocol-status', status());
+        }
       });
       c.on('exit', (code, signal) => {
         outSplit.end();
         errSplit.end();
-        child = null;
+        if (child === c) child = null;
         stopping = false;
         lastExit = { code: code ?? null, signal: signal ?? null, at: Date.now() };
         pushLine(`[托管] SnowLuma 进程已退出（code=${code ?? '-'} signal=${signal ?? '-'}）`, 'stderr');
         log(`[protocol] SnowLuma 退出 code=${code ?? '-'} signal=${signal ?? '-'}`);
         emit('protocol-status', status());
       });
+
+      // 同步失败检测：spawn 失败时 c.pid 为 undefined（实测），此刻就能判定，
+      // 不必等异步 error。避免向前端回报"已启动（pid undefined）"的假成功。
+      if (c.pid === undefined || c.pid === null) {
+        const msg = `协议端进程没能启动（${runtime.cmd}）——文件可能损坏、被安全软件拦截或没有执行权限。请检查 SnowLuma 目录里的 node.exe。`;
+        pushLine(`[启动失败] ${msg}`, 'stderr');
+        if (child === c) { child = null; lastExit = { code: null, signal: null, at: Date.now(), reason: msg }; }
+        return { ok: false, error: msg };
+      }
 
       emit('protocol-status', status());
       log(`[protocol] 已无窗口启动 SnowLuma（pid=${c.pid}, dir=${probe.dir}）`);
@@ -400,21 +425,50 @@ export function createProtocolLauncher({
       // Windows 上 SIGTERM 对 Node 子进程够用，但 SnowLuma 可能挂了辅助子进程，
       // /t 连子孙一起收，避免留下孤儿进程占着 3001 端口。
       if (process.platform === 'win32') {
-        await new Promise((resolve) => {
+        // 2026-11-18 修（P2）：原来不看 taskkill 退出码、也不设超时 —— 权限不足 /
+        // 进程受保护时照样回"已停止"，SnowLuma 继续占着 3001。
+        const code = await new Promise((resolve) => {
           const killer = spawnImpl('taskkill', ['/pid', String(pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' });
-          killer.on('exit', resolve);
-          killer.on('error', resolve);
+          const t = setTimeout(() => { try { killer.kill('SIGKILL'); } catch { /* ignore */ } resolve(-1); }, 10_000);
+          t.unref?.();
+          killer.on('exit', (c) => { clearTimeout(t); resolve(c); });
+          killer.on('error', () => { clearTimeout(t); resolve(-2); });
         });
+        // 2026-11-27 BUGHUNT-W3 BUG-2：不能只看 taskkill 退出码。code=0 也可能
+        // 进程还活着（杀的是父进程、子进程接管、pid 复用）；此前 code=0 直接报
+        // "已停止"。统一用 kill(pid,0) 复核，EPERM 按仍存活处理。
+        let alive = true;
+        try { process.kill(pid, 0); }
+        catch (error) { if (error?.code !== 'EPERM') alive = false; }
+        if (alive) {
+          // 2026-11-25 修（P1）：失败也要清 stopping —— 否则进程没退出、exit
+          // 事件不会来，stopping 永久为 true，launch() 从此拒绝启动，用户只能
+          // 重启整个软件。这里明确回滚标志，让用户可以重试停止/启动。
+          stopping = false;
+          return { ok: false, error: `停止失败：进程仍在运行（taskkill 退出码 ${code}，可能权限不足或受保护）` };
+        }
       } else {
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
       }
       pushLine('[托管] 已请求停止 SnowLuma', 'stdout');
       return { ok: true, stopped: true, pid };
     } catch (error) {
+      // 2026-11-25 修（P1）：异常路径同样清 stopping，避免永久拒绝启动。
+      stopping = false;
       return { ok: false, error: String(error?.message ?? error) };
     } finally {
-      // exit 事件里会清 child；这里兜一层，避免 exit 没来（进程已被别人杀）
-      setTimeout(() => { if (child && child.killed) child = null; }, 3000).unref?.();
+      // 2026-11-25 修（P1）：Windows 上 taskkill 是外部命令，不会设置 Node 子进程的
+      // .killed（只有 child.kill() 才会）——旧的 `child.killed` 兜底恒为 false、
+      // 实际是空操作。改为用 pid 判活：3 秒后若进程已不在，清掉 child 引用。
+      const stoppedPid = pid;
+      setTimeout(() => {
+        let stillAlive = true;
+        try { process.kill(stoppedPid, 0); } catch { stillAlive = false; }
+        if (!stillAlive && child && child.pid === stoppedPid) {
+          child = null;
+          stopping = false;
+        }
+      }, 3000).unref?.();
     }
   }
 

@@ -68,6 +68,29 @@ function safeJsonParse(text) {
   try { return JSON.parse(text); } catch { return null; }
 }
 
+/**
+ * 统一归一化 tool_call.arguments 为「JSON 对象字符串」（2026-11-27 BUGHUNT-S1 BUG-1/2）。
+ * 四个协议分支原本三种口径：String() 会把对象变成 "[object Object]"（真的被
+ * send_message 发进群），JSON.stringify() 会把已是字符串的 input/args 双重编码。
+ * 统一口径：对象 → stringify；字符串 → 校验是 JSON 对象就原样，否则包一层；
+ * null/畸形 → '{}'。保证下游 JSON.parse 拿到的永远是普通对象。
+ */
+function normalizeToolArguments(raw) {
+  if (raw == null) return '{}';
+  if (typeof raw === 'string') {
+    const s = raw.trim();
+    if (!s) return '{}';
+    const parsed = safeJsonParse(s);
+    // 已是合法 JSON 对象/数组 → 原样交给下游；是 JSON 标量或非 JSON → 包成对象，
+    // 避免下游拿到裸字符串当 args（send_message 会报"消息内容为空"）。
+    return parsed && typeof parsed === 'object' ? s : JSON.stringify({ value: raw });
+  }
+  if (typeof raw === 'object') {
+    try { return JSON.stringify(raw); } catch { return '{}'; }
+  }
+  return JSON.stringify({ value: raw });
+}
+
 /** 取消息的纯文本（content 可能是 string，也可能是多模态 parts 数组）。 */
 function textOf(content) {
   if (typeof content === 'string') return content;
@@ -79,7 +102,10 @@ function textOf(content) {
 
 /** data:image/png;base64,xxx → { mediaType, data }；非 data URL 返回 null。 */
 function parseDataUrl(url) {
-  const m = /^data:([^;,]+);base64,(.*)$/s.exec(String(url || ''));
+  // 2026-11-25 修（P3）：合法 data URL 可带额外参数（如 charset=utf-8），
+  // 旧正则只认 `type;base64,` 两段式，带参数的图片被判为格式不支持而静默省略。
+  // 允许 base64 前有任意 `;param=value` 段。
+  const m = /^data:([^;,]+)(?:;[^;,]+)*;base64,(.*)$/s.exec(String(url || ''));
   if (!m) return null;
   return { mediaType: m[1], data: m[2] };
 }
@@ -130,11 +156,14 @@ export function buildProtocolRequest(protocol, { baseUrl, apiKey, model, openaiB
     };
   }
   if (proto === 'anthropic') {
+    const key = String(apiKey ?? '').trim();
     return {
       url: joinUrl(anthroBase(baseUrl), '/messages'),
       headers: {
         'content-type': 'application/json',
-        'x-api-key': String(apiKey ?? ''),
+        ...extraHeaders,
+        // 没有 Key 的本地 Anthropic 兼容端点不要发空 x-api-key；有 Key 时覆盖 extraHeaders。
+        ...(key && key !== '******' ? { 'x-api-key': key } : {}),
         'anthropic-version': '2023-06-01'
       },
       body: anthropicBody(openaiBody)
@@ -142,11 +171,51 @@ export function buildProtocolRequest(protocol, { baseUrl, apiKey, model, openaiB
   }
   // google
   const base = String(baseUrl || PROTOCOL_DEFAULT_BASES.google).replace(/\/+$/, '');
+  const gKey = String(apiKey ?? '').trim();
   return {
     url: joinUrl(base, `/models/${encodeURIComponent(String(model || ''))}:generateContent`),
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': String(apiKey ?? '') },
+    headers: {
+      'content-type': 'application/json',
+      ...extraHeaders,
+      ...(gKey && gKey !== '******' ? { 'x-goog-api-key': gKey } : {})
+    },
     body: googleBody(openaiBody)
   };
+}
+
+/**
+ * 从 OpenAI 形态的 body 里读出「要不要思考、预算多少」。
+ *
+ * 2026-11-23 修（P2）：thinking-adapters 往 body 里塞的是 OpenAI/DeepSeek 形态的
+ *   `thinking` / `reasoning_effort` / `thinking_budget`，而 Anthropic/Google 的
+ *   body 构造器有白名单，直接把这几个字段丢了 —— 插件却回报 applied:true。
+ *   这里统一翻译成目标协议认的字段。
+ * @returns {{disabled:boolean,budget:number}|null} null = 没有思考诉求
+ */
+function desiredThinking(openaiBody) {
+  const t = openaiBody?.thinking;
+  const rawBudget = Number(openaiBody?.thinking_budget) || 0;
+  const effort = String(openaiBody?.reasoning_effort ?? '').trim().toLowerCase();
+  if (t && typeof t === 'object' && t.type === 'disabled') return { disabled: true, budget: 0 };
+  // 2026-11-25 审修（P2）：插件的"关闭思考"信号有几种写法，旧实现一律当成开启，
+  // 导致 Anthropic 输出 thinking:enabled、Google 输出 thinkingBudget，静默多烧 token，
+  // 部分端点直接 400。显式 off 信号优先判 disabled。
+  //   · reasoning_effort:'none' —— thinking-adapters 多家方言的 off 写法（dialects.js）
+  //   · enable_thinking:false —— Qwen 系的 off 写法
+  // 'minimal' 虽在个别方言当 off，但在主流语义里是最低档思考，这里保留为最低预算，
+  // 避免把正常的最低档误关。
+  const explicitlyEnabled = t && typeof t === 'object' && t.type === 'enabled';
+  if (!explicitlyEnabled && (effort === 'none' || openaiBody?.enable_thinking === false)) {
+    return { disabled: true, budget: 0 };
+  }
+  const enabled = explicitlyEnabled
+    || rawBudget > 0
+    || Boolean(effort)
+    || openaiBody?.enable_thinking === true;
+  if (!enabled) return null;
+  const byEffort = { minimal: 1024, low: 1024, medium: 4096, high: 8192, max: 16384 };
+  const budget = rawBudget > 0 ? rawBudget : (byEffort[effort] || 4096);
+  return { disabled: false, budget };
 }
 
 /** 连续同角色消息合并（Anthropic 要求 user/assistant 交替）。 */
@@ -235,7 +304,52 @@ function anthropicBody(openaiBody) {
   if (openaiBody?.temperature !== undefined && openaiBody.temperature !== null) {
     body.temperature = Number(openaiBody.temperature);
   }
+  // Anthropic 原生思考：{ thinking: { type:'enabled', budget_tokens } }。
+  // 开了思考就不能再带 temperature（Anthropic 要求 1 或不传），否则直接 400。
+  // ⚠️ 2026-11-23 修（P2）：原来 `body.max_tokens > 2048` 才发 thinking，否则
+  //    **静默丢弃**思考参数 —— 判分类调用（maxTokens=96）等小额度场景明明开了
+  //    思考却完全没生效，插件侧还回报 applied:true，无日志可查。现在显式把
+  //    max_tokens 抬到能容纳思考预算的最小值，而不是悄悄关掉。
+  const think = desiredThinking(openaiBody);
+  if (think && !think.disabled) {
+    const wantBudget = Math.max(1024, Number(think.budget) || 1024);
+    // 只有额度小到装不下思考（max_tokens ≤ 2048）时才抬额度；
+    // 额度本来就够时保持调用方给的值，预算仍按 max_tokens-1024 夹（原行为）。
+    if (body.max_tokens <= 2048) {
+      // 2026-11-23 修（P3）：原始额度极小（<512，典型是判分类调用）时，不按
+      // wantBudget 一把抬到 1.7 万 —— 部分 Anthropic 兼容端点的 budget_tokens
+      // 上限更低会直接 400，且为 96 token 的分类任务开 max 档思考本就反直觉。
+      // 这类只抬到 3072（够 low 档思考），预算随后按 max_tokens-1024 夹到 2048。
+      const tinyCall = body.max_tokens < 512;
+      const target = tinyCall ? 3072 : wantBudget + 1024;
+      body.max_tokens = Math.min(32768, Math.max(3072, target));
+    }
+    const budget = Math.max(1024, Math.min(wantBudget, body.max_tokens - 1024));
+    body.thinking = { type: 'enabled', budget_tokens: budget };
+    delete body.temperature;
+  }
   return body;
+}
+
+/**
+ * 往 Gemini contents 里追加一轮。
+ *
+ * 2026-11-23 修（P1）：Gemini 的 generateContent **要求 user/model 严格交替**。
+ * 并行工具调用会产生多条连续的 `role:'user'`（每条 tool 结果一条），工具返回
+ * 媒体时 orchestrator 还会再追加一条 user 图片消息；相邻 user 会让 Gemini 直接
+ * 400（Please ensure that multiturn requests alternate between user and model）。
+ * Anthropic 分支早有 anthropicPush 做同样的事，Google 这边漏了 —— 工具链第二轮
+ * 必挂，且错误不可重试 → 静默切备选模型。
+ */
+function googlePush(contents, role, parts) {
+  const list = (Array.isArray(parts) ? parts : []).filter(Boolean);
+  if (!list.length) return;
+  const last = contents[contents.length - 1];
+  if (last && last.role === role) {
+    last.parts.push(...list);
+    return;
+  }
+  contents.push({ role, parts: list });
 }
 
 function googleBody(openaiBody) {
@@ -253,10 +367,9 @@ function googleBody(openaiBody) {
       // 否则 Gemini 直接 400。用 tool_call_id 回上一条 assistant 里找名字。
       const hit = lastToolCalls.find((t) => t.id === m.tool_call_id);
       const name = String(hit?.function?.name ?? m.tool_call_id ?? 'tool');
-      contents.push({
-        role: 'user',
-        parts: [{ functionResponse: { name, response: { result: textOf(m.content) || '（工具返回为空）' } } }]
-      });
+      googlePush(contents, 'user', [
+        { functionResponse: { name, response: { result: textOf(m.content) || '（工具返回为空）' } } }
+      ]);
       continue;
     }
     if (m?.role === 'assistant') {
@@ -272,7 +385,7 @@ function googleBody(openaiBody) {
           }
         });
       }
-      contents.push({ role: 'model', parts: parts.length ? parts : [{ text: '' }] });
+      googlePush(contents, 'model', parts.length ? parts : [{ text: '' }]);
       continue;
     }
     // user
@@ -289,8 +402,11 @@ function googleBody(openaiBody) {
         else parts.push({ text: '[媒体输入：该格式无法直连 Gemini，请改用 OpenAI 兼容端点或中转站]' });
       }
     }
-    if (!parts.length) parts.push({ text: '' });
-    contents.push({ role: 'user', parts });
+    googlePush(contents, 'user', parts.length ? parts : [{ text: '' }]);
+  }
+  // Gemini 同样要求首轮是 user（Anthropic 分支在 :242 已有同样处理）
+  if (contents.length && contents[0].role === 'model') {
+    contents.unshift({ role: 'user', parts: [{ text: '（继续之前的对话）' }] });
   }
   const body = { contents };
   if (sys.length) body.systemInstruction = { parts: [{ text: sys.join('\n\n') }] };
@@ -308,6 +424,21 @@ function googleBody(openaiBody) {
   const gen = {};
   if (openaiBody?.temperature !== undefined && openaiBody.temperature !== null) gen.temperature = Number(openaiBody.temperature);
   if (Number(openaiBody?.max_tokens) > 0) gen.maxOutputTokens = Math.floor(Number(openaiBody.max_tokens));
+  // Gemini 原生思考：generationConfig.thinkingConfig.thinkingBudget（0 = 关闭）。
+  const think = desiredThinking(openaiBody);
+  if (think) {
+    gen.thinkingConfig = { thinkingBudget: think.disabled ? 0 : think.budget };
+  } else {
+    // 2026-11-24 修（第五轮 P2）：thinking-adapters 插件的 gemini 方言把思考参数写进
+    //   extra_body.google.thinking_config（dialects.js:340），而这里只认顶层字段 ——
+    //   原生 Google 协议下 extra_body 被整体丢弃，思考控制静默失效（插件却回报
+    //   applied:true）。兜底读插件写入的位置，字段与 dialects.js 一致（0 = 关闭，
+    //   -1 = 动态思考按 Gemini 原生语义透传）。
+    const cfg = openaiBody?.extra_body?.google?.thinking_config;
+    if (cfg && typeof cfg === 'object') {
+      gen.thinkingConfig = { thinkingBudget: Number(cfg.thinkingBudget ?? cfg.thinking_budget) || 0 };
+    }
+  }
   if (Object.keys(gen).length) body.generationConfig = gen;
   return body;
 }
@@ -333,7 +464,7 @@ function responsesBody(openaiBody) {
           type: 'function_call',
           call_id: String(tc?.id ?? ''),
           name: String(tc?.function?.name ?? ''),
-          arguments: String(tc?.function?.arguments ?? '{}')
+          arguments: normalizeToolArguments(tc?.function?.arguments)
         });
       }
       continue;
@@ -374,6 +505,17 @@ function responsesBody(openaiBody) {
   }
   if (Number(openaiBody?.max_tokens) > 0) body.max_output_tokens = Math.floor(Number(openaiBody.max_tokens));
   if (openaiBody?.temperature !== undefined && openaiBody.temperature !== null) body.temperature = Number(openaiBody.temperature);
+  // Responses API 原生思考：reasoning: { effort }（low/medium/high/none）。
+  const think = desiredThinking(openaiBody);
+  // 2026-11-25 复审修复：显式"关闭思考"必须落下 reasoning:{effort:'none'}。
+  // 修复前只在不 disabled 时写 reasoning，none 时字段完全缺失 → o 系/gpt-5
+  // 按默认档（medium=开启）处理，与用户意图相反。
+  if (think && think.disabled) {
+    body.reasoning = { effort: 'none' };
+  } else if (think) {
+    const effort = String(openaiBody?.reasoning_effort ?? '').trim().toLowerCase();
+    body.reasoning = { effort: effort === 'max' ? 'high' : (effort || 'medium') };
+  }
   return body;
 }
 
@@ -384,6 +526,23 @@ function responsesBody(openaiBody) {
  * @returns {{ choices: [{ message, finish_reason }], usage, model }} openai 直通原样返回
  */
 export function parseProtocolResponse(protocol, data, fallbackModel = '') {
+  // ⚠️ 2026-11-23 修（P2）：有些网关/安全审查会回 **HTTP 200 + {"error":...}**
+  //   （Google 的 blocked/错误体、Anthropic 的 {type:"error"}）。旧实现照样伪造
+  //   一个 content:null、finish_reason:"stop" 的 choice，上层把它当成"模型正常
+  //   但没说话" —— 既不会重试/换端点，也可能把被拦截的模型标成可用。
+  //   这里在协议翻译前统一识别错误体，直接抛出带原因的错误。
+  if (data && typeof data === 'object' && data.error
+      && !data.choices && !data.candidates && !data.output && !data.content) {
+    const errObj = data.error;
+    const detail = typeof errObj === 'string'
+      ? errObj
+      : String(errObj?.message ?? errObj?.status ?? JSON.stringify(errObj));
+    const e = new Error(`模型 API 返回错误：${detail}`);
+    e.status = Number(errObj?.code) || Number(errObj?.status) || 0;
+    e.code = 'upstream_error';
+    e.upstreamError = errObj;
+    throw e;
+  }
   const proto = normalizeProtocol(protocol);
   if (proto === 'openai' || proto === 'mistral') {
     return { choices: data?.choices ?? [], usage: data?.usage ?? null, model: data?.model ?? fallbackModel };
@@ -404,6 +563,7 @@ function usageOf(prompt, completion, total, cached = 0) {
 
 function parseResponses(data, fallbackModel) {
   let text = '';
+  let reasoning = '';
   const toolCalls = [];
   for (const item of Array.isArray(data?.output) ? data.output : []) {
     if (item?.type === 'message') {
@@ -411,22 +571,38 @@ function parseResponses(data, fallbackModel) {
         if (c?.type === 'output_text') text += String(c.text ?? '');
         else if (c?.type === 'refusal') text += `\n[模型拒绝] ${String(c.refusal ?? '')}`;
       }
+    } else if (item?.type === 'reasoning') {
+      // 思考段不进正文，但保留给 thinking-adapters 做统计/回传（不暴露给群友）。
+      for (const s of Array.isArray(item.summary) ? item.summary : []) {
+        if (typeof s?.text === 'string') reasoning += s.text;
+      }
     } else if (item?.type === 'function_call') {
       toolCalls.push({
         id: String(item.call_id ?? item.id ?? `call_${toolCalls.length}`),
         type: 'function',
-        function: { name: String(item.name ?? ''), arguments: String(item.arguments ?? '{}') }
+        function: { name: String(item.name ?? ''), arguments: normalizeToolArguments(item.arguments) }
       });
     }
     // reasoning 等其它 item 类型：不进正文
   }
   const message = { role: 'assistant', content: text || null };
   if (toolCalls.length) message.tool_calls = toolCalls;
+  if (reasoning.trim()) message.thinking = reasoning;
   const u = data?.usage ?? {};
+  // 2026-11-23 修（P2）：原先把任意 `status:'incomplete'` 都翻译成 finish_reason
+  //   'length'。content_filter 触发的 incomplete 会被 llm.js 当成"推理把额度
+  //   花完"，再发一次 max_tokens×4 的完整请求 —— 同样会被过滤，纯重复计费，
+  //   日志还误导成"被 max_tokens 截断"。只把明确的 max_output_tokens 映射成 length。
+  const incomplete = data?.status === 'incomplete';
+  const incompleteReason = String(data?.incomplete_details?.reason ?? '');
+  const finish = toolCalls.length ? 'tool_calls'
+    : !incomplete ? 'stop'
+      : incompleteReason === 'max_output_tokens' ? 'length'
+        : incompleteReason === 'content_filter' ? 'content_filter' : 'stop';
   return {
     choices: [{
       message,
-      finish_reason: toolCalls.length ? 'tool_calls' : (data?.status === 'incomplete' ? 'length' : 'stop')
+      finish_reason: finish
     }],
     usage: usageOf(u.input_tokens, u.output_tokens, u.total_tokens, u.input_tokens_details?.cached_tokens),
     model: data?.model ?? fallbackModel
@@ -436,39 +612,61 @@ function parseResponses(data, fallbackModel) {
 function parseAnthropic(data, fallbackModel) {
   const blocks = Array.isArray(data?.content) ? data.content : [];
   let text = '';
+  let reasoning = '';
   const toolCalls = [];
   for (const b of blocks) {
     if (b?.type === 'text') text += String(b.text ?? '');
+    // Anthropic 原生思考块：不进正文，留给 thinking-adapters 统计/回传。
+    else if (b?.type === 'thinking') reasoning += String(b.thinking ?? b.text ?? '');
     else if (b?.type === 'tool_use') {
       toolCalls.push({
         id: String(b.id ?? `call_${toolCalls.length}`),
         type: 'function',
-        function: { name: String(b.name ?? ''), arguments: JSON.stringify(b.input ?? {}) }
+        function: { name: String(b.name ?? ''), arguments: normalizeToolArguments(b.input) }
       });
     }
   }
   const message = { role: 'assistant', content: text || null };
   if (toolCalls.length) message.tool_calls = toolCalls;
+  if (reasoning.trim()) message.thinking = reasoning;
   const stop = data?.stop_reason;
   const finish = toolCalls.length ? 'tool_calls'
     : stop === 'max_tokens' ? 'length'
       : stop === 'refusal' ? 'content_filter' : 'stop';
   const u = data?.usage ?? {};
+  // ⚠️ 2026-11-18 修（P2）：Anthropic 的 `input_tokens` **不含**缓存输入。
+  //   原实现直接拿它当完整 prompt → ① totalTokens 里缓存输入整块消失（大缓存场景
+  //   可差 90%+）；② cacheHitRate = cached/prompt 恒 >1 被 clamp 成 100%；
+  //   ③ estimateCost 里 cachedTokens=min(cached,prompt) 会把 fresh 归零，于是
+  //   cache_read 那一大块完全不计价。prompt 必须把 read + creation 都加回去。
+  const cacheRead = Number(u.cache_read_input_tokens) || 0;
+  const cacheCreate = Number(u.cache_creation_input_tokens) || 0;
+  const promptTokens = (Number(u.input_tokens) || 0) + cacheRead + cacheCreate;
   return {
     choices: [{ message, finish_reason: finish }],
-    usage: usageOf(u.input_tokens, u.output_tokens, null, u.cache_read_input_tokens),
+    usage: usageOf(promptTokens, u.output_tokens, null, cacheRead),
     model: data?.model ?? fallbackModel
   };
 }
 
 function parseGoogle(data, fallbackModel) {
   const cand = Array.isArray(data?.candidates) ? data.candidates[0] : null;
+  const u = data?.usageMetadata ?? {};
+  // 200 但没有 candidates（安全拦截、错误体、空响应）→ 不给伪造的 choice。
+  // 上层看到 choices 为空会抛"响应缺少 choices"，而不是当成模型正常沉默。
+  if (!cand) {
+    return { choices: [], usage: usageOf(u.promptTokenCount, u.candidatesTokenCount, u.totalTokenCount, u.cachedContentTokenCount), model: data?.modelVersion ?? fallbackModel };
+  }
   const parts = Array.isArray(cand?.content?.parts) ? cand.content.parts : [];
   let text = '';
+  let reasoning = '';
   const toolCalls = [];
   for (const p of parts) {
     if (!p || typeof p !== 'object') continue;
-    if (p.thought === true) continue;   // 思考模型的思考段不进正文
+    if (p.thought === true) {   // 思考段不进正文，交给 thinking-adapters 统计
+      if (typeof p.text === 'string') reasoning += p.text;
+      continue;
+    }
     if (typeof p.text === 'string') text += p.text;
     if (p.functionCall?.name) {
       toolCalls.push({
@@ -476,21 +674,27 @@ function parseGoogle(data, fallbackModel) {
         type: 'function',
         function: {
           name: String(p.functionCall.name),
-          arguments: JSON.stringify(p.functionCall.args ?? {})
+          arguments: normalizeToolArguments(p.functionCall.args)
         }
       });
     }
   }
   const message = { role: 'assistant', content: text || null };
   if (toolCalls.length) message.tool_calls = toolCalls;
+  if (reasoning.trim()) message.thinking = reasoning;
   const fr = String(cand?.finishReason ?? '');
   const finish = toolCalls.length ? 'tool_calls'
     : fr === 'MAX_TOKENS' ? 'length'
       : (fr === 'SAFETY' || fr === 'RECITATION' || fr === 'PROHIBITED_CONTENT') ? 'content_filter' : 'stop';
-  const u = data?.usageMetadata ?? {};
+  // Gemini 的 candidatesTokenCount **不含**思考 token；totalTokenCount 包含。
+  // 旧实现漏掉 thoughtsTokenCount → 思考模型成本/统计少算（2026-11-23 修 P2）。
+  const thoughts = Number(u.thoughtsTokenCount) || 0;
+  const usage = usageOf(u.promptTokenCount, (Number(u.candidatesTokenCount) || 0) + thoughts,
+    u.totalTokenCount, u.cachedContentTokenCount);
+  if (thoughts) usage.completion_tokens_details = { reasoning_tokens: thoughts };
   return {
     choices: [{ message, finish_reason: finish }],
-    usage: usageOf(u.promptTokenCount, u.candidatesTokenCount, u.totalTokenCount, u.cachedContentTokenCount),
+    usage,
     model: data?.modelVersion ?? fallbackModel
   };
 }

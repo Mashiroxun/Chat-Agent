@@ -33,7 +33,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { getConfig, personaForChat, DATA_DIR } from './config.js';
-import { elapsedSince, withinWindow } from './elapsed.js';
+import { elapsedSince, withinWindow, expiredSince } from './elapsed.js';
 import { buildSystemPrompt } from './prompt.js';
 import { buildToolDefs, toOpenAiTools } from './tools.js';
 import { getToolAvailability } from './tool-registry.js';
@@ -80,6 +80,31 @@ function warmContext() {
  */
 let lastRealSystemPrompt = '';
 let lastRealToolsJson = '';
+// 2026-11-19：最近一次真实调用属于哪个群。noteContextTier 在"档位变化"时会
+// 安排一次预热；如果这次预热复用 lastRealBody，而它其实是另一个群的 body，
+// 就会把别人的历史写进缓存（白暖，还可能挤掉真正要暖的形状）。记下 chatKey，
+// 只有同一个群才允许复用 lastRealBody。
+let lastRealChatKey = '';
+// 2026-11-19：最近见过的 system 形状（最多 4 个）。默认所有人设共用同一份
+// system prompt，这里只有 1 条；只有用户给某个群设了 systemPromptOverride
+// 才会出现多条。后台保活如果只看 lastRealSystemPrompt 单槽，就只会暖最后
+// 说话的那个群，另一个群的 10k 前缀空闲后会冷掉 —— tick 里会用这个表补暖。
+const recentShapes = new Map();   // shapeKey -> { system, tools, at }
+const MAX_RECENT_SHAPES = 4;
+function rememberShape(systemPrompt, tools) {
+  if (typeof systemPrompt !== 'string' || !systemPrompt) return;
+  const key = shapeKeyOfSystem(systemPrompt);
+  if (!key) return;
+  const prev = recentShapes.get(key);
+  recentShapes.set(key, {
+    system: systemPrompt,
+    tools: Array.isArray(tools) ? tools : (prev?.tools || null),
+    at: Date.now()
+  });
+  while (recentShapes.size > MAX_RECENT_SHAPES) {
+    recentShapes.delete(recentShapes.keys().next().value);
+  }
+}
 // 真实调用**实际发出**的完整请求体与端点（含账号池挑的 baseUrl、专用模型等）。
 // 预热必须原样复用它们 —— 自己重造 body 会打到别的端点/模型，缓存键不同，
 // 缓存写进别处，真实调用读不到（实测就是这个现象）。
@@ -94,7 +119,7 @@ let lastRealBodyApi = null;
  * 缓存键就与真实调用不同 —— 缓存写进了别处，真实调用读不到。
  * @param {{body:object, api:object}} p
  */
-export function captureRealBody({ body, api } = {}) {
+export function captureRealBody({ body, api, chatKey = '' } = {}) {
   // 只克隆一次（2026-11-03）：原实现在这里做了两遍 JSON 往返 —— 一遍给
   // lastRealBody、一遍给返回值，同一个 body 序列化+反序列化两次。
   // body 里带着 23 个工具定义，单次几十到上百 KB，而这条路径**每次真实调用都走**。
@@ -106,7 +131,18 @@ export function captureRealBody({ body, api } = {}) {
     try { snapshot = structuredClone(body); } catch { snapshot = null; }
   }
   try {
-    if (snapshot) lastRealBody = snapshot;
+    if (snapshot) {
+      lastRealBody = snapshot;
+      // 2026-11-19：把 system/tools 与 body 一起原子更新。原来 system/tools 在
+      // noteRealPrompt（更早）写、body 在这里写；两个会话并发时可能出现
+      // 「A 的 body + B 的 system」—— 保活按这个组合去暖，写进的是错误形状。
+      // body 本身就是最终发出的请求，system/tools 从它里面取才是同源。
+      const sys = snapshot.messages[0]?.role === 'system' ? String(snapshot.messages[0].content || '') : '';
+      if (sys) lastRealSystemPrompt = sys;
+      if (Array.isArray(snapshot.tools)) lastRealToolsJson = JSON.stringify(snapshot.tools);
+      if (sys) rememberShape(sys, snapshot.tools);
+      if (chatKey) lastRealChatKey = String(chatKey);
+    }
     if (api && api.baseUrl) lastRealBodyApi = { baseUrl: api.baseUrl, apiKey: api.apiKey, model: api.model };
   } catch { /* 采集失败不影响 */ }
   // 同时把这一份样本**交回给调用方**：lastRealBody 是模块级单槽，两个会话
@@ -136,15 +172,31 @@ export function captureRealBody({ body, api } = {}) {
 const EARLY_WARM_DELAY_MS = 20000;
 let earlyWarmTimer = null;           // 已排期的 early-warm（同一时刻只排一个）
 let cycleTick = null;           // 由 startCacheWarm 注入的 tick（未启动时为空）
+// 前缀落盘节流（2026-11-28）：形状没变就别每条消息写一次盘。
+let lastPersistedShapeKey = '';
+let lastPersistedAt = 0;
 
 /** 由 orchestrator 在每次运行开始时调用（见 src/orchestrator.js）。 */
-export function noteRealPrompt({ systemPrompt, tools } = {}) {
+export function noteRealPrompt({ systemPrompt, tools, chatKey = '' } = {}) {
   try {
     if (typeof systemPrompt === 'string' && systemPrompt) lastRealSystemPrompt = systemPrompt;
     if (Array.isArray(tools)) lastRealToolsJson = JSON.stringify(tools);
+    lastRealChatKey = String(chatKey || '');
+    rememberShape(systemPrompt, tools);
   } catch { return; /* 记不下来不影响主流程 */ }
-  // 顺手落盘：下次启动时可以直接用它预热，不必等第一条消息
-  persistPrefix();
+  // 顺手落盘：下次启动时可以直接用它预热，不必等第一条消息。
+  // 2026-11-28 修（审查 P3）：原来**每次真实运行**都同步重写一次 10KB 的
+  // cache-warm-prefix.json —— 每条消息一次同步 IO。前缀只有形状变化时才值得
+  // 落盘；内存态 lastRealSystemPrompt/lastRealToolsJson 始终是最新的，
+  // 节流落盘只影响"进程被杀后启动预热用哪个前缀"，最多滞后 5 分钟，可接受。
+  const shapeKey = `${String(lastRealSystemPrompt || '').length}:${String(lastRealToolsJson || '').length}`;
+  // 2026-11-29：`Date.now() - lastPersistedAt` 在时钟回拨后为负，节流会一直不落盘。
+  // elapsedSince 对未来时间戳返回 Infinity（视为早已过期），正常时间下与减法等价。
+  if (shapeKey !== lastPersistedShapeKey || elapsedSince(lastPersistedAt) > 5 * 60000) {
+    lastPersistedShapeKey = shapeKey;
+    lastPersistedAt = Date.now();
+    persistPrefix();
+  }
   scheduleEarlyWarm();
   // 形状变化检测（R1/R2）：systemPrompt 或工具集变了 → 安排一次按新形状的预热。
   // ⚠️ 放在 scheduleEarlyWarm 之后：earlyWarm 是「尽快补一次」，本函数是
@@ -183,6 +235,28 @@ function persistPrefix() {
   } catch { /* 落盘失败不影响 */ }
 }
 
+/**
+ * 按当前配置可用性过滤工具定义（2026-11-27 BUGHUNT-V2 BUG-C1）。
+ * 落盘前缀重建与会话播种两条路径必须共用，否则一处漏过滤就会让预热请求
+ * 带上真实调用永远不会发的工具（如默认关闭的 send_to），tools 段逐字节
+ * 不一致 → 预热白做、首条真实调用掉档。
+ */
+function filteredToolDefs() {
+  try {
+    const c = warmContext();
+    const tc = getConfig().tools || {};
+    return buildToolDefs().filter((d) => getToolAvailability(d.id, {
+      skills: skillManager,
+      toolsCfg: tc,
+      visionEnabled: c.visionEnabled,
+      searchEnabled: c.searchEnabled,
+      runtimeContext: c
+    }).enabled);
+  } catch {
+    return buildToolDefs();
+  }
+}
+
 /** 启动时载入上次的前缀。返回是否载入成功。 */
 export function loadPersistedPrefix() {
   try {
@@ -192,7 +266,9 @@ export function loadPersistedPrefix() {
       // 用名字从当前注册表重建 tools（描述按当前代码为准）
       const names = Array.isArray(d.toolNames) ? d.toolNames : [];
       if (names.length) {
-        const defs = buildToolDefs().filter((x) => names.includes(x.id));
+        // C1：与 seedPrefixFromSessions 同口径做可用性过滤，只保留落盘名单里
+        // 且当前仍然可用的工具（换配置后关闭的工具不再混进预热前缀）。
+        const defs = filteredToolDefs().filter((x) => names.includes(x.id));
         lastRealToolsJson = JSON.stringify(toOpenAiTools(defs));
       }
       return true;
@@ -231,20 +307,8 @@ export function seedPrefixFromSessions() {
           //    真实调用会排掉未开启的（例如 send_to 默认关），少一个工具就是
           //    另一段 tools 前缀 → 预热白做。这里复用 warmContext()，与
           //    buildWarmPayload 的回退分支同源。
-          try {
-            const c = warmContext();
-            const tc = getConfig().tools || {};
-            const kept = buildToolDefs().filter((d) => getToolAvailability(d.id, {
-              skills: skillManager,
-              toolsCfg: tc,
-              visionEnabled: c.visionEnabled,
-              searchEnabled: c.searchEnabled,
-              runtimeContext: c
-            }).enabled);
-            lastRealToolsJson = JSON.stringify(toOpenAiTools(kept));
-          } catch {
-            lastRealToolsJson = JSON.stringify(toOpenAiTools(buildToolDefs()));
-          }
+          // 与 loadPersistedPrefix 共用同一份过滤实现（C1：杜绝两处口径漂移）
+          lastRealToolsJson = JSON.stringify(toOpenAiTools(filteredToolDefs()));
           logger.info('cache-warm', `已从会话存档播种前缀（system ${s.systemPrompt.length} 字符，tools ${
             (() => { try { return JSON.parse(lastRealToolsJson).length; } catch { return '?'; } })()} 个）`);
           return true;
@@ -326,6 +390,10 @@ const SHAPE_MAP_MAX = 128;              // 分桶 Map 的容量上限（超出�
 const SHAPE_WARM_DELAY_MS = 3000;       // 略等一拍，让并发变化合并成一次预热
 const warmedShapeByShape = new Map();   // shapeKey -> 上次预热成功的指纹
 const tierByShape = new Map();          // shapeKey -> 最近一次已知的上下文档档位
+// 2026-11-19：档位其实是**每个群**的（storeConfigForChat），而 systemPrompt 不含
+// 群名/人设 —— 两个群共用同一个 shapeKey。只用 tierByShape 会让 A 群的档位覆盖
+// B 群，pre-call 桶键里的档位分量变成"最后一个说话的群"。这里按 chatKey 再存一份。
+const tierByChat = new Map();           // chatKey -> 该群最近一次档位
 const earlyWarmDone = new Set();        // 已补过 early-warm 的 systemPrompt 原文
 // shapeKey -> 上次**预热成功**的时刻。warmOnce 的统一去重窗口用它
 // （见 warmOnce 里「同形状预热去重」一节：启动/保活/early/形状变化 四条路径
@@ -393,6 +461,7 @@ export function noteShapeChange({ systemPrompt, tools, log = () => {}, force = f
   if (getConfig().cacheWarm?.enabled !== true) return;
   const key = shapeKey || shapeKeyOfSystem(systemPrompt) || shapeKeyOfSystem(lastRealSystemPrompt);
   if (!key) return;
+  if (systemPrompt) rememberShape(systemPrompt, tools);
   const fp = shapeFingerprint({ systemPrompt, tools });
   // r92 ①：force 跳过"形状没变"短路。noteContextTier 场景下 system/tools 都
   // 不传（回退到 lastReal*，必然等于上次预热所用的形状），不带 force 时这里
@@ -405,14 +474,23 @@ export function noteShapeChange({ systemPrompt, tools, log = () => {}, force = f
   const queued = pendingShapeWarms.get(key);
   if (queued && queued.fp === fp && !force) return;
   pendingShapeWarms.set(key, { fp, systemPrompt, tools, log, force });
+  // 2026-11-25 修（P2）：定时器是全局单个，但去重是按形状的 —— 不同形状交替
+  // 出现时每次都 clearTimeout + 重排 3s，新形状持续以 <3s 间隔到来就永远不触发，
+  // 队列里的形状迟迟不预热。给合并等待设总上限（最多 2×delay）：首个排队时间
+  // 超过上限就立刻 flush，不再往后推。
+  const nowMs = Date.now();
+  if (!shapeWarmFirstQueuedAt) shapeWarmFirstQueuedAt = nowMs;
+  const waited = nowMs - shapeWarmFirstQueuedAt;
+  const delay = Math.max(0, Math.min(SHAPE_WARM_DELAY_MS, SHAPE_WARM_DELAY_MS * 2 - waited));
   if (shapeWarmTimer) clearTimeout(shapeWarmTimer);          // 合并同一批变化
-  shapeWarmTimer = setTimeout(flushShapeWarms, SHAPE_WARM_DELAY_MS);
+  shapeWarmTimer = setTimeout(flushShapeWarms, delay);
   shapeWarmTimer.unref?.();
 }
 
 // 待预热的形状队列（shapeKey -> { fp, systemPrompt, tools, log }）+ 一个合并定时器。
 const pendingShapeWarms = new Map();
 let shapeWarmTimer = null;
+let shapeWarmFirstQueuedAt = 0;   // 本批最早排队时间（限制合并等待总时长）
 
 /**
  * 清空全部预热状态（测试用；也用于「切换模型 / 改了系统提示词后重新预热」）。
@@ -423,6 +501,8 @@ let shapeWarmTimer = null;
 export function resetWarmState() {
   warmedShapeByShape.clear();
   tierByShape.clear();
+  tierByChat.clear();
+  recentShapes.clear();
   earlyWarmDone.clear();
   lastWarmOkByShape.clear();
   pendingShapeWarms.clear();
@@ -430,6 +510,7 @@ export function resetWarmState() {
     clearTimeout(shapeWarmTimer);
     shapeWarmTimer = null;
   }
+  shapeWarmFirstQueuedAt = 0;
 }
 
 /** 预热状态的只读快照（诊断用：看现在缓存了多少形状）。 */
@@ -437,6 +518,8 @@ export function warmStateSnapshot() {
   return {
     warmed: warmedShapeByShape.size,
     tiers: tierByShape.size,
+    tiersByChat: tierByChat.size,
+    recentShapes: recentShapes.size,
     earlyDone: earlyWarmDone.size,
     lastOk: lastWarmOkByShape.size,
     pending: pendingShapeWarms.size,
@@ -447,6 +530,7 @@ export function warmStateSnapshot() {
 /** 3 秒到点：把这一批形状**各自**暖一次（串行，避免并发把服务端限额打满）。 */
 async function flushShapeWarms() {
   shapeWarmTimer = null;
+  shapeWarmFirstQueuedAt = 0;
   const entries = [...pendingShapeWarms.entries()];
   pendingShapeWarms.clear();
   for (const [key, e] of entries) {
@@ -490,15 +574,28 @@ async function flushShapeWarms() {
  * 的是"把 system+tools 段写热 + 让历史块的**起点**与真实调用一致"，
  * 收益有限但成本也低（复用同一条 shape 预热链路）。
  */
-export function noteContextTier(tier, { log = () => {}, systemPrompt = '' } = {}) {
+export function noteContextTier(tier, { log = () => {}, systemPrompt = '', chatKey = '' } = {}) {
   if (getConfig().cacheWarm?.enabled !== true) return;
   const key = shapeKeyOfSystem(systemPrompt) || shapeKeyOfSystem(lastRealSystemPrompt);
   if (!key) return;
   const t = tier === null || tier === undefined ? null : Number(tier);
-  if (tierByShape.get(key) === t) return;
-  const first = !tierByShape.has(key);   // 这个形状第一次见：只记录（启动预热已覆盖）
-  boundedMapSet(tierByShape, key, t);
+  // 2026-11-19：档位是**每个群**的（storeConfigForChat），而 systemPrompt 不含
+  // 群名/人设 → 两个群共用一个 shapeKey。优先按 chatKey 记录；没有 chatKey
+  // （旧调用/测试）才退回按 shape 记录，保持兼容。
+  const chat = String(chatKey || '');
+  const store = chat ? tierByChat : tierByShape;
+  const storeKey = chat || key;
+  if (store.get(storeKey) === t) return;
+  const first = !store.has(storeKey);   // 第一次见：只记录（启动预热已覆盖）
+  boundedMapSet(store, storeKey, t);
   if (first) return;
+  // 2026-11-19：档位变化的预热会复用 lastRealBody（含历史窗口）。如果最近一次
+  // 真实请求是另一个群的，复用就会把别人的历史写进缓存 —— 跳过，让本群下一次
+  // 真实调用自己把缓存写热。
+  if (chat && lastRealChatKey && lastRealChatKey !== chat) {
+    logger.info('cache-warm', `上下文档变化（${t}）：最近一次真实请求属于 ${lastRealChatKey}，跳过跨群预热`);
+    return;
+  }
   logger.info('cache-warm', `上下文档变化（${t}），安排一次预热`);
   // r92 ①：必须带 force —— 不传 system/tools 时指纹必然等于已预热指纹，
   // 不带 force 这条路在 noteShapeChange 的短路处永远返回（死路径）。
@@ -541,18 +638,17 @@ function preCallGapMs() {
   const v = Number.isFinite(sec) ? Math.max(0, sec) : PRE_CALL_GAP_SEC_DEFAULT;
   return v * 1000;
 }
-// 按「前缀形状 + 端点」分桶（2026-10-21 修）。旧实现只有一个全局槽
-// （lastPreCallPrefix / lastPreCallWarmAt / preCallInFlight），在并发会话下
-// 有两个洞：
-//   ① 群聊的 system prompt 含群名（【场景】稳定段），**每个群是不同的前缀**，
-//      但 lastRealSystemPrompt 是模块级单槽 —— A 群刚 noteRealPrompt 完，
-//      B 群的 gap 判定和 in-flight 合并都是拿 A 的形状做的；
+// 按「群 + 前缀形状 + 端点 + 档位」分桶（2026-10-21 初版，2026-11-19 补群标识）。
+// 旧实现只有一个全局槽（lastPreCallPrefix / lastPreCallWarmAt / preCallInFlight），
+// 在并发会话下有两个洞：
+//   ① system prompt 本身**不含群名/人设**（群名在 user prompt 的【场景】，
+//      人设是 user prompt 的【角色设定】）—— 两个群会算成同一个 shapeKey，
+//      但它们的 user 历史不同，预热必须按群隔离；
 //   ② preCallInFlight 互斥让 B 群"蹭"A 群的预热：等来的是写给 A 群 body 的
-//      缓存，B 群自己的形状一个字节都没暖 → 那一枪真实调用必掉档
-//      （注释里记录的「命中档位在 2688 与 6784 之间无规律跳变」正是这个，
-//      sample 直达只修了"拿错 body"，没修"同一时刻只暖一个形状"）。
-// 现在每个形状独立记 warmedAt / inFlight：同形状并发仍然合并成一次，
-// 不同形状并行各暖各的（有并发上限，超过就让真实调用自己写缓存）。
+//      缓存，B 群自己的 user 历史一个字节都没暖 → 那一枪真实调用必掉档
+//      （注释里记录的「命中档位在 2688 与 6784 之间无规律跳变」正是这个）。
+// 现在桶键 = 群 + system 哈希 + 端点 + 该群档位；同桶并发仍然合并成一次，
+// 不同桶并行各暖各的（有并发上限，超过就让真实调用自己写缓存）。
 const PRE_CALL_MAX_CONCURRENT = 5;   // 同时在飞的预热请求上限（活跃多群 burst 时放宽，单次预热仅 ~0.00035 元）
 const PRE_CALL_BUCKET_TTL_MS = 10 * 60 * 1000;   // 桶的保留时长（超过且空闲就清）
 const preCallBuckets = new Map();    // key -> { warmedAt:number, inFlight:Promise|null }
@@ -582,7 +678,9 @@ function noteWarmFailure(error) {
  * 算这次调用前预热对应的桶键。入参必须是**发送路径真正会用的那两个值**
  * （resolvedBody / resolvedApi），键与请求必须同源 —— 键算 A、请求发 B，
  * 等于把一个并发洞换成了另一个。
- * 键 = system prompt 内容哈希 + 端点（baseUrl|model）+ 上下文档档位（该形状自己的）。
+ * 键 = 群标识 + system prompt 内容哈希 + 端点（baseUrl|model）+ 该群的上下文档档位。
+ * 群标识必须进键（2026-11-19 补）：system prompt 不含群名/人设，两个群会算成
+ * 同一个 shape；A 群刚暖过会让 B 群在间隔内跳过预热，B 的 user 历史就是冷的。
  * 端点必须进键：账号池/渠道的决定不同就是不同的缓存键，白暖。
  * 档位必须进键（2026-10-21 补，对"命中率突然掉到七十多"）：R3 档位跳变
  * （tier1→tier4，群从冷变热）时【过去状态】窗口起点改变 → 历史块整体错位，
@@ -590,7 +688,7 @@ function noteWarmFailure(error) {
  * 桶键不变（间隔内不重复暖），档位一变就是**另一个桶** —— 间隔挡不住它，
  *  新档位的第一枪也能拿到带真实历史的预热。
  */
-function preCallBucketKey(resolvedBody, resolvedApi) {
+export function preCallBucketKey(resolvedBody, resolvedApi, chatKey = '') {
   const reuse = Boolean(resolvedBody && Array.isArray(resolvedBody.messages) && resolvedBody.messages.length && resolvedApi?.baseUrl);
   // 复用分支发的是 body 里的 system；自建分支发的是单槽里的 system。
   const sys = reuse
@@ -599,20 +697,24 @@ function preCallBucketKey(resolvedBody, resolvedApi) {
   if (!sys) return '';
   // 自建分支不带 overrides，走的是默认端点 —— 端点串必须与之一致（空串）。
   const endpoint = reuse ? `${resolvedApi.baseUrl}|${resolvedApi.model || ''}` : '';
-  // 档位从**这个形状自己的**桶里取（tierByShape 由 noteContextTier 维护）。
-  // 值为 undefined（该群还没报过档位）时记为 '-'，与任何数字档位都不同，
-  // 不会把"没档位信息"误并进某个真实档位的桶。
   const shapeKey = shapeKeyOfSystem(sys);
-  const t = tierByShape.has(shapeKey) ? tierByShape.get(shapeKey) : null;
+  // 2026-11-19：桶键必须带**群标识**。systemPrompt 里没有群名/人设，同端点同档位
+  // 的两个群会算成同一个桶：A 群刚暖过 → B 群 45 秒内跳过自己的预热 → B 的
+  // user 历史（【场景】【记忆】【过去状态】）是冷的。preCall 默认关闭，但一开就会踩。
+  const chat = String(chatKey || '');
+  const t = chat && tierByChat.has(chat)
+    ? tierByChat.get(chat)
+    : (tierByShape.has(shapeKey) ? tierByShape.get(shapeKey) : null);
   const tier = (t === null || t === undefined) ? '-' : String(t);
-  return `${shapeKey}|${endpoint.length}|${strHash(endpoint)}|t${tier.length}-${strHash(tier)}`;
+  const chatPart = chat ? `${chat.length}-${strHash(chat)}` : '-';
+  return `${shapeKey}|${endpoint.length}|${strHash(endpoint)}|c${chatPart}|t${tier.length}-${strHash(tier)}`;
 }
 
 /** 顺手清掉过期且空闲的桶，避免 Map 随形状种类无限长。 */
 function prunePreCallBuckets(now) {
   if (preCallBuckets.size < 64) return;
   for (const [k, b] of preCallBuckets) {
-    if (!b.inFlight && now - b.warmedAt > PRE_CALL_BUCKET_TTL_MS) preCallBuckets.delete(k);
+    if (!b.inFlight && expiredSince(b.warmedAt, PRE_CALL_BUCKET_TTL_MS, now)) preCallBuckets.delete(k);
   }
 }
 
@@ -643,7 +745,7 @@ async function sendWarmRequest(args) {
  * 在真实调用前预热缓存。**不阻塞主流程**：调用方 await 它也只是等它发出请求，
  * 失败/超时都不影响后续真实调用。
  */
-export async function warmBeforeRealCall({ log = () => {}, label = '', sample = null } = {}) {
+export async function warmBeforeRealCall({ log = () => {}, label = '', sample = null, chatKey = '' } = {}) {
   const cfg = getConfig();
   if (cfg.cacheWarm?.enabled !== true) return { ok: false, reason: '未启用' };
   if (cfg.cacheWarm?.preCall === false) return { ok: false, reason: '调用前预热已关闭' };
@@ -652,7 +754,7 @@ export async function warmBeforeRealCall({ log = () => {}, label = '', sample = 
   // 再算桶键 —— 顺序不能反，键必须与请求同源。
   const sampleBody = sample?.body || lastRealBody;
   const sampleApi = sample?.api || lastRealBodyApi;
-  const bucketKey = preCallBucketKey(sampleBody, sampleApi);
+  const bucketKey = preCallBucketKey(sampleBody, sampleApi, chatKey);
   if (!bucketKey) return { ok: false, reason: '还没有真实前缀样本' };
 
   const now = Date.now();
@@ -738,6 +840,11 @@ export async function warmBeforeRealCall({ log = () => {}, label = '', sample = 
     } catch (error) {
       // 预热失败绝不能影响真实调用 —— 只记一行
       noteWarmFailure(error);
+      // 2026-11-25 修（P2）：warmedAt 在请求发出前就写了，失败时若不回滚，
+      // 接下来 45 秒内所有真实调用都会命中 withinWindow 被跳过 —— 一次瞬时
+      // 失败等于静默禁用"调用前预热"45 秒（首轮命中率 97%→92%）。失败时归零，
+      // 允许下一次调用立即重试。
+      bucket.warmedAt = 0;
       logger.info('cache-warm', `调用前预热失败（忽略）：${error?.message ?? error}`);
       return { ok: false, reason: String(error?.message ?? error) };
     } finally {
@@ -828,7 +935,12 @@ export async function warmOnce({ log = () => {}, systemPrompt = '', tools = null
   // 重复暖同一份前缀没有任何收益（缓存里已经写进去了），所以在 warmOnce 这个
   // 唯一收口处按形状做一次时间窗判重 —— 而不是在四条路径上各补一遍。
   // 配置项 cacheWarm.warmDedupSec（默认 20；设 0 关闭）。
-  const dedupKey = `${String(payload.system || '').length}:${shapeKeyOfSystem(payload.system || '') || '(none)'}`;
+  // 2026-11-27 BUGHUNT-V2 BUG-C3：去重键此前只含 system 形状，换模型/端点后
+  // 20 秒内的预热被当成"同形状刚暖过"跳过，新模型的缓存一个请求都没发。
+  // 模型与端点必须参与身份（前缀缓存本身就是按它们分桶的）。
+  const apiNow = getConfig().api || {};
+  const dedupKey = `${String(payload.system || '').length}:${shapeKeyOfSystem(payload.system || '') || '(none)'}`
+    + `|${String(apiNow.model || '')}|${String(apiNow.baseUrl || '')}`;
   const dedupMs = (() => {
     const sec = Number(getConfig().cacheWarm?.warmDedupSec);
     return (Number.isFinite(sec) ? Math.max(0, sec) : 20) * 1000;
@@ -946,7 +1058,26 @@ export function startCacheWarm(log = console.log) {
     // 热读开关：关掉后不再发请求（但保留定时器，以便再次打开时立即生效）
     if (getConfig().cacheWarm?.enabled !== true) return;
     running = true;
-    try { await warmOnce({ log }); }
+    try {
+      await warmOnce({ log });
+      // 2026-11-19：多形状补暖。默认所有人设共用一份 system prompt，这里没有
+      // 额外请求；只有某个群用了 systemPromptOverride 时才会出现第 2 个形状。
+      // 单槽保活只会暖最近说话的那个群，另一个群空闲后首调会掉 10k 前缀。
+      // 只补最近 24h 见过的、最多 2 个其他形状（每个形状一次 system+tools）。
+      if (getConfig().cacheWarm?.multiShape !== false) {
+        const latest = shapeKeyOfSystem(lastRealSystemPrompt);
+        let extra = 0;
+        for (const [key, s] of [...recentShapes.entries()].sort((a, b) => b[1].at - a[1].at)) {
+          if (key === latest) continue;
+          if (extra >= 2) break;
+          if (expiredSince(s.at, 24 * 3600 * 1000)) continue;   // 2026-11-27：时钟回拨安全
+          extra++;
+          try {
+            await warmOnce({ log, systemPrompt: s.system, tools: s.tools, force: true });
+          } catch { /* 单个形状失败不影响其它形状 */ }
+        }
+      }
+    }
     finally { running = false; }
   };
 
@@ -969,6 +1100,12 @@ export function startCacheWarm(log = console.log) {
       cycleTick = null;
       clearTimeout(first);
       if (earlyWarmTimer) { clearTimeout(earlyWarmTimer); earlyWarmTimer = null; }
+      // 2026-11-19 修（第十二轮 P3）：原 stop() 漏清形状预热的 3 秒定时器与队列
+      //   （resetWarmState:423 会清它们，证明作者知道要回收，但退出路径没调），
+      //   headless 下 stop 后 3 秒仍可能发一次 LLM 预热请求。比照 resetWarmState 补清。
+      if (shapeWarmTimer) { clearTimeout(shapeWarmTimer); shapeWarmTimer = null; }
+      pendingShapeWarms.clear();
+      shapeWarmFirstQueuedAt = 0;
       if (timer) clearInterval(timer);
       timer = null;
     },

@@ -1,6 +1,7 @@
 // setu Pixiv 搜索基础设施（从 setu.js 提取）：搜索缓存、429 重试、多实例轮换、标签补全、候选取图。
 // 依赖：config.js（常量）、safe-fetch.js、downloader.js（fetchWithProxyFallback, sleep）、filters.js（过滤函数）
 import { safeFetch, safeFetchBinary } from '../../src/safe-fetch.js';
+import { withinWindow } from '../../src/elapsed.js';
 import { fetchWithProxyFallback, sleep } from './downloader.js';
 import {
   buildSearchWord, isMultiPersonIllust, isMaleCharacterIllust, isHorrorIllust,
@@ -9,7 +10,7 @@ import {
 import {
   PIXIV_HEADERS, PIXIV_SEARCH_MAX_BYTES, SEARCH_CACHE_TTL_MS, SEARCH_CACHE_MAX,
   AUTOCOMPLETE_CACHE_MAX, BOORU_SEARCH_CACHE_TTL, BOORU_SEARCH_CACHE_MAX,
-  BOORU_TAG_SAMPLE_SIZE, EXTRA_SEARCH_TAGS, PIXIV_PAGE_SIZE
+  BOORU_TAG_SAMPLE_SIZE, EXTRA_SEARCH_TAGS, PIXIV_PAGE_SIZE, PXVE_DEFAULT_BASE
 } from './config.js';
 
 // ── Pixiv 工具函数 ──────────────────────────────────────────────────────
@@ -27,7 +28,8 @@ export function pixivImageUrl(illust) {
 
 /** 从 cfg 读 PXVE 基础配置（baseUrl / timeoutMs / proxyUrl），带默认值。 */
 export function pixivCfg(booru) {
-  const base = String(booru?.baseUrl || 'https://api.cocomi.eu.org/api/pixiv').trim().replace(/\/+$/, '');
+  // 2026-11-24 修：默认 baseUrl 抽到 config.js 的 PXVE_DEFAULT_BASE（与下载侧 pxveOrigin 同源）
+  const base = String(booru?.baseUrl || PXVE_DEFAULT_BASE).trim().replace(/\/+$/, '');
   const timeoutMs = Number(booru?.timeoutMs) > 0 ? Number(booru.timeoutMs) : 25000;
   const proxyUrl = String(booru?.proxyUrl || '').trim() || undefined;
   return { base, timeoutMs, proxyUrl };
@@ -46,7 +48,8 @@ function searchCacheCleanup() {
   if (SEARCH_CACHE.size < SEARCH_CACHE_MAX) return;
   const now = Date.now();
   for (const [k, v] of SEARCH_CACHE) {
-    if (v.expiresAt <= now) SEARCH_CACHE.delete(k);
+    // 2026-11-27：未来 at 按已过期处理，缓存不会永久占着。
+    if (!withinWindow(v.at, SEARCH_CACHE_TTL_MS, now)) SEARCH_CACHE.delete(k);
   }
 }
 
@@ -63,12 +66,26 @@ export async function fetchPixivSearch(cfg, word, page, order) {
   }
   const cacheKey = `${word}|${page}|${order || 'default'}`;
   const cached = SEARCH_CACHE.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached.data;
+  // 2026-11-27：改用 withinWindow；时钟回拨后未来 at 不再让搜索缓存永不过期。
+  if (cached && withinWindow(cached.at, SEARCH_CACHE_TTL_MS)) return cached.data;
 
   console.log(`[setu] fetchPixivSearch 开始: word=${word} page=${page} order=${order} instances=${instances.length} proxyUrl=${proxyUrl}`);
   const backoffs = [5000, 15000, 30000];
+  // 2026-11-24 修（P2）：搜索预算 45s，跨实例/跨轮共享 —— 护栏 120s 由搜索与下载共享，
+  //   原先 3 轮 × N 实例 × 25s 超时最坏拖满护栏，模型收到"工具执行超时"，后台继续
+  //   跑完并把迟到结果发出去（孤儿消息），还会加重限速端点压力。
+  // 2026-11-25 修（历轮暂缓项复核）：45s 是上限，但整条关键词路径另有 100s 总预算，
+  //   从 setu.js 的搜索起点起算。有 cfg._setuDeadline 时额外加判据（取较早者），
+  //   搜索耗尽预算后下载侧会立刻放弃，不再出现 45+45+60≈160s 超护栏。
+  //   保留下面的原 45s 表达式作为默认预算，不改既有契约。
+  const deadline = Date.now() + 45000;
+  const sharedDeadline = Number(cfg._setuDeadline) > 0 ? Number(cfg._setuDeadline) : 0;
+  const outOfBudget = (extraMs = 0) => Date.now() + extraMs >= deadline
+    || (sharedDeadline > 0 && Date.now() + extraMs >= sharedDeadline);
   for (let attempt = 0; attempt < backoffs.length; attempt++) {
+    if (outOfBudget()) break;
     for (const instBase of instances) {
+      if (outOfBudget()) break;
       try {
         const u = new URL(`${instBase}/search`);
         u.searchParams.set('word', word);
@@ -84,7 +101,7 @@ export async function fetchPixivSearch(cfg, word, page, order) {
         console.log(`[setu] fetchPixivSearch 响应: ${bin.buffer.length} bytes`);
         const data = JSON.parse(bin.buffer.toString('utf8'));
         searchCacheCleanup();
-        SEARCH_CACHE.set(cacheKey, { data, expiresAt: Date.now() + SEARCH_CACHE_TTL_MS });
+        SEARCH_CACHE.set(cacheKey, { data, at: Date.now() });
         return data;
       } catch (error) {
         const msg = String(error?.message ?? error);
@@ -94,7 +111,7 @@ export async function fetchPixivSearch(cfg, word, page, order) {
         if (!/429|403|500|502|503|timeout|timed out|超时|ECONN|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|fetch failed|socket hang up|非 JSON|Unterminated|Unexpected/i.test(msg)) throw error;
       }
     }
-    if (attempt < backoffs.length - 1) {
+    if (attempt < backoffs.length - 1 && !outOfBudget(backoffs[attempt])) {
       console.warn(`[setu] PXVE ${instances.length} 个实例全部失败（限速/网络），${backoffs[attempt]/1000}s 后重试 (${attempt+1}/${backoffs.length})`);
       await sleep(backoffs[attempt]);
     }
@@ -378,7 +395,7 @@ function booruSearchCacheCleanup() {
   if (searchCache.size < BOORU_SEARCH_CACHE_MAX) return;
   const now = Date.now();
   for (const [key, val] of searchCache) {
-    if (now - val.ts >= BOORU_SEARCH_CACHE_TTL) searchCache.delete(key);
+    if (!withinWindow(val.ts, BOORU_SEARCH_CACHE_TTL, now)) searchCache.delete(key);
   }
 }
 
@@ -404,7 +421,7 @@ export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, fe
 
   const cacheKey0 = `${tags}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}`;
   const cached0 = searchCache.get(cacheKey0);
-  if (cached0 && Date.now() - cached0.ts < BOORU_SEARCH_CACHE_TTL) {
+  if (cached0 && withinWindow(cached0.ts, BOORU_SEARCH_CACHE_TTL)) {
     const fresh0 = cached0.urls.filter((u) => !source.isRecent(u));
     if (fresh0.length >= need) return fresh0;
     if (fresh0.length > 0) {
@@ -429,7 +446,7 @@ export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, fe
   }
 
   let collected = [];
-  if (!cached0 || Date.now() - cached0.ts >= BOORU_SEARCH_CACHE_TTL) {
+  if (!cached0 || !withinWindow(cached0.ts, BOORU_SEARCH_CACHE_TTL)) {
     collected = await searchWithWord(tags);
     if (collected.length > 0) {
       booruSearchCacheCleanup();
@@ -444,7 +461,7 @@ export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, fe
     const word = randomSearchWord(tags, usedTags);
     const cacheKey = `${word}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}`;
     const cached = searchCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < BOORU_SEARCH_CACHE_TTL) {
+    if (cached && withinWindow(cached.ts, BOORU_SEARCH_CACHE_TTL)) {
       const fresh = cached.urls.filter((u) => !source.isRecent(u));
       if (fresh.length > 0) {
         console.log(`[setu] 「${tags}」去重耗尽（已有${collected.length}条），附加标签「${word}」缓存命中 ${fresh.length} 条新鲜 URL`);

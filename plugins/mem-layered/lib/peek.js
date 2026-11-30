@@ -92,6 +92,11 @@ export class Peek {
       if (!m) continue;
       const chatKey = `${m[1]}:${m[2]}`;
       if (chatKey === currentChatKey) continue;
+      // ⚠️ 2026-11-23 修（P1 隐私）：私聊只有在白名单里**显式列出**时才旁听。
+      //   旧逻辑 allow 为空时把 group_*/private_* 全收进来，默认配置下等于
+      //   “把同一账号下所有 1:1 私聊的尾句/说话人搬进群提示词”。
+      //   群聊保持原语义：allow 为空 = 所有群；填了 allow = 只旁听列出的会话。
+      if (m[1] === 'private' && !allow.has(chatKey)) continue;
       if (allow.size && !allow.has(chatKey)) continue;
       out.push({ chatKey, label: m[1] === 'group' ? `群${m[2]}` : `私聊${m[2]}` });
     }

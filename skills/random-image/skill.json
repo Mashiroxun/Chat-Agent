@@ -1,7 +1,7 @@
 {
   "id": "random-image",
   "name": "二次元随机图片",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "media",
   "description": "从随机图片接口或 Pixiv 社区代理获取经过安全过滤的二次元图片。",

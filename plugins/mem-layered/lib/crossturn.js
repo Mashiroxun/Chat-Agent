@@ -17,6 +17,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, readJson, writeJson, removeFile, safeName, num } from './util.js';
 
+/**
+ * 2026-11-25 修（P2）：时钟回拨安全的时间差（与 src/elapsed.js 同口径）。
+ * 裸 `now - at` 在 at 来自未来（NTP 回拨 / 备份恢复 / 另一台时间超前的机器）时
+ * 得负数，而 `负数 < TTL` 恒真 → 旧档案永不过期、sweep 永远删不掉。
+ * 未来时间戳一律视为"已过期"返回 Infinity（调用方 `< TTL` 判 false）。
+ */
+function elapsedSafe(at, now) {
+  const t = Number(at), n = Number(now);
+  const d = n - t;
+  return Number.isFinite(t) && Number.isFinite(n) && Number.isFinite(d) && d >= 0 ? d : Infinity;
+}
+
 /** 单个会话最多留几条"刚发过"。 */
 const MAX_SENT = 3;
 /** sweep 单次最多检查多少个文件，别让清理自己变成慢操作。 */
@@ -58,7 +70,9 @@ export class CrossTurn {
       .map((x) => (typeof x === 'string' ? x : x?.text))
       .map((t) => String(t || '').replace(/\s+/g, ' ').trim())
       .filter(Boolean)
-      .slice(0, MAX_SENT)
+      // 2026-11-28：session.sent 是累计列表，取**最后** 3 条（最近说的），
+      // 旧实现 slice(0,3) 拿的是这一轮最早发的，跨轮提示里会复读旧的。
+      .slice(-MAX_SENT)
       .map((t) => t.slice(0, 60));
 
     const body = String(draft || '').replace(/\s+/g, ' ').trim().slice(0, maxChars);
@@ -94,7 +108,7 @@ export class CrossTurn {
     if (!key) return null;
     const raw = readJson(this.#file(key), null);
     if (!raw || typeof raw !== 'object') return null;
-    if (Date.now() - (Number(raw.at) || 0) > this.#ttlMs()) return null;
+    if (elapsedSafe(raw.at, Date.now()) > this.#ttlMs()) return null;
     return raw;
   }
 
@@ -107,12 +121,14 @@ export class CrossTurn {
     const w = this.load(chatKey);
     if (!w) return '';
     const bits = [];
-    if (w.sent?.length) bits.push(`刚发过「${String(w.sent[0]).slice(0, 24)}」`);
+    if (w.sent?.length) bits.push(`刚发过「${String(w.sent[w.sent.length - 1]).slice(0, 24)}」`);
     if (w.draft) bits.push(`上一轮想说的是「${String(w.draft).slice(0, 36)}」`);
     if (w.recalled?.length) bits.push(`上一轮提过「${String(w.recalled[0]).slice(0, 24)}」`);
     if (w.unfinished) bits.push('上一轮没说完');
     if (!bits.length) return '';
-    return `【跨轮】${bits.join('；')}。（接着聊，别复读同一句）`;
+    // 2026-11-27（报告 X1「去祈使化」）：这里只递中性事实，不写“别复读”这种命令词。
+    // 真不真复读由角色自己判断；命令词会把她顶成被规则牵着走的客服。
+    return `【跨轮】${bits.join('；')}。`;
   }
 
   clear(chatKey) {
@@ -128,14 +144,15 @@ export class CrossTurn {
    */
   sweep() {
     // 口径与 load() 完全一致：过了 TTL 就是"已经不算数了"，没有留着的理由。
-    const cutoff = Date.now() - this.#ttlMs();
+    const now = Date.now();
+    const ttl = this.#ttlMs();
     let removed = 0;
     const files = this.#list();
     for (const f of files.slice(0, SWEEP_SCAN_MAX)) {
       const p = path.join(this.dir, f);
       const raw = readJson(p, null);
-      const at = Number(raw?.at) || 0;
-      if (!at || at < cutoff) {
+      // 时钟回拨安全：未来时间戳 elapsedSafe 返回 Infinity > ttl → 判为过期文件删掉
+      if (!raw || elapsedSafe(raw.at, now) > ttl) {
         if (removeFile(p)) removed += 1;
       }
     }
@@ -149,7 +166,7 @@ export class CrossTurn {
     let alive = 0;
     for (const f of files) {
       const raw = readJson(path.join(this.dir, f), null);
-      if (raw && now - (Number(raw.at) || 0) <= ttl) alive += 1;
+      if (raw && elapsedSafe(raw.at, now) <= ttl) alive += 1;
     }
     return { files: files.length, alive };
   }

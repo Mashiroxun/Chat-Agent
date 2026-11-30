@@ -80,10 +80,44 @@ function normalizeOpts(opts) {
   return sorted;
 }
 
+// 大文件指纹阈值：超过它的文件不再整份 readFileSync 进内存（视频壁纸动辄几百 MB，
+// 整份读取会造成明显的内存峰值与主线程卡顿）。改为 size + 首尾各 1MB 采样。
+const FINGERPRINT_FULL_MAX = 16 * 1024 * 1024;
+const FINGERPRINT_SAMPLE = 1024 * 1024;
+
+function md5OfSamples(file, size) {
+  const chunk = Math.min(FINGERPRINT_SAMPLE, size);
+  const offsets = [0];
+  // 中间再取一段：只有首尾时，中段内容变化仍会命中旧缓存（大视频被替换/剪辑）。
+  const mid = Math.floor((size - chunk) / 2);
+  if (size > chunk * 2 && mid > 0) offsets.push(mid);
+  if (size > chunk) offsets.push(size - chunk);
+  const buf = Buffer.alloc(chunk);
+  const hash = crypto.createHash('md5');
+  let fd;
+  try { fd = fs.openSync(file, 'r'); } catch { return ''; }
+  try {
+    for (const off of offsets) {
+      const n = fs.readSync(fd, buf, 0, chunk, off);
+      hash.update(buf.subarray(0, n));
+    }
+    return hash.digest('hex');
+  } finally {
+    try { fs.closeSync(fd); } catch { /* ignore */ }
+  }
+}
+
 function fingerprint(p) {
   let stat;
   try { stat = fs.statSync(p); } catch { return `missing:${p}`; }
   if (stat.isFile()) {
+    // 2026-11-25 修（P2）：大视频壁纸不再整份读进内存（原实现 readFileSync 全文件，
+    //   几百 MB 的壁纸会造成内存峰值/主线程卡顿）。阈值以上用 size + 首尾采样，
+    //   与目录路径对 >16MB 子文件的处理口径一致。
+    if (stat.size > FINGERPRINT_FULL_MAX) {
+      const sample = md5OfSamples(p, stat.size);
+      return sample ? `file:${stat.size}:${sample}` : `missing:${p}`;
+    }
     return `file:${stat.size}:${crypto.createHash('md5').update(fs.readFileSync(p)).digest('hex')}`;
   }
   if (stat.isDirectory()) {
@@ -236,13 +270,12 @@ export function startImport(entry, weExe, dataDir, opts = {}) {
           await new Promise((r) => setTimeout(r, 3000));
           const rawPath = path.join(path.dirname(loopPath), `raw-${Date.now()}.mp4`);
           fs.mkdirSync(path.dirname(rawPath), { recursive: true });
-          try {
-            set('recording', `${o.duration}s @ ${o.fps}fps（窗口已置顶，别抢它前台）`);
-            await recordSceneWindow(handle, rawPath, { duration: o.duration, fps: o.fps, outWidth: o.width, outHeight: o.height }, ff.path);
-          } finally {
-            set('closing', '关渲染窗');
-            await closeSceneWindow(handle, weExe).catch(() => undefined);
-          }
+          // 2026-11-25 修（剩余 P3）：原此处内层 finally 与下方外层 finally 都会调
+          //   closeSceneWindow，成功路径上关窗两次；closeSceneWindow 是按固定标题
+          //   （QQAgent_WE_Render）发 closeWallpaper，若存在上次崩溃遗留的同名窗口，
+          //   第二次有误关风险。统一交给外层 finally 关一次即可。
+          set('recording', `${o.duration}s @ ${o.fps}fps（窗口已置顶，别抢它前台）`);
+          await recordSceneWindow(handle, rawPath, { duration: o.duration, fps: o.fps, outWidth: o.width, outHeight: o.height }, ff.path);
           raw = rawPath;
           set('processing', `无缝循环 ${o.fadeSec}s`);
           const tmp = `${loopPath}.tmp.mp4`;
@@ -254,7 +287,8 @@ export function startImport(entry, weExe, dataDir, opts = {}) {
           fs.renameSync(tmp, loopPath);
           fs.rmSync(rawPath, { force: true });
         } finally {
-          // 上面任何一步抛了，也要保证渲染窗不残留
+          // 上面任何一步抛了，也要保证渲染窗不残留（2026-11-25 修：唯一的关窗点）
+          set('closing', '关渲染窗');
           await closeSceneWindow(handle, weExe).catch(() => undefined);
         }
       }

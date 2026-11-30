@@ -1,10 +1,10 @@
-// 路由域：市场与人设：模块市场、人设市场、共享黑名单
+﻿// 路由域：市场与人设：模块市场、人设市场、共享黑名单
 //
 // 本文件由 src/routes.js 拆分而来（2026-11-04，R164）。**handler 代码逐字节原样搬运**，
 // 只换了所在文件与函数外壳 —— 拆分的目的只是把 5248 行的单一函数按域切开，
 // 不改任何一条路由的行为。新增路由请按域放进对应文件，不要再往 routes.js 里堆。
 import { skillRuntimeContext } from './_shared.js';
-import { getConfig, updateConfig } from '../config.js';
+import { getConfig, updateConfig, getConfigWriteBlock, getLastConfigPersist } from '../config.js';
 import { logger } from '../logger.js';
 import { skillManager } from '../skills/manager.js';
 import { getGlobalBlocklist, updateGlobalBlocklist } from '../community.js';
@@ -15,6 +15,20 @@ import {
 } from '../market.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
+
+// 2026-11-29（SILENT-3 BUG-2）：写配置后如实回报是否落盘 —— 磁盘满/本次启动读不到
+// 原配置时 updateConfig 只改内存，旧实现照样回 ok:true，用户重启后设置还原。
+function savedFlag() {
+  const blocked = getConfigWriteBlock();
+  const persist = getLastConfigPersist();
+  const saveFailed = !blocked && persist && persist.ok === false;
+  return {
+    saved: !blocked && !saveFailed,
+    ...(blocked || saveFailed ? {
+      warning: `设置已生效但没能写入磁盘（${blocked ? (blocked.code || '读取原配置失败') : (persist.reason || '磁盘写入失败')}），重启后可能还原`
+    } : {})
+  };
+}
 
 export function marketRoutes(deps, shared) {
   const {
@@ -60,7 +74,11 @@ export function marketRoutes(deps, shared) {
       handler: async ({ res, json, match }) => {
         // 参数非法用 400，别用 502：502 是"上游失败"的语义，正文却写着"人设 id 非法"，
         // 前端按状态码分流时会把它当成市场不可用（体检 F4）。
-        const pid = decodeURIComponent(match[1]);
+        // 2026-11-17 修（H16）：畸形百分号编码（%ZZ / 截断 UTF-8）会让
+        // decodeURIComponent 抛 URIError → 冒泡成 500 而非参数错误的 400。
+        let pid;
+        try { pid = decodeURIComponent(match[1]); }
+        catch { return json(res, 400, { ok: false, error: '人设 id 编码非法' }); }
         if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(String(pid).trim())) {
           return json(res, 400, { ok: false, error: '人设 id 非法' });
         }
@@ -105,15 +123,19 @@ export function marketRoutes(deps, shared) {
             patch.persona = { ...(getConfig().persona || {}), roleText: item.prompt };
           }
           updateConfig(patch);
+          try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
           return json(res, 200, {
             ok: true,
+            ...savedFlag(),
             id,
             index: at >= 0 ? at : list.length - 1,
             appliedNow: !!applyNow,
             promptLength: item.prompt.length
           });
         } catch (error) {
-          return json(res, 502, { ok: false, error: String(error?.message ?? error) });
+          // 2026-11-18 修（P2）：这里抛的是"人设 id 非法/不存在"这类参数错误
+          // （与 :59-78 的口径一致），不是市场不可用 —— 回 400。
+          return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
       }
     },
@@ -166,14 +188,16 @@ export function marketRoutes(deps, shared) {
             patch.persona.customRules = customRules || '';
           }
           updateConfig(patch);
-          return json(res, 200, { ok: true, id: editId, appliedNow: !!patch.persona });
+          try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
+          return json(res, 200, { ok: true, ...savedFlag(), id: editId, appliedNow: !!patch.persona });
         }
 
         const entry = { name, text };
         if (customRules) entry.customRules = customRules;
         const next = [...(getConfig().customPersonas || []), entry];
         updateConfig({ customPersonas: next });
-        return json(res, 200, { ok: true, templates: next });
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
+        return json(res, 200, { ok: true, ...savedFlag(), templates: next });
       }
     },
     {
@@ -193,10 +217,11 @@ export function marketRoutes(deps, shared) {
         if (removed && String(removed.text ?? '')
           && String(removed.text) === String(getConfig().persona?.roleText ?? '')) {
           const { PERSONAS } = await import('../personas.js');
-          patch.persona = { ...(getConfig().persona || {}), roleText: PERSONAS.xiaojingyu?.text || '' };
+          patch.persona = { ...(getConfig().persona || {}), roleText: PERSONAS.xiaojingyu?.text || '', customRules: '' };
         }
         updateConfig(patch);
-        return json(res, 200, { ok: true, resetPersona: !!patch.persona });
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
+        return json(res, 200, { ok: true, ...savedFlag(), resetPersona: !!patch.persona });
       }
     },
     {
@@ -396,7 +421,7 @@ export function marketRoutes(deps, shared) {
         try { gate = skillManager.getCapabilityProviders('forge.gate', ctx)[0]?.fn({ draftId: out.draftId }) || null; }
         catch (error) { gate = { ok: false, error: String(error?.message ?? error) }; }
 
-        log('info', `[market] 口令 ${code} 已导入锻造台暂存区（草稿 ${out.draftId}，`
+        logger.info('routes', `[market] 口令 ${code} 已导入锻造台暂存区（草稿 ${out.draftId}，`
           + `${gate?.ok ? '闸门通过' : `闸门阻断 ${gate?.blocking ?? '?'} 项`}），等待人工确认`);
 
         return json(res, 200, {

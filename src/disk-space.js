@@ -38,7 +38,11 @@ export function dataDirFreeBytes() {
       probe = parent;
     }
     const st = fs.statfsSync(probe || path.parse(DATA_DIR).root);
-    free = Number(st.bavail) * Number(st.bsize);
+    // 2026-11-17 修（H11）：POSIX 里 bavail 的单位是 f_frsize（文件系统的
+    // fragment size），不是 f_bsize（最优块大小）。两者在 NTFS/ext4 上恰好相等，
+    // 但网络 FS / 特殊 ZFS 卷上不等，用 bsize 会把剩余空间系统性算错 → 水位误判。
+    // Node 的 statfsSync 暴露 frsize；缺省回退 bsize 保持兼容。
+    free = Number(st.bavail) * Number(st.frsize || st.bsize);
   } catch { /* 取不到就当作未知，由调用方按"不拦"处理 */ }
   cache = { at: now, free };
   return free;

@@ -653,7 +653,10 @@
     var hint = $('ov-save-hint');
     var note = String($('ov-note').value || '').trim();
     var tags = String($('ov-tags').value || '')
-      .split(/[,，\s]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+      // 2026-11-25 修（P2）：与 lib/manager.js 收藏路径同口径，补上顿号/分号 ——
+      // 用户填「无语、翻白眼」这种中文最常用分隔符时，旧实现会把整串当成一个
+      // 标签，搜索/匹配失效，且同一段文本在面板与聊天两条路径行为不一致。
+      .split(/[,，、;；\s]+/).map(function (s) { return s.trim(); }).filter(Boolean);
     var usage = String($('ov-usage').value || '').trim();
     btn.disabled = true;
     hint.textContent = '保存中…';

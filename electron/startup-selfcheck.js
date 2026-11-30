@@ -12,13 +12,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 // 半覆盖 / 截断最常出现在这批「被 main.js 直接 import」的核心模块上。
-const CRITICAL_LOCAL_FILES = [
+// 2026-11-19：把两次真实事故的文件也列进来 —— 它们不一定在主进程静态 import 图里
+// （src/data-dir.js 只被 headless 的 server.js 引用），一旦被 `--exclude=data-*`
+// 误删，旧判据全绿、启动后才炸。undici 的那个则直接在主进程启动链上。
+export const CRITICAL_LOCAL_FILES = [
   'electron/main.js',
   'electron/boot-state.js',
   'electron/render-policy.js',
   'electron/dialog-safe.js',
   'src/self-update.js',
   'src/profile.js',
+  'src/data-dir.js',
+  'node_modules/undici/lib/web/fetch/data-url.js',
 ];
 
 /**
@@ -70,7 +75,18 @@ export function runStartupSelfCheck(appDir) {
     }
   }
 
-  // 3) 关键本地文件存在且非空（被覆盖截断成 0 字节的常见特征）
+  // 3) 覆盖安装残留：resources/app.asar 会**优先于** resources/app 被 Electron 加载。
+  //    旧版/第三方包如果留下 app.asar，用户把新 zip 覆盖进旧目录后，双击跑的还是旧代码
+  //    （asar 损坏时甚至直接起不来）。覆盖安装最常见、也最隐蔽的一种失败。
+  const asarPath = path.join(appDir, '..', 'app.asar');
+  if (exists(asarPath)) {
+    problems.push({
+      type: 'asar',
+      detail: '检测到 resources/app.asar：Electron 会优先加载它，导致新解压的 resources/app 被忽略。请删除 app.asar 后用完整包重新解压。',
+    });
+  }
+
+  // 4) 关键本地文件存在且非空（被覆盖截断成 0 字节的常见特征）
   for (const rel of CRITICAL_LOCAL_FILES) {
     const fp = path.join(appDir, rel);
     if (!exists(fp)) {

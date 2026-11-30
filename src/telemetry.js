@@ -1,6 +1,6 @@
 // 匿名用量遥测：周期性把"调用次数 + token 用量"快照发到 kondius.cn，供官网做总览统计。
 //
-// 隐私红线：payload 只有 随机 installId + 版本号 + 四个计数器。
+// 隐私红线：payload 只有 随机 installId + 版本号 + 四个计数器 + 匿名工具名计数。
 //   不含 QQ 号、群号、昵称、聊天内容、机器信息、IP（IP 只在服务器内存里做限流，不落库）。
 // 去重原理：服务器按 installId 覆盖式 upsert —— 同一客户端无论发多少次都只算一份，
 //   彻底避免"一个用户的客户端发送多份"。覆盖安装/重装系统后 data 目录还在 → installId 不变。
@@ -17,6 +17,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR, ROOT, getConfig } from './config.js';
+import { atomicWriteJson } from './atomic-write.js';
+import { logger } from './logger.js';
+
+// 2026-11-29 修（NUM-1-2）：计数一律用安全整数钳制，不用 `Number(n) | 0`。
+// 按位或会把数值强制转 int32：4294967297→1、[2^31,2^32)→负数被丢弃，
+// 让匿名统计严重失真。这里夹到 [0, MAX_SAFE_INTEGER]，非数/NaN 归零。
+export function safeCount(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(Math.floor(n), Number.MAX_SAFE_INTEGER);
+}
 
 const REPORT_URL = 'https://kondius.cn/qq-agent/api/telemetry';
 const INTERVAL_MS = 6 * 3600 * 1000;   // 之后每 6 小时一次
@@ -28,12 +39,24 @@ const TOTALS_FILE = path.join(DATA_DIR, 'telemetry-totals.json');
 const SESSIONS_DIR = path.join(DATA_DIR, 'sessions');
 const LAST_FILE = path.join(DATA_DIR, 'telemetry-last.json');
 
-/** 一个会话里的 LLM 调用次数（与用量页同口径：带 token 用量的 raw 条目数）。 */
+/**
+ * 一个会话里的 LLM 调用次数（与用量页同口径：带 token 用量的 raw 条目数）。
+ * 2026-11-25 修（P2）：旧实现只认 OpenAI 的 prompt_tokens/completion_tokens，
+ * 漏掉 Anthropic / Responses 的 input_tokens/output_tokens 和 Gemini 的
+ * usageMetadata.promptTokenCount —— 用量页 rawUsageOf 早已嗅探四种协议，
+ * 这里自称"同口径"却只数出 OpenAI，重建路径上混合协议的 calls 少算。
+ */
 function countLlmCalls(s) {
   let n = 0;
   for (const m of (s?.messages || [])) {
-    const ru = m?.raw?.usage || {};
-    if ((Number(ru.prompt_tokens) || 0) + (Number(ru.completion_tokens) || 0) > 0) n += 1;
+    const raw = m?.raw;
+    if (!raw || typeof raw !== 'object') continue;
+    const u = (raw.usage && typeof raw.usage === 'object') ? raw.usage : {};
+    const g = (raw.usageMetadata && typeof raw.usageMetadata === 'object') ? raw.usageMetadata : {};
+    const prompt = (Number(u.prompt_tokens) || 0) || (Number(u.input_tokens) || 0) || (Number(g.promptTokenCount) || 0);
+    const completion = (Number(u.completion_tokens) || 0) || (Number(u.output_tokens) || 0)
+      || (Number(g.candidatesTokenCount) || 0) + (Number(g.thoughtsTokenCount) || 0);
+    if (prompt + completion > 0) n += 1;
   }
   return n;
 }
@@ -45,12 +68,7 @@ function countLlmCalls(s) {
  * 状态文件本身不是关键数据：写失败绝不能反过来影响上报主流程。
  */
 function writeLast(state) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${LAST_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ at: new Date().toISOString(), ...state }), 'utf8');
-    fs.renameSync(tmp, LAST_FILE);
-  } catch { /* 状态落盘失败不影响使用 */ }
+  atomicWriteJson(LAST_FILE, { at: new Date().toISOString(), ...state });
 }
 
 /** 读取最近一次上报结果；文件不存在/损坏时返回 null。 */
@@ -73,11 +91,11 @@ function loadTotals() {
   // "2277 个文件 / 178MB 要 25 秒"。而 loadTotals() 是在 report() 的 setTimeout
   // 回调里跑的，也就是**同步阻塞主线程 20+ 秒**，期间界面完全无响应。
   //
-  // session-index-cache.json（v2）里已经包含每条会话的 usage 与 toolCalls 摘要 ——
+  // session-index-cache.json（v3）里已经包含每条会话的 usage 与 toolCallCounts 摘要 ——
   // 这正是为此准备的，不需要读全文。它不可用时（老版本缓存 / 损坏）才回退到全量重扫。
   const fromIndex = loadTotalsFromIndex();
   if (fromIndex) {
-    try { fs.writeFileSync(TOTALS_FILE, JSON.stringify(fromIndex), 'utf8'); } catch { /* 下次再试 */ }
+    atomicWriteJson(TOTALS_FILE, fromIndex);
     return fromIndex;
   }
 
@@ -97,7 +115,7 @@ function loadTotals() {
     }
   } catch { /* 目录都没有 */ }
   if (!t.calls) return null;
-  try { fs.writeFileSync(TOTALS_FILE, JSON.stringify(t), 'utf8'); } catch { /* 下次再试 */ }
+  atomicWriteJson(TOTALS_FILE, t);
   return t;
 }
 
@@ -112,9 +130,9 @@ function loadTotalsFromIndex() {
   try {
     idx = JSON.parse(fs.readFileSync(path.join(DATA_DIR, 'session-index-cache.json'), 'utf8'));
   } catch { return null; }
-  // 版本必须是 2：v1 的摘要里没有 toolCalls，用它会漏统计。
-  // 也不能是 3+：将来摘要结构变了，这里的算法需要同步更新，宁可回退重扫。
-  if (idx?.version !== 2 || !Array.isArray(idx.entries) || !idx.entries.length) return null;
+  // v1 没有 toolCalls；v2 只有总数没有按工具名明细（会让 payload.tools 恒为空）；
+  // v3 起摘要带 toolCallCounts。3+ 结构若再变，这里必须同步更新，宁可回退重扫。
+  if (idx?.version !== 3 || !Array.isArray(idx.entries) || !idx.entries.length) return null;
   const t = { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, toolCounts: {} };
   for (const e of idx.entries) {
     const u = e?.usage || {};
@@ -122,10 +140,14 @@ function loadTotalsFromIndex() {
     t.promptTokens += Number(u.promptTokens) || 0;
     t.completionTokens += Number(u.completionTokens) || 0;
     t.totalTokens += Number(u.totalTokens) || 0;
-    // 索引只存了工具调用**次数**，没存名字明细 → 这一项无法从索引还原。
-    // 匿名遥测只上报 calls / prompt / completion / total 四个总数
-    // （见文件头声明的 payload），toolCounts 不在 payload 里，
-    // 所以缺它不影响上报口径，也就不该为此退回慢路径。
+    // v3 摘要带 toolCallCounts，快路径与全量重扫口径一致（payload 里有 tools）。
+    if (e?.toolCallCounts && typeof e.toolCallCounts === 'object' && !Array.isArray(e.toolCallCounts)) {
+      for (const [name, n] of Object.entries(e.toolCallCounts)) {
+        const key = String(name).slice(0, 40);
+        const count = safeCount(n);
+        if (key && count > 0) t.toolCounts[key] = (t.toolCounts[key] || 0) + count;
+      }
+    }
   }
   return t.calls ? t : null;
 }
@@ -140,7 +162,13 @@ function installId() {
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(ID_FILE, JSON.stringify({ installId: id, createdAt: Date.now() }), 'utf8');
-  } catch { /* 写失败就下次再试 */ }
+  } catch (error) {
+    // 2026-11-27 BUGHUNT-X1 BUG-1：写盘失败时如果照常返回新 UUID，每次调用
+    // 都会生成一个新 ID；服务端按 installId upsert → 同一次安装被算成多个实例。
+    // 写不进去就返回 null，让本次上报跳过（下次写成功再上报，ID 才稳定）。
+    logger.warn('telemetry', `安装 ID 落盘失败，本次跳过上报：${error?.message ?? error}`);
+    return null;
+  }
   return id;
 }
 
@@ -155,27 +183,31 @@ export async function report(log = () => {}) {
   // 显式 false 时不发任何请求。注意这里每次现读配置 —— 改设置立即生效，无需重启。
   if (getConfig().telemetry?.enabled === false) {
     writeLast({ ok: null, reason: 'disabled' });
-    return;
+    return false;
   }
   const totals = loadTotals();   // 没有用量（含重建后仍为空）就不报
   if (!totals || !Number(totals.calls)) {
     // 不发请求，但把「为什么没报」记下来：排障时能区分「还没用」和「网络不通」。
     writeLast({ ok: null, reason: 'no-usage' });
-    return;
+    return false;
   }
   // 工具调用明细：只留 [a-z0-9_] 形态的键、整数次数，最多 50 个键
   const toolCounts = {};
   for (const [k, v] of Object.entries(totals.toolCounts || {})) {
     const key = String(k).slice(0, 40);
-    const n = Math.max(0, Number(v) | 0);
+    const n = safeCount(v);
     if (/^[\w-]+$/.test(key) && n > 0 && Object.keys(toolCounts).length < 50) toolCounts[key] = n;
   }
+  // X1 BUG-1：installId 写盘失败返回 null 时跳过本次上报，避免每次生成新 ID
+  // 让服务端把同一次安装计成多个实例。
+  const id = installId();
+  if (!id) return false;
   try {
     const res = await fetch(REPORT_URL, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
-        installId: installId(),
+        installId: id,
         version: appVersion(),
         calls: Math.max(0, Number(totals.calls) || 0),
         inputTokens: Math.max(0, Number(totals.promptTokens) || 0),
@@ -191,10 +223,12 @@ export async function report(log = () => {}) {
     } else {
       writeLast({ ok: true });
     }
+    return true;   // 已经实际发起过请求（成功/失败都算，服务器会 upsert）
   } catch (e) {
     const msg = String(e?.message ?? e).slice(0, 200);
     log(`[遥测] 上报失败（不影响使用）: ${msg}`);
     writeLast({ ok: false, reason: 'network', error: msg });
+    return true;   // 网络失败也算用过这一次机会，6 小时循环负责再试
   }
 }
 
@@ -210,13 +244,40 @@ let firstUsageReported = false;
  * 还会把首发提前到 15 秒；不重启也不会因为反复失败拖慢主流程。
  * @returns {boolean} 是否真的触发了一次上报
  */
-export async function reportOnFirstUsage(log = () => {}) {
-  if (firstUsageReported) return false;
-  firstUsageReported = true;
+let firstUsageInFlight = null;
+
+export function reportOnFirstUsage(log = () => {}) {
+  if (firstUsageReported) return Promise.resolve(false);
+  // 在途首发直接复用同一个 Promise，避免"关→开"切换时重置标记却被 inFlight 拦掉。
+  if (firstUsageInFlight) return firstUsageInFlight;
   // 调用方是 void（不 await）的：这里必须自己兜住所有异常，
   // 否则一次意外的 reject 会变成 unhandledRejection 直接掀掉主进程。
-  try { await report(log); } catch { /* 上报失败绝不能影响会话结束 */ }
-  return true;
+  const p = (async () => {
+    // ⚠️ 不能在调用 report() 前无条件置位：遥测关闭时 report() 直接返回 false，
+    // 标记被消耗但数据没发。用户之后在设置里打开遥测，就只能等 6 小时定时器。
+    try {
+      const attempted = await report(log);
+      if (attempted) firstUsageReported = true;
+      return attempted;
+    } catch { return false; }
+  })();
+  firstUsageInFlight = p;
+  return p.finally(() => { if (firstUsageInFlight === p) firstUsageInFlight = null; });
+}
+
+/**
+ * 用户在设置里把遥测从关闭改为开启：立即补一次首报。
+ * 关闭期间产生的用量已经落盘，但 reportOnFirstUsage 的标记不能被消耗掉；
+ * 这里重置标记并当场触发，避免最长 6 小时的空窗。
+ */
+export async function onTelemetryEnabled(log = () => {}) {
+  if (firstUsageInFlight) {
+    const attempted = await firstUsageInFlight;
+    // 在途那次请求已经在开启后真正发出（服务器 upsert），无需再打一次。
+    if (attempted) return false;
+  }
+  firstUsageReported = false;
+  return reportOnFirstUsage(log);
 }
 
 let firstTimer = null;
@@ -228,6 +289,12 @@ export function firstReportDelayMs() {
 }
 
 export function startTelemetryLoop(log = console.log) {
+  // 2026-11-27 BUGHUNT-R1 BUG-1：幂等守卫。原实现重复调用会用新 firstTimer
+  // 覆盖旧引用，但旧 setTimeout 仍在队列；两个回调各建一个 setInterval，
+  // 单槽 loopTimer 只存最后一个 → stop 时泄漏一个永远清不掉的 6h 定时器。
+  // 当前生产路径每进程只 start 一次，但同进程二次 createApp / headless 串行
+  // 测试会踩到。加守卫后重复调用直接返回。
+  if (firstTimer || loopTimer) return;
   // 上次上报失败留下的状态 → 这次启动尽快补一次，别再等满 90 秒。
   const first = setTimeout(() => {
     report(log);

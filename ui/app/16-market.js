@@ -51,6 +51,14 @@ const marketState = {
 let forgeDrafts = [];
 let forgeDraftsLoaded = false;
 
+/* 安装中的条目（2026-11-19 修，第三轮 P2）：防重入原来全靠 btn.disabled，而
+   btn 是列表内临时节点 —— verify(20s)+install(120s) 在途时，一次搜索/换分类
+   就整表 innerHTML 重建，同一条目出现新的可点按钮 → 二次 installFromMarket
+   → 后端每调用新建一份草稿，重复下载 + 两份暂存草稿。模块级按 `${kind}:${id}`
+   记账，渲染时按它保留 disabled 态。 */
+const mkInstalling = new Set();
+const mkInstallKey = (kind, id) => `${kind}:${id}`;
+
 function marketDraftCode(item) {
   return String(item?.installCode || '').trim().toUpperCase();
 }
@@ -239,7 +247,9 @@ function renderMarketShell(kind) {
     <div class="mk-head">
       <div class="mk-title">
         <h2>${meta.label}市场</h2>
-        <span class="mk-sub" id="mk-sub-${kind}">${st.loaded ? `共 ${counts.all} 个` : '正在连接市场…'}</span>
+        <span class="mk-sub" id="mk-sub-${kind}">${st.loaded
+          ? `共 ${counts.all} 个`
+          : (st.all.length && st.error ? `刷新失败：${esc(st.error)}（下面是上次结果）` : '正在连接市场…')}</span>
       </div>
       <div class="mk-head-actions">
         <button class="mk-refresh" type="button" data-mk-refresh="${kind}" title="重新拉取市场列表">↻ 刷新</button>
@@ -309,14 +319,19 @@ function renderMarketList(kind) {
     return;
   }
   const list = marketVisible(st);
+  // 2026-11-23 修（P2）：刷新失败但仍有上次数据时，不能只把错误藏在
+  //   “列表为空”分支里 —— 页头会一直停在“正在连接市场…”。这里显式提示。
+  const staleBar = (st.error && st.all.length)
+    ? `<div class="mk-empty mk-err">刷新失败：${esc(st.error)}（下面是上次成功加载的结果）<br><button class="btn" type="button" data-mk-refresh="${kind}">重试</button></div>`
+    : '';
   if (!list.length) {
-    box.innerHTML = st.all.length
+    box.innerHTML = staleBar + (st.all.length
       ? '<div class="mk-empty">没有匹配的条目，换个关键词或分类试试。</div>'
-      : '<div class="mk-empty">市场里还没有上架的条目。</div>';
+      : '<div class="mk-empty">市场里还没有上架的条目。</div>');
     return;
   }
 
-  box.innerHTML = list.map((x) => {
+  box.innerHTML = staleBar + list.map((x) => {
     const approved = x.status === 'approved';
     // R102：拿到"装在哪一类"，才能让「管理」钮跳到对的管理页
     const installedKind = approved ? marketInstalledKind(x) : null;
@@ -350,7 +365,9 @@ function renderMarketList(kind) {
             : draft
               ? `<button class="mk-btn mk-btn-draft" type="button" data-mk-draft="${esc(draft.draftId)}" title="已下载到暂存区，还没确认安装 —— 点这里去确认（不会重新下载）">待确认</button>`
               : canInstall
-                ? `<button class="mk-btn mk-btn-install" type="button" data-mk-install="${esc(x.id)}">安装</button>`
+                ? (mkInstalling.has(mkInstallKey(kind, x.id))
+                  ? '<button class="mk-btn mk-btn-install" type="button" disabled title="这条正在安装中">安装中…</button>'
+                  : `<button class="mk-btn mk-btn-install" type="button" data-mk-install="${esc(x.id)}">安装</button>`)
                 : '<button class="mk-btn" type="button" disabled title="该条目尚未通过审核">不可用</button>'}
         </div>
       </article>`;
@@ -496,6 +513,23 @@ function bindMarketList(kind) {
 /* ══════════════════════════════════════════════════════════════
    加载
    ══════════════════════════════════════════════════════════════ */
+/* 把暂存区草稿对齐后重画列表（保住滚动位置）。
+   2026-11-20 复审（P2）：进市场页有两条路径 —— 首次加载走 loadMarket 的 finally，
+   已加载则走上面的早返回；两处都必须刷新，否则去锻造台删/确认草稿后回到市场，
+   卡片仍显示「待确认」。 */
+function syncMarketDrafts(kind) {
+  refreshForgeDrafts(true).then(() => {
+    try {
+      if (!marketState[kind].rendered) return;
+      // 重画会清 scrollTop（内容高度瞬间为 0）—— 用户正翻到一半时别弹回顶部
+      const listEl = document.querySelector('#mk-list-' + kind);
+      const keepTop = listEl ? listEl.scrollTop : 0;
+      renderMarketList(kind);
+      if (listEl) listEl.scrollTop = keepTop;
+    } catch { /* 重画失败不影响已显示内容 */ }
+  }).catch(() => {});
+}
+
 async function loadMarket(kind, { force = false } = {}) {
   const meta = MARKET_KINDS[kind];
   const st = marketState[kind];
@@ -505,6 +539,7 @@ async function loadMarket(kind, { force = false } = {}) {
   // 连同工具栏整块拆了重建，白付一次 DOM 构建 + 一次布局。
   if (st.loaded && !force) {
     if (!st.rendered) renderMarketShell(kind);
+    syncMarketDrafts(kind);
     return;
   }
 
@@ -547,9 +582,11 @@ async function loadMarket(kind, { force = false } = {}) {
     // 都能显示，而不是只有刚点完安装的那一瞬间。晚到就晚画一次 —— 只重画列表，
     // 不动外壳（外壳里有筛选/搜索的选中态，重建会闪）。
     if (st.loaded) {
-      refreshForgeDrafts().then(() => {
-        try { if (marketState[kind].rendered) renderMarketList(kind); } catch { /* 重画失败不影响已显示内容 */ }
-      }).catch(() => {});
+      // 2026-11-20 修（P2）：这里原来调无参 refreshForgeDrafts()，首次拉到后
+      // 整个进程生命周期都不再刷新 —— 用户去锻造台删掉/确认了草稿，回到市场
+      // 卡片仍显示「待确认」，点了只报「没能打开暂存区里的这个草稿」。
+      // 进市场页是低频动作，强制对齐一次。
+      syncMarketDrafts(kind);
     }
   }
 }
@@ -564,10 +601,17 @@ async function installFromMarket(kind, id, btn) {
   const code = String(item.installCode || '').trim().toUpperCase();
   if (!code) { marketToast('这个条目还没有安装口令（可能未过审）', 'warn'); return; }
 
+  // 2026-11-19 修（第三轮 P2）：模块级安装锁（见 mkInstalling 注释）——
+  // 列表重建后 DOM 节点的 disabled 拦不住第二次点击。
+  const lockKey = mkInstallKey(kind, id);
+  if (mkInstalling.has(lockKey)) return;
+  mkInstalling.add(lockKey);
+
   const name = item.name || id;
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = '安装中…';
+  let failed = false;
   try {
     // ① 校验口令（顺带拿到服务器判定的 type）
     //    2026-10-28：这两个请求原来都没传 timeoutMs —— 而上游一旦卡住（市场服务慢、
@@ -583,6 +627,12 @@ async function installFromMarket(kind, id, btn) {
       body: JSON.stringify({ code, entry: hit }),
       timeoutMs: 120000      // 要下载整包，慢一些
     });
+    // 2026-11-22 修（P2）：后端在包结构/清单被闸门拒绝时回的是 HTTP 200
+    //   `{ok:false, rejected, error}`（src/routes/market.js）。旧代码只判断
+    //   `r.pending`，于是失败也一路走到下面显示“已安装”——用户在模块页找不到东西。
+    if (r && r.ok === false) {
+      throw new Error(r.rejected ? `被安全闸拒绝：${r.error || '包不符合要求'}` : (r.error || '安装失败'));
+    }
     // ③ 2026-10-22：后端不再"下载即安装"。
     //    下载的包先进「扩展锻造台」暂存区 → 过五道闸门 → 等你人工确认才落盘。
     //    这里必须如实说"待确认"，不能再弹"已安装" —— 那正是黑盒感的来源。
@@ -607,6 +657,18 @@ async function installFromMarket(kind, id, btn) {
         // 记进缓存：这样重画列表（筛选/搜索）也不会把「待确认」态弄丢
         forgeDrafts = [{ draftId: r.draftId, originCode: code, originName: name, source: 'market' },
           ...forgeDrafts.filter((d) => d.draftId !== r.draftId)];
+      }
+      // 2026-11-25 修（P2）：verify(20s)+install(120s) 在途时若列表被搜索/换分类
+      // 重建，手里的 btn 已离线，上面几行改它无效；而 finally 只在 failed 时重画，
+      // 屏幕上的新按钮会停在 disabled 的「安装中…」。pending 成功路径同样补一次
+      // 重画（forgeDrafts 已记入草稿，重画后会显示「待确认」态），保住滚动位置。
+      if (!btn.isConnected) {
+        try {
+          const listEl = document.querySelector('#mk-list-' + kind);
+          const keepTop = listEl ? listEl.scrollTop : 0;
+          renderMarketList(kind);
+          if (listEl) listEl.scrollTop = keepTop;
+        } catch { /* 重画失败不影响已显示内容 */ }
       }
       // 直接跳到 harness → 自创扩展、打开这个草稿、开始适配（只写暂存区，落盘仍要人工确认）
       if (typeof forgeOpenAndAdapt === 'function') {
@@ -649,9 +711,24 @@ async function installFromMarket(kind, id, btn) {
     renderMarketList(kind);
     if (listEl) listEl.scrollTop = keepTop;
   } catch (e) {
+    failed = true;
     marketToast(`安装失败：${e?.message || e}`, 'err');
-    btn.disabled = false;
-    btn.textContent = old;
+    // 只有节点还在树上时才改它；列表被重建过就交给 finally 重画
+    if (btn.isConnected) { btn.disabled = false; btn.textContent = old; }
+  } finally {
+    mkInstalling.delete(lockKey);   // 锁必须与节点无关地释放（列表可能已重建多轮）
+    // ⚠️ 2026-11-20 修（P1）：verify(20s)+install(120s) 在途时，一次搜索/换分类
+    //    就会把列表整表重建，手里的 btn 变成离线节点 —— 失败时改它等于什么都没做，
+    //    而屏幕上的新节点仍按 mkInstalling 画成 disabled 的「安装中…」，点不动。
+    //    锁这时已经释放，补一次重画就能回到真实状态（保住滚动位置）。
+    if (failed && !btn.isConnected) {
+      try {
+        const listEl = document.querySelector('#mk-list-' + kind);
+        const keepTop = listEl ? listEl.scrollTop : 0;
+        renderMarketList(kind);
+        if (listEl) listEl.scrollTop = keepTop;
+      } catch { /* 重画失败不影响已显示内容 */ }
+    }
   }
 }
 

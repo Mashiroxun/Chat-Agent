@@ -4,16 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runStartupSelfCheck } from '../electron/startup-selfcheck.js';
-
-const CRITICAL = [
-  'electron/main.js',
-  'electron/boot-state.js',
-  'electron/render-policy.js',
-  'electron/dialog-safe.js',
-  'src/self-update.js',
-  'src/profile.js',
-];
+import { runStartupSelfCheck, CRITICAL_LOCAL_FILES as CRITICAL } from '../electron/startup-selfcheck.js';
 
 function makeAppDir(setup) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'selfcheck-'));
@@ -143,6 +134,32 @@ test('依赖声明了入口但入口文件缺失 → 报告 dep-entry', () => {
   assert.equal(r.ok, false);
   assert.ok(r.problems.some((p) => p.type === 'dep-entry' && p.detail.includes('js-yaml.mjs')));
   cleanup(dir);
+});
+
+test('缺 undici 的 data-url.js → 报告（它在主进程启动链上）', () => {
+  const dir = makeAppDir((d) => {
+    writePkg(d);
+    writeNodeModule(d, 'js-yaml');
+    for (const f of CRITICAL.filter((x) => !x.includes('data-url'))) writeFile(d, f);
+  });
+  const r = runStartupSelfCheck(dir);
+  assert.equal(r.ok, false);
+  assert.ok(r.problems.some((p) => p.type === 'file' && p.detail.includes('data-url')));
+  cleanup(dir);
+});
+
+test('resources/app.asar 残留 → 报告（会抢在 app 目录前加载）', () => {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'selfcheck-asar-'));
+  const appDir = path.join(parent, 'app');
+  fs.mkdirSync(appDir, { recursive: true });
+  writePkg(appDir);
+  writeNodeModule(appDir, 'js-yaml');
+  for (const f of CRITICAL) writeFile(appDir, f);
+  fs.writeFileSync(path.join(parent, 'app.asar'), 'not a real asar');
+  const r = runStartupSelfCheck(appDir);
+  assert.equal(r.ok, false);
+  assert.ok(r.problems.some((p) => p.type === 'asar'), '必须提示 app.asar 会覆盖新代码');
+  fs.rmSync(parent, { recursive: true, force: true });
 });
 
 test('依赖入口齐全、类型声明缺失 → 不误报', () => {

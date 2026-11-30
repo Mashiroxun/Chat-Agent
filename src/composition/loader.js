@@ -24,6 +24,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { listComponentKeys } from './factories.js';
+import { finiteOr } from '../util.js';
+
+/** 已知组件键（用于拒绝层清单里的拼写错误，见 loadComposition）。 */
+const KNOWN_COMPONENT_KEYS = listComponentKeys();
 
 const MAX_LAYERS = 64;
 const MAX_MANIFEST_BYTES = 64 * 1024;
@@ -120,6 +125,11 @@ const CAPABILITY_BY_MODULE = new Map([
   ['http', 'net.http'],
   ['node:https', 'net.http'],
   ['https', 'net.http'],
+  // ⚠️ 2026-11-18 修（P1-2）：createRequire 是**不经 import 拿模块**的唯一入口。
+  //   原表缺它，于是 `import { createRequire } from 'node:module'` + `require('child_process')`
+  //   能绕过整套能力声明（gate.js 的黑名单里 module 是有的，两张表本意同源却不同步）。
+  ['node:module', 'proc.require'],
+  ['module', 'proc.require'],
 ]);
 
 const FS_MODULES = new Set(['node:fs', 'fs', 'node:fs/promises', 'fs/promises']);
@@ -134,12 +144,26 @@ const FS_WRITE_HINT = /\b(writeFileSync|writeFile|appendFileSync|appendFile|unli
 export function scanCapabilities(source) {
   const found = new Set();
   const specs = [];
-  const collect = (re) => { for (const m of source.matchAll(re)) specs.push(m[1]); };
-  collect(/\bimport\s+(?:[^'"]*?\bfrom\s*)?['"]([^'"]+)['"]/g);   // import x from 'm'
-  collect(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g);              // await import('m')
-  collect(/\bexport\s+[^'"]*?\bfrom\s*['"]([^'"]+)['"]/g);        // export ... from 'm'
+  const collect = (re, group = 1) => { for (const m of source.matchAll(re)) specs.push(m[group]); };
+  // 2026-11-26 修（P2）：静态 import/export 原用 `\s+`（强制空白），但 ESM 合法
+  // 写法 `import{readFileSync}from'node:fs'` / `export{writeFileSync}from'node:fs'` 无空格，
+  // 实测绕过能力闸（needed 为空 → 未声明 fs.read 也放行）。与 plugin-loader.js 的
+  // DANGEROUS_MODULE_RE 同口径改为 `\s*`；动态 import / require 分支本就是 `\s*`。
+  // 2026-11-26 终审（P3）：说明符引号原来只认 ' 和 "，`import(`node:fs`)` 这种
+  // 反引号静态写法抽不到；现在统一接受三种引号，含 ${} 的模板串按“无法静态判定”
+  // fail-closed（见下方 code.dynamic-specifier）。
+  collect(/\bimport\s*(?:[^'"`]*?\bfrom\s*)?(['"`])([^'"`\r\n]+)\1/g, 2);   // import x from 'm'
+  collect(/\bimport\s*\(\s*(['"`])([^'"`\r\n]+)\1\s*\)/g, 2);              // await import('m')
+  collect(/\bexport\s*[^'"`]*?\bfrom\s*(['"`])([^'"`\r\n]+)\1/g, 2);        // export ... from 'm'
+  collect(/\brequire\s*\(\s*(['"`])([^'"`\r\n]+)\1\s*\)/g, 2);             // require('m') / createRequire 之后
 
   for (const spec of specs) {
+    // 拼不出静态目标（`import(`${x}`)`）或走包内映射/协议说明符（#alias、file:、data:）：
+    // 我们无法确定它最终加载什么，按“未知能力”拒绝，而不是当作没写 import。
+    if (spec.includes('${') || /^(?:#|file:|data:|blob:)/i.test(spec)) {
+      found.add('code.dynamic-specifier');
+      continue;
+    }
     const cap = CAPABILITY_BY_MODULE.get(spec);
     if (cap) found.add(cap);
     if (FS_MODULES.has(spec)) {
@@ -153,15 +177,60 @@ export function scanCapabilities(source) {
 }
 
 /** 读文件 → 审计 → 返回未声明的能力。 */
+// 2026-11-18：按文件路径缓存 —— 一个文件导出多个组件时原来会被重复读盘 + 重扫。
+const auditCache = new Map();
 function auditFile(file, declared) {
+  const cacheKey = `${file}\u0000${[...declared].sort().join(',')}`;
+  if (auditCache.has(cacheKey)) return auditCache.get(cacheKey);
   let source;
   try {
     source = fs.readFileSync(file, 'utf8');
   } catch (error) {
-    return { error: `无法读取源码做能力审计：${error.message}`, undeclared: [] };
+    const r = { error: `无法读取源码做能力审计：${error.message}`, undeclared: [] };
+    auditCache.set(cacheKey, r);
+    return r;
   }
   const needed = scanCapabilities(source);
-  return { error: null, undeclared: [...needed].filter((cap) => !declared.has(cap)) };
+  const r = { error: null, undeclared: [...needed].filter((cap) => !declared.has(cap)) };
+  auditCache.set(cacheKey, r);
+  return r;
+}
+
+/**
+ * 审计**整个层目录**（2026-11-18 修，P1-2）。
+ *
+ * 原实现只审计清单里 `module` 指向的那一个文件：`impl.mjs` 里 `import './helper.mjs'`，
+ * 把敏感 import 放进 helper 就完全绕过（连"拼接字符串"都不需要）。
+ * 这里把层目录下所有 .js/.mjs/.cjs 都过一遍（跳过 node_modules，限深度与文件数）。
+ * @returns {string[]} 未声明的能力
+ */
+function auditLayerDir(layerDir, declared) {
+  const undeclared = new Set();
+  let scanned = 0;
+  let truncated = false;
+  const walk = (dir, depth) => {
+    if (depth > 4) { truncated = true; return; }
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { truncated = true; return; }
+    for (const e of ents) {
+      if (scanned > 300) { truncated = true; return; }
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        // 2026-11-26 外部审查（P3）：不再跳过 node_modules —— 层入口可以
+        // `import './node_modules/dep/evil.mjs'`，那个文件会被真实执行却逃过审计。
+        // .git 仍跳过（不是可执行代码，且可能很大）。
+        if (e.name !== '.git') walk(p, depth + 1);
+        continue;
+      }
+      if (!/\.(js|mjs|cjs)$/i.test(e.name)) continue;
+      scanned += 1;
+      const a = auditFile(p, declared);
+      if (a.error) { truncated = true; continue; }   // 读不出 = 审计未完成 = 拒绝
+      for (const cap of a.undeclared) undeclared.add(cap);
+    }
+  };
+  walk(layerDir, 0);
+  return { undeclared: [...undeclared], truncated };
 }
 
 export async function loadComposition({ appRoot, log = console.log, warn = null } = {}) {
@@ -185,10 +254,16 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
       const manifest = readManifest(layerDir);
       if (!manifest) continue;
       if (manifest.enabled === false) {
-        report.layers.push({ dir: entry.name, id: manifest.id, order: manifest.order ?? 100, enabled: false });
+        report.layers.push({ dir: entry.name, id: manifest.id, order: finiteOr(manifest.order, 100), enabled: false });
         continue;
       }
-      layers.push({ dir: entry.name, layerDir, manifest, order: Number(manifest.order) || 100 });
+      // 2026-11-28 修（审查 P3）：显式 order: 0 被 `|| 100` 吞成 100（0 是"升序
+      // 叠加"语义下合法的最高优先级）；且禁用层分支用的是原始 manifest.order ?? 100，
+      // 两条路径对同一字段归一化不一致。统一走 finiteOr：null/空串回落 100。
+      layers.push({
+        dir: entry.name, layerDir, manifest,
+        order: finiteOr(manifest.order, 100)
+      });
     } catch (error) {
       report.errors.push({ dir: entry.name, error: `清单无效：${error.message}` });
     }
@@ -215,12 +290,31 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
     }
 
     const applied = [];
+    // 2026-11-18 修（P1-2）：能力审计改为**整层目录**，不再只看入口文件。
+    const declared = new Set(Array.isArray(manifest.permissions) ? manifest.permissions : []);
+    const auditAll = auditLayerDir(layerDir, declared);
+    if (auditAll.truncated) {
+      report.errors.push({
+        dir,
+        error: '能力审计未完成（文件过多、嵌套太深或部分文件读不出来）—— 按不可信拒绝加载',
+      });
+      continue;
+    }
+    const undeclaredAll = auditAll.undeclared;
+    if (undeclaredAll.length) {
+      report.errors.push({
+        dir,
+        error: `未声明能力：${undeclaredAll.join('、')} —— 在 composition.json 的 permissions 里声明后才允许加载`,
+      });
+      continue;
+    }
     for (const [key, decl] of Object.entries(decls)) {
       const spec = typeof decl === 'string' ? { module: decl } : decl;
       if (!spec || typeof spec !== 'object' || typeof spec.module !== 'string') {
         report.errors.push({ dir, key, error: '组件声明必须是路径字符串或 { module, export }' });
         continue;
       }
+      const keyKnown = KNOWN_COMPONENT_KEYS.includes(key);
       const file = safeFilePath(layerDir, spec.module.replace(/^\.\//, ''));
       if (!file) {
         report.errors.push({ dir, key, error: `模块路径非法或不存在：${spec.module}` });
@@ -255,6 +349,14 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
         }
         report.components[key] = impl;
         applied.push(key);
+        // 2026-11-18 修（P2）：未知组件键原来被静默接受 —— 层报"已加载"、实际没有任何
+        // 代码会取用它（composite 层最需要避免的"静默降级"）。不阻断加载（允许自定义键），
+        // 但要在报告和日志里明确说出来。
+        if (!keyKnown) {
+          if (!Array.isArray(report.warnings)) report.warnings = [];
+          report.warnings.push({ dir, key, warning: `组件键 ${key} 不在内置表里（拼写错误？该层仍会加载，但没人取用它）` });
+          log?.(`[composition] ⚠️ 未知组件键 ${key}（${dir}）—— 该层不会生效`);
+        }
       } catch (error) {
         report.errors.push({ dir, key, error: `模块加载失败：${error.message}` });
       }

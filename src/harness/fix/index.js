@@ -25,6 +25,7 @@
 //   3. 默认关闭（enabledByDefault:false + fixEnabled:false 双保险）。
 
 import fs from 'node:fs';
+import { expiredSince } from '../../elapsed.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // 数据目录的唯一真源：config.js 已处理 QQ_AGENT_DATA_DIR / PROFILE 推导。
@@ -190,6 +191,24 @@ function previewAll(id, rec) {
   });
 }
 
+/**
+ * 工单的"可对外"视图：绝不把 approval.token 送出 HTTP 边界。
+ * 人工闸①的一次性票据只能由 fix.approve 现签并直接回给调用方；
+ * detail / create / list / apply失败 / rollback 这些入口一律走这里脱敏。
+ * 只保留票据的"状态"字段（是否已批准/消费/签发时间），供界面显示 approvable。
+ */
+function publicRecord(rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  const a = rec.approval && typeof rec.approval === 'object' ? rec.approval : {};
+  return {
+    ...rec,
+    approval: {
+      ...a,
+      token: ''   // 明文票据绝不外泄；界面用 approvable 判断是否显示批准入口
+    }
+  };
+}
+
 function summarize(rec) {
   return {
     id: rec.id, createdAt: rec.createdAt, updatedAt: rec.updatedAt, status: rec.status,
@@ -220,13 +239,22 @@ function summarize(rec) {
 //      内容改了就作废旧令牌、要求重新批准 —— 这是安全性，不能靠"允许重复 apply"换来。
 //   ② 失败/回滚时**重发**令牌并把状态退回 proposed：工单能继续用，但每次都是新的一次人工批准。
 
-/** 提案指纹：内容任何一处变化都会变。旧记录没有该字段时按"无指纹"处理（向后兼容）。 */
+/**
+ * 提案指纹：内容任何一处变化都会变。旧记录没有该字段时按"无指纹"处理（向后兼容）。
+ *
+ * 2026-11-29（P2-2）：hunks 是**行号**驱动的，基文件在批准窗口内被改动会让
+ * from=N 套到错误的行上，而验证拿"暂存 vs 当前文件"算 diff 天然吻合、察觉不到。
+ * 因此每个 change 的**基内容 sha1** 也进指纹（有值时才进，老工单没有该字段
+ * 时指纹保持旧口径，避免历史工单全部失效）。
+ */
 function proposalFingerprint(p) {
   const changes = (Array.isArray(p?.changes) ? p.changes : []).map((c) => ({
     scope: String(c?.scope || 'code'),
     path: String(c?.path || ''),
     level: String(c?.level || ''),
     intent: String(c?.intent || ''),
+    // 有基内容 sha1 才纳入 —— 老工单无此字段，指纹须与旧算法一致。
+    ...(c?.baseSha1 ? { baseSha1: String(c.baseSha1) } : {}),
     hunks: (Array.isArray(c?.hunks) ? c.hunks : []).map((h) => [
       Number(h?.from) || 0, Number(h?.to) || 0, String(h?.replacement ?? '')
     ])
@@ -237,6 +265,39 @@ function proposalFingerprint(p) {
     rollback: String(p?.rollback || ''),
     changes
   }));
+}
+
+/** 读一个改动项当前基文件的 sha1；文件不存在（新建）时按空串算。 */
+function baseSha1Of(change) {
+  const r = resolveTarget(root, appRoot, dataRoot, change);
+  if (!r.ok) return '';
+  try { return sha1(fs.readFileSync(r.abs, 'utf8')); } catch { return ''; }
+}
+
+/**
+ * 提案阶段给每个 change 打上基内容 sha1（只打一次：缺字段才写）。
+ * 调用点：fix.create 预检之后、算批准指纹之前。
+ */
+function stampBaseline(rec) {
+  for (const c of (rec?.proposal?.changes || [])) {
+    if (!c || typeof c !== 'object' || c.baseSha1) continue;
+    c.baseSha1 = baseSha1Of(c);
+  }
+}
+
+/**
+ * apply / commit 前复核基文件：返回首个漂移项，没漂移返回 null。
+ * 老工单（无 baseSha1）跳过 —— 向后兼容，不把历史工单全部卡死。
+ */
+function findBaselineDrift(rec) {
+  for (const c of (rec?.proposal?.changes || [])) {
+    if (!c?.baseSha1) continue;
+    const now = baseSha1Of(c);
+    if (now !== String(c.baseSha1)) {
+      return { path: String(c?.path || ''), expected: String(c.baseSha1), actual: now };
+    }
+  }
+  return null;
 }
 
 /**
@@ -329,7 +390,7 @@ export const providers = {
     const rec = readRecord(root, fixId);
     if (!rec) return { ok: false, error: '工单不存在' };
     return {
-      ok: true, record: rec, summary: summarize(rec),
+      ok: true, record: publicRecord(rec), summary: summarize(rec),
       preview: previewAll(rec.id, rec),
       verify: readVerify(root, rec.id) || { rounds: [] },
       backupExists: fs.existsSync(backupDir(root, rec.id)),
@@ -400,10 +461,12 @@ export const providers = {
     // 人工看到的是必然成立的假阻断（2026-10-28 审计 M3）。
     try { rec.protocol = runProtocolGate(root, appRoot, dataRoot, rec, { preview: true }); } catch (e) { rec.protocol = { passed: false, blocking: 1, violations: [{ code: 'P?', level: 'block', title: '协议闸预检失败', detail: String(e?.message || e) }] }; }
     // 预检会归一化 changes（含 level）—— 指纹必须在这一步之后算，才是"用户将看到并批准的那份内容"
+    // 2026-11-29（P2-2）：先把每个目标文件的基内容 sha1 打进提案，再算指纹。
+    stampBaseline(rec);
     rec.approval.fingerprint = proposalFingerprint(rec.proposal);
     writeRecord(root, id, rec);
     // ⚠️ 不回传 approvalToken（审计 M4）：票据改由 fix.approve 在人工点击时签发。
-    return { ok: true, fixId: id, record: rec, summary: summarize(rec), noChange };
+    return { ok: true, fixId: id, record: publicRecord(rec), summary: summarize(rec), noChange };
   },
 
   /**
@@ -451,9 +514,14 @@ export const providers = {
       return { ok: false, noChange: true, error: '本次提案没有任何改动（判定为「无需代码修复」）—— 无需应用，直接丢弃这条即可。' };
     }
     if (!rec.approval || rec.approval.consumed) return { ok: false, code: 403, error: '批准令牌已使用过（一个令牌只能批准一次）' };
-    // 票据时效（审计 M4）：fix.approve 现签的票 10 分钟内有效。
-    // 升级前创建的老工单没有 issuedAt → 跳过校验（向后兼容，不会把存量工单卡死）。
-    if (rec.approval.issuedAt && Date.now() - Number(rec.approval.issuedAt) > APPROVAL_TTL_MS) {
+    // 票据必须由 fix.approve 现签（审计 M4 补强）：create / reissue 阶段生成的占位票据
+    // 没有 issuedAt。过去 apply 对"无 issuedAt"直接跳过 → 只要能从 detail/create/rollback
+    // 读到那枚占位票据，就能静默串起 propose→apply，人工闸①退化成装饰。现在一律要求
+    // issuedAt 存在且未过期；唯一签发入口是 fix.approve（UI 点「批准并应用」时调用）。
+    if (!Number(rec.approval.issuedAt)) {
+      return { ok: false, code: 403, error: '批准票据必须由人工点击「批准并应用」现签 —— 请先批准再应用。' };
+    }
+    if (expiredSince(Number(rec.approval.issuedAt), APPROVAL_TTL_MS)) {
       return { ok: false, code: 403, error: '批准票据已过期（10 分钟内有效）—— 请重新点「批准并应用」。' };
     }
     if (String(approvalToken || '') !== String(rec.approval.token || '')) {
@@ -466,6 +534,21 @@ export const providers = {
       return {
         ok: false, code: 403,
         error: '提案在批准之后又被改动过 —— 旧批准作废。请重新审阅当前提案再批准（工单详情里会给出新的批准入口）。'
+      };
+    }
+    // 2026-11-29（P2-2）：基文件漂移复核。hunks 按提案时的行号算，批准窗口内
+    // 基文件被改（同文件另一工单落地 / 用户手改 / dev 模式）再套就是静默套错行 ——
+    // 验证拿"暂存 vs 当前文件"算 diff 天然吻合，根本察觉不到。这里在写暂存前拒绝。
+    const drift = findBaselineDrift(rec);
+    if (drift) {
+      rec.status = 'failed';
+      rec.failReason = `基文件在提案后已变化（${drift.path}），原 hunk 已过期`;
+      rec.lastDrift = { at: Date.now(), ...drift };
+      writeRecord(root, fixId, rec);
+      return {
+        ok: false, code: 403, rePropose: true, drift,
+        error: `基文件在提案/批准之后已变化（${drift.path}）：原 hunk 是按旧内容算的行号，`
+          + '拒绝套用到新文件上。请基于当前文件重新提案（不要复用旧工单）。'
       };
     }
     if (extraNote) rec.note = String(extraNote).slice(0, 1000);
@@ -481,7 +564,8 @@ export const providers = {
         rec.failReason = r.error;
         reissueApproval(rec, `写暂存区失败：${r.error}`.slice(0, 180));
         writeRecord(root, fixId, rec);
-        return { ok: false, error: r.error, applied: staged, approvalToken: rec.approval.token, retryable: true };
+        // 不再回传明文票据：换票后必须重新走 fix.approve 人工批准（票据才有 issuedAt）。
+        return { ok: false, error: r.error, applied: staged, retryable: true, reapproved: true };
       }
       staged.push(r);
     }
@@ -500,8 +584,18 @@ export const providers = {
 
   /** 重新跑一次协议闸（人工改过暂存区、或只想复核）。 */
   'fix.gate': ({ fixId } = {}) => {
+    const g = guardEnabled(); if (g) return g;
     const rec = readRecord(root, fixId);
     if (!rec) return { ok: false, error: '工单不存在' };
+    // 2026-11-29（P3-6）：终态工单的 protocol 是审计字段。原来这里没有
+    // guardEnabled / 终态守卫，对已 committed / discarded 的工单重跑会改写它，
+    // 让"落地时到底过了哪版闸"失真；终态只读，要再修请新建工单。
+    if (rec.status === 'committed' || rec.status === 'discarded') {
+      return {
+        ok: false,
+        error: `工单已处于终态（${rec.status}），不能重跑协议闸 —— protocol 是落地审计的一部分，不应被改写。`
+      };
+    }
     rec.protocol = runProtocolGate(root, appRoot, dataRoot, rec);
     writeRecord(root, fixId, rec);
     return { ok: true, protocol: rec.protocol };
@@ -645,8 +739,27 @@ export const providers = {
         .map((v) => `${v.code} ${v.title}`).join('；');
       return { ok: false, error: `${why}，拒绝落地。${detail}` };
     }
+    // 2026-11-29（P2-2）：落地前再复核一次基文件 —— apply 与 commit 之间
+    // （验证轮、人工决断的时间窗）基文件同样可能被改；此时暂存内容是按旧基文件
+    // 套出来的，写回真实文件会覆盖掉别人的改动，必须拒绝。
+    const drift = findBaselineDrift(rec);
+    if (drift) {
+      return {
+        ok: false, rePropose: true, drift,
+        error: `基文件在应用之后、落地之前已变化（${drift.path}）：暂存内容是按旧基文件套的，`
+          + '拒绝写回真实文件。请基于当前文件重新提案。'
+      };
+    }
     const out = commit(root, rec.id, appRoot, dataRoot, rec);
-    if (!out.ok) return out;
+    if (!out.ok) {
+      // 中途失败但部分文件已落地：快照必须写回工单，否则回滚找不到清单。
+      // 状态不改成 committed —— 这是部分落地，需要用户明确选择回滚。
+      if (out.files?.length && rec?.id) {
+        rec.snapshot = { files: out.files, at: Date.now(), partial: true };
+        writeRecord(root, fixId, rec);
+      }
+      return out;
+    }
     // 落地动到内置模块的话，core 里已同步重算过基线（见 core.js refreshTouchedBuiltins）
     for (const b of (out.baseline || [])) log(`已重算内置基线：${b.dir}（${b.files} 个文件）`);
     rec.snapshot = { files: out.files, at: Date.now() };
@@ -662,16 +775,46 @@ export const providers = {
     const g = guardEnabled(); if (g) return g;
     const rec = readRecord(root, fixId);
     if (!rec) return { ok: false, error: '工单不存在' };
+    // 2026-11-26 终审（P3）：rollback 原本**没有任何状态守卫**，读完工单就直接按快照删/覆盖。
+    //   而 reissueApproval 会把状态改回 proposed 并**保留 snapshot**，于是同一张票能被反复
+    //   回滚；快照里 isNew 的路径每次都被 rmSync。第一次删掉后若该路径被别的主体重新创建
+    //   （另一个工单落地同名文件 / 用户手工恢复 / 插件生成产物），第二次回滚就会删掉
+    //   **不属于这笔工单**的文件，而且回滚报告还显示成功。
+    //   两个守卫都要有：
+    //   ① 只有「确实往磁盘写过」的工单才允许回滚 —— 否则删的是别人写的文件；
+    //   ② 同一份快照只能回滚一次 —— 这是 ① 之后唯一还会重复删除的入口。
+    //   ⚠️ 不能只判 status==='committed'：commit 中途失败时状态**故意**停在 verified
+    //     并留下 snapshot.partial，那条路径必须仍能回滚（见上面 fix.commit 的注释）。
+    //   顺序很重要：先判"已经回滚过"，再判"没落地" —— 否则第二次回滚拿到的是
+    //   「改动没有落到磁盘上（当前状态：rolled-back）」这种不准确的提示。
+    if (rec.snapshot?.rolledBackAt) {
+      return {
+        ok: false,
+        error: '这笔工单已经回滚过了，拒绝再次回滚（重复回滚会误删回滚后重新出现的同名文件）。'
+          + '如需重新应用，请重新批准并落地。'
+      };
+    }
+    const applied = rec.status === 'committed' || rec.snapshot?.partial === true;
+    if (!applied) {
+      return {
+        ok: false,
+        error: `这笔工单的改动没有落到磁盘上（当前状态：${rec.status || '未知'}），没有可回滚的内容。`
+      };
+    }
     const out = rollback(root, rec.id, appRoot, dataRoot, rec);
     if (!out.ok) return out;
     for (const b of (out.baseline || [])) log(`已重算内置基线：${b.dir}（${b.files} 个文件）`);
     rec.status = 'rolled-back';
     rec.rolledBackAt = Date.now();
+    // 标记这份快照已用掉：reissueApproval 会保留 snapshot，不记这一笔就无法区分
+    // 「还没回滚过」和「已经回滚过」。重新落地时 snapshot 会被整体替换，标记自然失效。
+    rec.snapshot = { ...(rec.snapshot || {}), rolledBackAt: rec.rolledBackAt };
     // 回滚 = 改动没留在磁盘上。工单不能就此作废：换票退回待批准，
     // 模型可以按新的诊断再改一版、重新走一次人工批准（旧快照与验证轮次都保留）。
     reissueApproval(rec, '已回滚，等待重新批准');
     writeRecord(root, fixId, rec);
-    return { ok: true, fixId, ...out, approvalToken: rec.approval.token };
+    // 不再回传明文票据：回滚后重新批准须走 fix.approve。
+    return { ok: true, fixId, ...out };
   },
 
   /** 丢弃（理由必填并落盘 —— "不采纳"比"采纳"信息量大得多）。 */

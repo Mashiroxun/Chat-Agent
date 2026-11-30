@@ -114,8 +114,12 @@ function envBrief() {
     //    2026-10-10 收包人报告②：这里漏列 storage，模型适配时不敢用闸门推荐的写法。
     knownApis: ['registerTool', 'config', 'isSkillActive', 'capability', 'hasCapability',
       'storage.get / storage.set / storage.remove', 'log', 'warn', 'error',
-      'fetch（需声明 web_fetch 权限）', 'utils.sleep', 'utils.safeJsonParse'],
-    knownPermissions: ['web_fetch'],
+      'fetch（需声明 web_fetch 权限）', 'utils.sleep', 'utils.safeJsonParse',
+      // 2026-11-18：与 gate.js 的 KNOWN_APIS 同步（这几个 createSkillApi 早就提供了）
+      'tools()', 'getTool(id)', 'callTool(id, args, ctx)', 'panel.url() / panel.dataUrl()',
+      // 2026-11-26：qqCall 是真实成员（需声明 qq_sticker 权限）
+      'qqCall(method, params)（需声明 qq_sticker 权限）'],
+    knownPermissions: ['web_fetch', 'qq_sticker'],
     existingIds: [...snap.existingIds].sort()
   };
 }
@@ -146,10 +150,18 @@ function toolCtx(draftId = null) {
 //   目标目录本来就来自 readdir（已存在的名字），只需保证它是单段、不含 `..`，
 //   再用 realpath 确认它仍在该 kind 的根目录之内。
 
-/** 校验一个"已装扩展目录名"：必须是单段目录名。非法返回空串。 */
+// 2026-11-29（P3-5）：Windows 保留设备名不能当目录名 —— con/nul/aux/prn/
+// com1-9/lpt1-9（含扩展名，如 con.txt）。mkdir/copy 在这些名字上行为怪异：
+// 要么失败，要么悄悄落到设备路径上。尾部点/空格同样会被 Windows 静默去掉，
+// 造成"以为建了 A，实际建了 A "的目录错乱，一律拒绝。
+const WINDOWS_RESERVED_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+/** 校验一个"已装扩展目录名"：必须是安全单段目录名。非法返回空串。 */
 function installedDirName(dir) {
   const s = String(dir || '').replace(/\\/g, '/');
   if (!s || s === '.' || s === '..' || s.includes('/') || s.includes('\0')) return '';
+  if (/[. ]$/.test(s)) return '';
+  if (WINDOWS_RESERVED_NAME.test(s)) return '';
   return s;
 }
 
@@ -347,8 +359,9 @@ export const providers = {
     const id = draftId ? sanitizeDraftId(draftId) : newDraftId();
     const out = extractZipToDraft(toolCtx(), id, buf, parseZip);
     if (!out.ok) {
-      // 解包失败也要把草稿清掉，免得留下半个目录出现在草稿列表里
-      clearDraft(toolCtx(), id);
+      // 不清草稿：extractZipToDraft 已自行回滚——安全拒绝/空包/超限分支在写盘前返回，
+      // 写盘失败分支也只删除本次写成功的文件。调用方可能透传了既有 draftId，
+      // 这里再 clearDraft 会误删用户原有草稿内容（成功路径本就不清理旧文件）。
       // rejected 透给前端：区分"这个包有安全问题"和"这个包读不了"，提示语不同
       return { ok: false, rejected: out.rejected === true, error: out.error, draftId: id };
     }
@@ -663,10 +676,27 @@ export const providers = {
     markApprovalConsumed(tctx, id, true);
 
     // ③ 备份原版
+    // ⚠️ 2026-11-18 修（P1-5）：先写到临时目录，**复制成功后再 rename 成正式名**。
+    //   原来是直接 mkdir 正式目录再 copyDir：中途失败（独占文件 / 磁盘满）会留下
+    //   一份"最新的残缺备份"，而 rollback 取时间序最后一个候选 —— 正好挑中它，
+    //   把扩展恢复成缺文件的残缺包。
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupDir = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', String(tm.manifest.id), ts);
-    try { fs.mkdirSync(backupDir, { recursive: true }); copyDir(targetBase, backupDir, []); }
-    catch (e) {
+    // 2026-11-29 修（审查 P2）：备份目录段与 rollback 同口径过 installedDirName
+    // 白名单 —— manifest.id 外部可控（含 ../ 时备份/清理会落在 backups/ 之外），
+    // rollback（:749）修过这个洞，upgrade-install 这里漏了。
+    // 2026-11-29 收口（半成品）：installedDirName 对非法输入返回空串，原来的
+    //   `|| sanitizeDraftId(id)` 会把备份落到 backups/ 根下（且草稿 id 与目标目录名
+    //   可能是两个不同名字）。逐行对齐 rollback 的 `installedDirName(...) || safeDir`，
+    //   回落已校验的"已装目录名"——那是真实存在的目录，也是 rollback 会去找的名字。
+    const backupSeg = installedDirName(String(tm.manifest.id)) || safeDir;
+    const backupDir = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', backupSeg, ts);
+    const backupTmp = `${backupDir}.tmp-${process.pid}`;
+    try {
+      fs.mkdirSync(backupTmp, { recursive: true });
+      copyDir(targetBase, backupTmp, []);
+      fs.renameSync(backupTmp, backupDir);
+    } catch (e) {
+      try { fs.rmSync(backupTmp, { recursive: true, force: true }); } catch { /* ignore */ }
       markApprovalConsumed(tctx, id, false);
       return { ok: false, error: `备份原版失败（未做任何改动）：${e.message}` };
     }
@@ -685,8 +715,13 @@ export const providers = {
         confirmIssues: confirmIssues === true
       }, null, 2), 'utf8');
     } catch (e) {
-      try { fs.rmSync(targetBase, { recursive: true, force: true }); copyDir(backupDir, targetBase, []); }
-      catch { /* 恢复也失败时，备份目录仍在，可手工恢复 */ }
+      // copyDir 不建根目录：先 rmSync 再直接 copy 必然 ENOENT 被吞，
+      // 结果是扩展整个消失却仍回复"已尽力恢复原版"（R14 P2，对照 :758 回滚路径）。
+      try {
+        fs.rmSync(targetBase, { recursive: true, force: true });
+        fs.mkdirSync(targetBase, { recursive: true });
+        copyDir(backupDir, targetBase, []);
+      } catch { /* 恢复也失败时，备份目录仍在，可手工恢复 */ }
       markApprovalConsumed(tctx, id, false);
       return { ok: false, error: `覆盖失败（已尽力从备份恢复原版）：${e.message}`, backup: backupDir };
     }
@@ -741,7 +776,19 @@ export const providers = {
         .map((e) => e.name).sort();
     } catch { /* 无备份目录 */ }
     if (!cands.length) return { ok: false, error: '没有可用的备份（这个扩展没被升级过）' };
-    const latest = cands[cands.length - 1];
+    // 2026-11-18 修：候选必须是一份**完整**的扩展目录。升级备份现在虽然是
+    // 原子落地（临时目录 + rename），但历史遗留 / 手工动过的残份仍可能混进来，
+    // 选中它会把扩展恢复成缺文件的状态。
+    const intact = cands.filter((name) => {
+      const dir = path.join(backupsRoot, name);
+      try {
+        return fs.existsSync(path.join(dir, 'index.js'))
+          || fs.existsSync(path.join(dir, 'plugin.json'))
+          || fs.existsSync(path.join(dir, 'skill.json'));
+      } catch { return false; }
+    });
+    if (!intact.length) return { ok: false, error: '备份目录里没有完整可用的备份（缺少入口文件 / 清单）' };
+    const latest = intact[intact.length - 1];
     const backupDir = path.join(backupsRoot, latest);
     const now = new Date().toISOString().replace(/[:.]/g, '-');
     const revertedDir = path.join(backupsRoot, `reverted-${now}`);
@@ -758,15 +805,17 @@ export const providers = {
       fs.mkdirSync(targetBase, { recursive: true });
       copyDir(backupDir, targetBase, []);
     } catch (e) {
+      // ⚠️ 2026-11-18 修（P1-6）：原判据 `if (!fs.existsSync(targetBase))` 恒为假
+      //   （上面刚 mkdirSync 过），真正的恢复代码**从来没执行过**。于是回滚中途失败
+      //   会留下半套扩展，而 plugins/ 被热重载监听 —— 用户看到"回滚失败 + 扩展半死"。
+      //   这里无条件清掉半份内容，再从 revertedDir（回滚前现场）复原。
       try {
-        if (!fs.existsSync(targetBase)) {
-          // 复原也走"复制+删除"—— rename 在跨盘场景同样会炸
-          fs.mkdirSync(targetBase, { recursive: true });
-          copyDir(revertedDir, targetBase, []);
-          fs.rmSync(revertedDir, { recursive: true, force: true });
-        }
-      } catch { /* 尽力复原 */ }
-      return { ok: false, error: `回滚失败：${e.message}` };
+        fs.rmSync(targetBase, { recursive: true, force: true });
+        fs.mkdirSync(targetBase, { recursive: true });
+        copyDir(revertedDir, targetBase, []);
+        fs.rmSync(revertedDir, { recursive: true, force: true });
+      } catch { /* 尽力复原；现场仍留在 revertedDir，可手工恢复 */ }
+      return { ok: false, error: `回滚失败：${e.message}（回滚前现场保留在 ${revertedDir}，可手工恢复）` };
     }
     // 回滚把文件换回了升级前的版本 —— 基线若在升级时重算过，这里也要重算回来，
     // 否则同一个陷阱会以反方向再踩一次（升级过的模块在回滚后反被拦）。
@@ -856,7 +905,14 @@ export const providers = {
     if (!fs.existsSync(draftDir(tctx, id))) return { ok: false, error: '草稿不存在（可能已被丢弃）' };
 
     // 以"现在"为准重跑一次：票据只对当前这份内容 + 当前这份结论有效
-    const gate = runGates(tctx, id, gateOpts(id));
+    // 2026-11-24 修（P2）：签票原先走默认 maxFiles=200，而升级落地入口为
+    //   大扩展放宽到 count+10 —— 同一草稿两套尺子，>200 文件的升级永远
+    //   签不出票据（票据是落地唯一凭据），流程卡死。这里对齐落地口径。
+    const stats = draftStats(tctx, id);
+    const gate = runGates(tctx, id, {
+      ...gateOpts(id),
+      maxFiles: Math.max(GATE_MAX_FILES, stats.count + 10)
+    });
     if (!gate.ok) {
       return { ok: false, error: `闸门未通过（${gate.blocking} 项阻断），不能签发确认票据`, gate };
     }
@@ -912,7 +968,13 @@ export const providers = {
     //   （opts.env 缺省时返回 {ok:true, skipped:true}）被静默跳过，
     //   于是"落地时的强制复核"反而比预检更弱，requires 缺失 / api.xxx 不存在都拦不住。
     //   gateOpts() 的存在理由正是这个，别绕过它。
-    const gate = runGates(tctx, id, gateOpts(id));
+    // 2026-11-29 修（审查 P2）：maxFiles 与 confirm-ticket / upgrade-install 同口径
+    //   放宽 —— zip 导入允许 600 条目、签票闸也放宽了，唯独这里仍用默认 200：
+    //   200+ 文件的包"签票成功 → 安装永远报闸门未通过"，流程卡死。
+    const gate = runGates(tctx, id, {
+      ...gateOpts(id),
+      maxFiles: Math.max(GATE_MAX_FILES, draftStats(tctx, id).count + 10)
+    });
     if (!gate.ok) {
       return {
         ok: false,
@@ -944,6 +1006,13 @@ export const providers = {
     for (let n = 1; n <= 100; n++) {
       if (!fs.existsSync(path.join(baseDir, finalName))) break;
       finalName = `${wantName}_${n}`;
+    }
+    // ⚠️ 2026-11-18 修（P2）：循环用尽后 finalName 可能是 `<id>_100`，若它恰好存在，
+    //   下一步 mkdirSync(recursive) 不报错、copyDir 直接往别人目录里写 —— 静默污染
+    //   一个已装扩展。这里再确认一次，仍冲突就放弃（宁可不装，也不能覆盖）。
+    if (fs.existsSync(path.join(baseDir, finalName))) {
+      markApprovalConsumed(tctx, id, false);
+      return { ok: false, error: `同名目录过多（${wantName} / ${wantName}_1 … _100 都已存在），请先清理旧安装`, gate };
     }
     const target = path.join(baseDir, finalName);
 
@@ -1094,12 +1163,20 @@ function pruneBackups(backupsRoot, { keep = 5, keepReverted = 3 } = {}) {
 }
 
 /** 递归复制目录（保留相对结构）。 */
-function copyDir(from, to, acc) {
+function copyDir(from, to, acc, depth = 0) {
+  // ⚠️ 2026-11-18 修（P2）：加深度上限 + 不跟随符号链接/目录联接。
+  //   这条是 install / upgrade / rollback 的**唯一落地路径**，原来没有上限：
+  //   插件目录里一个指向祖先的 junction（isDirectory() 对 junction 返回 true）
+  //   就会无限递归，或把整盘内容拷进 backups/。其它遍历路径都有 depth>8 的闸。
+  if (depth > 8) throw new Error(`目录层级过深（>8）：${from}`);
   const ents = fs.readdirSync(from, { withFileTypes: true });
   for (const e of ents) {
     const fp = path.join(from, e.name);
     const tp = path.join(to, e.name);
-    if (e.isDirectory()) { fs.mkdirSync(tp, { recursive: true }); copyDir(fp, tp, acc); continue; }
+    let link = false;
+    try { link = fs.lstatSync(fp).isSymbolicLink(); } catch { /* 读不到按普通项处理 */ }
+    if (link) continue;
+    if (e.isDirectory()) { fs.mkdirSync(tp, { recursive: true }); copyDir(fp, tp, acc, depth + 1); continue; }
     fs.copyFileSync(fp, tp);
     acc.push(path.relative(from, fp).replace(/\\/g, '/'));
   }
@@ -1120,15 +1197,28 @@ function readManifestOf(base) {
   return null;
 }
 
-/** 递归复制目录，但白名单外的后缀跳过并记录（闸门对它们一票否决，复制了也装不上）。 */
-function copyDirFiltered(from, to, skipped, root = from) {
+/**
+ * 递归复制目录，但白名单外的后缀跳过并记录（闸门对它们一票否决，复制了也装不上）。
+ * 2026-11-29（P3-4）：与 copyDir 同口径补深度上限 + 符号链接/junction 跳过 ——
+ * 原来这条 upgrade-start 落草稿路径没有闸，一个指向祖先的 junction 会递归到
+ * 路径超长抛错，或把整盘内容拷进草稿。
+ */
+function copyDirFiltered(from, to, skipped, root = from, depth = 0) {
+  if (depth > 8) throw new Error(`目录层级过深（>8）：${from}`);
   // 目标根目录可能还不存在（upgrade-start 是这条路径的第一个调用者）
   fs.mkdirSync(to, { recursive: true });
   const ents = fs.readdirSync(from, { withFileTypes: true });
   for (const e of ents) {
     const fp = path.join(from, e.name);
     const tp = path.join(to, e.name);
-    if (e.isDirectory()) { fs.mkdirSync(tp, { recursive: true }); copyDirFiltered(fp, tp, skipped, root); continue; }
+    let link = false;
+    try { link = fs.lstatSync(fp).isSymbolicLink(); } catch { /* 读不到按普通项处理 */ }
+    if (link) continue;
+    if (e.isDirectory()) {
+      fs.mkdirSync(tp, { recursive: true });
+      copyDirFiltered(fp, tp, skipped, root, depth + 1);
+      continue;
+    }
     if (!ALLOWED_EXT.test(e.name)) { skipped.push(path.relative(root, fp).replace(/\\/g, '/')); continue; }
     fs.copyFileSync(fp, tp);
   }
@@ -1178,19 +1268,45 @@ function readAllText(base) {
  *    后面所有段落的字节位置全被推走 —— cache-guard 的 prompt-drift 记录里
  *    当场截到过它。放到最末（与 self-doctor-alert 同款）后，它变只作废自己这一段。
  */
+/**
+ * 待确认草稿的提示段（2026-11-18 优化）：
+ *   原来每条消息都走 forge.list → 对每个草稿跑「全目录 stat + 全量读 JS + 逐规则正则 +
+ *   draftDigest 全量 sha256 + 两次 readdir」。群聊高频时这是每消息几 MB 的同步 IO。
+ *   现在按「草稿目录列表 + 目录 mtime」做 60 秒缓存：草稿一有增删就换 key，立刻重算；
+ *   纯内容改动最多滞后一分钟，而这一段只是给模型的提示，不影响任何校验。
+ */
+let pendingMemo = { at: 0, key: '', value: [] };
+
+function stagingSignature(root) {
+  try {
+    const ents = fs.readdirSync(root, { withFileTypes: true })
+      .filter((e) => e.isDirectory() && !e.name.startsWith('_'));
+    return ents.map((e) => {
+      let m = 0;
+      try { m = fs.statSync(path.join(root, e.name)).mtimeMs; } catch { /* ignore */ }
+      return `${e.name}:${m}`;
+    }).sort().join('|');
+  } catch { return ''; }
+}
+
 export function promptSections() {
   try {
+    const root = stagingRoot(toolCtx());
+    const sig = stagingSignature(root);
+    const now = Date.now();
+    if (pendingMemo.key === sig && now - pendingMemo.at < 60000) return pendingMemo.value;
     const { drafts } = providers['forge.list']({});
     const pending = drafts.filter((d) => d.ok && d.files > 0);
-    if (!pending.length) return [];
-    return [{
+    const value = pending.length ? [{
       id: 'forge-pending',
       title: '待确认的自创扩展',
       priority: 0,
       content: `有 ${pending.length} 个已通过闸门、等待用户确认安装的自创扩展：`
         + pending.map((d) => `${d.name || d.draftId}（${d.kind}）`).join('、')
         + '。可以提醒用户去 harness → 自创扩展 里确认安装。'
-    }];
+    }] : [];
+    pendingMemo = { at: now, key: sig, value };
+    return value;
   } catch {
     return [];
   }

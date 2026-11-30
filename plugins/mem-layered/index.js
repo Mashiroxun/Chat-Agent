@@ -289,11 +289,13 @@ function buildInject({ chatKey, triggerText, personIds }) {
   const level = it.budget.shouldReduce(chatKey);
   const f = level.flags;
   const parts = [];
-  const recalled = [];
-  /** 本轮真正注入进提示词的块 id（由 3) 填充，供调用方在送达后记"被动命中"）。 */
-  const passiveChunkIds = [];
-  /** 本轮该进冷却的块 id（= 展示过的 + 内容被展示覆盖的）。 */
-  const cooldownChunkIds = [];
+  /**
+   * 每段对应的记账贡献，索引与 parts 严格对齐。
+   * ⚠️ 记账必须只汇总**真正进入 text 的段**：clipParts 会按预算整段丢弃低优先级段，
+   *    若记账数组在 push 时就无条件累加，被裁掉的段也会被 markInjected/markHit/lastInject，
+   *    造成"模型没看到却记了冷却/命中/上轮提过"（见 clipParts 注释与调用方）。
+   */
+  const partLedger = [];
   let announce = false;
 
   // 0) 引擎冲突提醒：唯一一条"不是记忆内容"的注入。
@@ -304,7 +306,7 @@ function buildInject({ chatKey, triggerText, personIds }) {
     const g = guard();
     if (g && g.canAnnounce(chatKey)) {
       const t = g.announce();
-      if (t) { parts.push(t); announce = true; }
+      if (t) { parts.push(t); partLedger.push(null); announce = true; }
     }
   } catch { /* 自检失败只是少一句提醒，绝不影响记忆注入 */ }
 
@@ -312,7 +314,7 @@ function buildInject({ chatKey, triggerText, personIds }) {
   if (s.pendingTodos !== false) {
     try {
       const t = it.pending.render({ chatKey, personIds, max: level.level >= 2 ? 1 : 3 });
-      if (t) parts.push(t);
+      if (t) { parts.push(t); partLedger.push(null); }
     } catch { /* 单段失败不影响其它段 */ }
   }
 
@@ -320,22 +322,27 @@ function buildInject({ chatKey, triggerText, personIds }) {
   if (f.crossTurn && s.crossTurn !== false) {
     try {
       const t = it.crossTurn.render(chatKey);
-      if (t) parts.push(t);
+      if (t) { parts.push(t); partLedger.push(null); }
     } catch { /* ignore */ }
   }
 
   // 2.5) 睡眠重演（v1.7.0）：不看你问什么，只看"哪块旧事该复习了"。
   //      放在相关旧事前面：它是"突然想起"，该比"你查过的东西"更显眼一点。
-  let replayChunkIds = [];
+  // 2026-11-25 fix #8：重演选中的块要传进下面的 build() 排除，避免同一轮
+  //   同一条旧事在【突然想起】与【可能相关的旧事】里逐字重复（token 白烧 +
+  //   模型可能把同一件事说两遍）。变量名用 replayedChunkIds —— 本函数末尾
+  //   已有 const replayChunkIds（汇总记账用），不能重名。
+  let replayedChunkIds = [];
   if (f.autoRecall && s.sleepReplay !== false) {
     try {
       const r = it.injector.buildReplay({ chatKey, budgetScale: f.recallBudgetScale });
       if (r && r.text) {
+        replayedChunkIds = Array.isArray(r.chunkIds) ? r.chunkIds : [];
         parts.push(r.text);
-        if (Array.isArray(r.chunkIds)) {
-          replayChunkIds = r.chunkIds;
-          cooldownChunkIds.push(...r.chunkIds);
-        }
+        partLedger.push({
+          replayChunkIds: replayedChunkIds,
+          cooldownChunkIds: replayedChunkIds
+        });
       }
     } catch { /* 重演失败只是少一句"突然想起"，绝不影响其它段 */ }
   }
@@ -343,14 +350,17 @@ function buildInject({ chatKey, triggerText, personIds }) {
   // 3) 自动想起旧事（本插件的核心价值）
   if (f.autoRecall && s.autoRecall !== false && triggerText) {
     try {
-      const r = it.injector.build({ chatKey, triggerText, budgetScale: f.recallBudgetScale, personIds });
+      const r = it.injector.build({ chatKey, triggerText, budgetScale: f.recallBudgetScale, personIds,
+        excludeChunkIds: replayedChunkIds });
       // 兼容字符串返回（老版本 / 测试桩），正常走对象分支
       const t = typeof r === 'string' ? r : (r?.text || '');
       if (t) {
         parts.push(t);
-        recalled.push(...(it.injector.lastLines || []));
-        if (r && Array.isArray(r.chunkIds)) passiveChunkIds.push(...r.chunkIds);
-        if (r && Array.isArray(r.cooldownIds)) cooldownChunkIds.push(...r.cooldownIds);
+        partLedger.push({
+          recalled: it.injector.lastLines || [],
+          passiveChunkIds: (r && Array.isArray(r.chunkIds)) ? r.chunkIds : [],
+          cooldownChunkIds: (r && Array.isArray(r.cooldownIds)) ? r.cooldownIds : []
+        });
       }
     } catch { /* ignore */ }
   }
@@ -363,7 +373,7 @@ function buildInject({ chatKey, triggerText, personIds }) {
         scope: s.cardsCrossChat === true ? 'global' : 'chat',
         limit: 2
       });
-      if (t) parts.push(t);
+      if (t) { parts.push(t); partLedger.push(null); }
     } catch { /* ignore */ }
   }
 
@@ -371,12 +381,36 @@ function buildInject({ chatKey, triggerText, personIds }) {
   if (f.peek && s.crossChatPeek === true) {
     try {
       const t = it.peek.build(chatKey);
-      if (t) parts.push(t);
+      if (t) { parts.push(t); partLedger.push(null); }
     } catch { /* ignore */ }
   }
 
+  // ⚠️ 先裁剪、再按"实际保留的段"汇总记账：clipParts 会整段丢弃低优先级段，
+  //    被裁段的 chunkIds / recalled 绝不能进冷却、被动命中或 lastInject。
+  const clipped = clipParts(parts, s);
+  const kept = clipped.kept;   // 保留段的原始索引数组
+  const recalled = [];
+  const passiveChunkIds = [];
+  const cooldownChunkIds = [];
+  const replayChunkIds = [];
+  for (const idx of kept) {
+    const led = partLedger[idx];
+    if (!led) continue;
+    if (Array.isArray(led.recalled)) recalled.push(...led.recalled);
+    if (Array.isArray(led.passiveChunkIds)) passiveChunkIds.push(...led.passiveChunkIds);
+    if (Array.isArray(led.cooldownChunkIds)) cooldownChunkIds.push(...led.cooldownChunkIds);
+    if (Array.isArray(led.replayChunkIds)) replayChunkIds.push(...led.replayChunkIds);
+  }
+
+  // 2026-11-26 终审（P3）：原来判断的是 `parts.length`（裁之前有几段），而不是
+  //   裁完还剩多少。`injectTotalMax` 调小、或首段本身就超上限时，clipParts 会返回
+  //   text:'' 且 kept:[]，但 parts.length > 0 依然成立 → 返回 `"\n\n"`。
+  //   调用方（before-llm-messages）只判 `if (!text) return`，两个换行是非空字符串，
+  //   于是它把两个换行追加到最后一条 user 消息上、还按"已送达"走后续记账 ——
+  //   用户消息被无意义改写，日志里却显示注入成功。空就是空。
+  const body = clipped.text ? `\n\n${clipped.text}` : '';
   return {
-    text: parts.length ? `\n\n${clipParts(parts, s)}` : '',
+    text: body,
     recalled,
     passiveChunkIds,
     cooldownChunkIds,
@@ -423,24 +457,32 @@ function clipParts(parts, s) {
   // 的常见组合，又足够容纳一次待办。
   const max = Math.max(0, Number(s?.injectTotalMax) || 0);
   const joined = parts.join('\n\n');
-  if (max <= 0 || joined.length <= max) return joined;
+  // 返回 { text, kept }：kept 是**保留段在 parts 中的原始索引**，供调用方只汇总
+  // 真正进入文本的段的记账（见 buildInject）。文本结果与旧实现逐字节一致。
+  if (max <= 0 || joined.length <= max) {
+    return { text: joined, kept: parts.map((_, i) => i) };
+  }
 
   // 冲突提醒是 parts[0]（guard().canAnnounce 分支 push 的），豁免裁剪
-  const head = parts[0] && isConflictHead(parts[0]) ? parts[0] : '';
-  const rest = head ? parts.slice(1) : parts;
+  const headIdx = parts[0] && isConflictHead(parts[0]) ? 0 : -1;
+  const head = headIdx === 0 ? parts[0] : '';
   const room = max - (head ? head.length + 2 : 0);
-  if (room <= 0) return head.slice(0, max);
+  if (room <= 0) return { text: head.slice(0, max), kept: head ? [0] : [] };
 
-  const kept = [];
+  const keptParts = [];
+  const keptIdx = [];
   let used = 0;
-  for (const p of rest) {
+  for (let i = head ? 1 : 0; i < parts.length; i++) {
+    const p = parts[i];
     const add = (used ? 2 : 0) + p.length;   // 段间 \n\n 占2
     if (used + add > room) break;              // 顺序即优先级，撞上就停
-    kept.push(p);
+    keptParts.push(p);
+    keptIdx.push(i);
     used += add;
   }
-  const body = kept.join('\n\n');
-  return head ? `${head}\n\n${body}` : body;
+  const body = keptParts.join('\n\n');
+  const text = head ? `${head}\n\n${body}` : body;
+  return { text, kept: head ? [0, ...keptIdx] : keptIdx };
 }
 
 /**
@@ -515,6 +557,10 @@ export function setup(a) {
 export function activate() {
   if (settings().enabled === false) return;
   instance();
+  // 宿主存在真实双 activate 路径（plugin-loader 热重载救活 + app.js 激活循环）。
+  // 不先清旧定时器会留下孤儿 10 分钟巩固任务，IO/CPU 翻倍且 deactivate 只清最后一个。
+  if (timer) { clearInterval(timer); timer = null; }
+  if (bootTimer) { clearTimeout(bootTimer); bootTimer = null; }
   const everyMin = Math.max(1, Number(settings().consolidateIntervalMin) || 10);
   timer = setInterval(() => consolidate('tick'), everyMin * 60000);
   timer.unref?.();
@@ -545,6 +591,8 @@ export function deactivate() {
   try { gist?.save({ force: true }); } catch { /* ignore */ }
   // 成本护栏平时 20 秒才落一次盘（C7），关插件时把最后不到 20 秒的计数补上
   try { budget?.flush(); } catch { /* ignore */ }
+  // 语义卡的命中时间戳是 30 秒节流落盘的，关插件时补上
+  try { cards?.flush?.(); } catch { /* ignore */ }
 }
 
 /**
@@ -555,10 +603,23 @@ export const providers = {
   'memory.search': (args = {}) => {
     const query = String(args?.query ?? '').trim();
     if (!query) return { ok: false, hits: [], error: '缺少检索关键词' };
+    // 2026-11-26 终审（P2）：**缺省即全库**是不安全的默认值。
+    //   recall.search 在没有 chatKey 时会退化成"扫最近 40 个会话"，把别的群
+    //   甚至私聊的碎片返回给调用方。工具层（skills/memory-recall）已经把
+    //   chatKey 锁成 ctx.chatKey，所以当前不可达；但只要将来多一个调用方漏传，
+    //   就会静默跨会话泄露，而且没有任何报错提示。这里改成 fail-closed：
+    //   没有 chatKey 直接拒绝，让"漏传"当场暴露，而不是悄悄放宽成全库检索。
+    const chatKey = args?.chatKey ? String(args.chatKey) : '';
+    if (!chatKey) {
+      return {
+        ok: false, hits: [],
+        error: '缺少 chatKey：记忆检索必须限定在某个会话内（这是隐私边界，不提供跨会话默认检索）'
+      };
+    }
     try {
       const { recall: r } = instance();
       const hits = r.search(query, {
-        chatKey: args?.chatKey || null,
+        chatKey,
         limit: Math.min(12, Math.max(1, Number(args?.limit) || 5)),
         maxSnippets: 5,
         // 编码特异性·时段（v1.7.0）：模型主动检索也发生在"当下"，提取情境同样生效

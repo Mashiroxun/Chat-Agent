@@ -1,7 +1,7 @@
 {
   "id": "video-frames",
   "name": "视频抽帧",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "media",
   "description": "用 ffmpeg 把视频抽成若干张图片，让只能看图的模型也能理解视频内容。",

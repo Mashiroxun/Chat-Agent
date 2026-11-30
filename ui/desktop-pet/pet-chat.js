@@ -26,7 +26,8 @@ const state = {
   error: '',
   name: '对话',
   rendered: '',
-  pending: []      // 待发送的附件：[{path, name, size}]
+  pending: [],     // 待发送的附件：[{path, name, size}]
+  refreshSeq: 0    // 快照请求代次：8s 轮询与「发送后刷新」并发时，旧快照不许覆盖新消息
 };
 
 const scrollNearBottom = () => {
@@ -176,9 +177,18 @@ function render() {
 
 async function refresh() {
   if (!api) return;
+  // 2026-11-20 修（P2）：8 秒轮询和发送后的刷新可能同时在途。旧快照晚到时
+  // 会整份覆盖 state.messages，把刚发出去的那条冲掉（界面像"没发出去"）。
+  const seq = ++state.refreshSeq;
   let snap;
   try { snap = await api.snapshot(); }
-  catch (error) { state.error = `读取失败：${error?.message || error}`; render(); return; }
+  catch (error) {
+    if (seq !== state.refreshSeq) return;
+    state.error = `读取失败：${error?.message || error}`;
+    render();
+    return;
+  }
+  if (seq !== state.refreshSeq) return;   // 迟到响应：丢弃
   if (!snap || snap.ok === false) {
     state.error = snap?.error || '对话不可用';
     state.messages = [];
@@ -216,6 +226,9 @@ async function send() {
   try {
     const result = await api.send(text, files);
     if (result?.state) {
+      // ⚠️ 2026-11-20 复审（P2）：发送结果落地前先让在途快照作废 —— 8 秒轮询
+      //    可能在 send 之前就发出了，回包会把刚发出的消息整份冲掉（界面像没发出去）。
+      state.refreshSeq += 1;
       state.messages = result.state.messages || [];
       state.chatKey = String(result.state.chatKey || state.chatKey);
       state.chatName = String(result.state.chatName || state.chatName);
@@ -301,7 +314,8 @@ $('dev').addEventListener('click', () => api?.openDev?.());
 $('close').addEventListener('click', () => api?.hide?.());
 $('input').addEventListener('input', fitInput);
 $('input').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  // 229 = IME 提交候选词后的尾随 keydown，isComposing 可能已为 false，不能当发送。
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     void send();
   }

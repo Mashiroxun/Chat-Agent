@@ -84,7 +84,11 @@ export function normalizeInlineAt(text, { members = [], atUserId = '', allowConv
   }
 
   return src.replace(/@([^\s@()，。！？、,]{1,24})/g, (whole, rawName, offset) => {
-    const name = String(rawName).trim();
+    // 2026-11-27 BUGHUNT-W4 BUG-3：正则的排除集不含括号，群名片若自带
+    // "(QQ:100086)" 会被吞进 rawName；后续 label 比对失败，onebot.js 的
+    // 兜底追加真实 at QQ 又因为"看起来已带后缀"而跳过 → 真实号丢失。
+    // 这里把名字里自带的 (QQ:…) 剥掉，再按真实成员身份规范化。
+    const name = String(rawName).replace(/\(QQ:\d+\)\s*/g, '').trim();
     if (!name) return whole;
     // 已经带 QQ 后缀的跳过。
     // ⚠️ 必须用 replace 回调给的 offset —— 早先用 src.indexOf(whole) 永远定位到**第一处**，

@@ -44,6 +44,22 @@ export function forgeRoutes(deps, shared) {
   } = deps;
   const { bodyOf, createForgeProgress } = shared;
 
+  // 2026-11-27 修（P1）：客户端断开检测不能用 req.destroyed。
+  // Node 的 IncomingMessage 是 autoDestroy 流，readBody() 读完 body 后
+  // req.destroyed 恒为 true（探针实测 destroyed:true/complete:true/aborted:false），
+  // 用它判"客户端已走"会让每条正常请求在第一次工具调用就 abort，模型一个工具
+  // 都执行不了。改用显式事件标志：aborted / res 的 close（未正常结束时才算断开）。
+  const watchClientGone = (req, res) => {
+    let gone = false;
+    if (req && typeof req.on === 'function') {
+      req.on('aborted', () => { gone = true; });
+    }
+    if (res && typeof res.on === 'function') {
+      res.on('close', () => { if (!res.writableEnded) gone = true; });
+    }
+    return () => gone || (!!res && res.writableEnded === false && !!res.destroyed);
+  };
+
   return [
     {
       // 状态：插件是否启用 + 暂存区里有哪些草稿
@@ -90,15 +106,25 @@ export function forgeRoutes(deps, shared) {
       // 才能算出模型到底改了什么并展示 diff。这是第三方场景下最重要的透明度保障。
       method: 'POST', pattern: '/api/forge/import',
       handler: async ({ req, res, json }) => {
-        const body = await bodyOf(req);
-        const zipBase64 = typeof body.zipBase64 === 'string' ? body.zipBase64 : '';
+        // 前端承诺 8MB zip，base64 后约 10.7MB；bodyOf 默认只有 2MB，
+        // 稍大的包必 413（与 skills/import 的 12MB 口径不一致，R14 P2）。
+        const body = await readBody(req, { maxBytes: 12 * 1024 * 1024 }).catch((e) => {
+          if (e?.expose) throw e;
+          return {};
+        });
+        // 2026-11-28 修（审查 P3）：body=null（JSON 字面 null）时 typeof 抛 TypeError
+        // → 500；应给 400。与 bodyOf 的 null→{} 归一口径对齐。
+        const zipBase64 = typeof body?.zipBase64 === 'string' ? body.zipBase64 : '';
         if (!zipBase64) return json(res, 400, { ok: false, error: '没有收到 zip 内容' });
         // 导入会把 zip 解到暂存区，与正在进行的适配/升级互斥（body.draftId 为空时自动放行）。
         // ⚠️ 锁键必须等于**实际写入**的草稿 id：harness 在 draftId 存在时沿用该 id，
         //   否则新建。传进来的 id 先按同一套白名单规整，避免"锁旧 id、写新 id"。
         const requestedDraftId = typeof body.draftId === 'string' && body.draftId.trim()
           ? sanitizeDraftId(body.draftId) : '';
-        if (!lockForgeDraft(res, json, requestedDraftId, '导入')) return;
+        // ⚠️ 2026-11-18 修（P2）：空 draftId 不能再无条件过 sanitizeDraftId —— 它会返回
+        //   'draft'，于是所有"新建导入"共用同一个锁键，两个并发的新包导入互相 409。
+        //   这里只在非空时规整；空串交给锁函数按"新建"放行。
+        if (!lockForgeDraft(res, json, requestedDraftId ? sanitizeDraftId(requestedDraftId) : '', '导入')) return;
 
         const ctx = skillRuntimeContext();
         const impProv = skillManager.getCapabilityProviders('forge.import-zip', ctx)[0];
@@ -148,12 +174,13 @@ export function forgeRoutes(deps, shared) {
       // 完成后重跑闸门 + 算 diff，把"改了什么"如实回给前端。
       method: 'POST', pattern: '/api/forge/adapt',
       handler: async ({ req, res, json }) => {
+        const clientIsGone = watchClientGone(req, res);   // 2026-11-27：断开检测须在读完 body 前注册
         const body = await bodyOf(req);
         const draftId = String(body.draftId || '').trim();
         if (!draftId) return json(res, 400, { ok: false, error: '缺少 draftId' });
         const note = String(body.note || '').trim().slice(0, 1000);
         // 适配是一次几分钟的多轮写操作 —— 必须独占总个草稿（见 lockForgeDraft）
-        if (!lockForgeDraft(res, json, draftId, '适配')) return;
+        if (!lockForgeDraft(res, json, sanitizeDraftId(draftId), '适配')) return;
 
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('forge.draft', ctx);
@@ -175,6 +202,10 @@ export function forgeRoutes(deps, shared) {
         const t0 = Date.now();
         let round = 0;              // 跨段累计轮次（1 起；日志 tag 与进度都用它）
         let seg = 1;                // 当前段（续段时 +1）
+        // 2026-11-24 复核修：每段新建 AbortController，单段内的 req.destroyed 检查
+        //   只 break 内层工具循环；若本段已有写入，外层还会续段、用新 ac 继续计费。
+        //   用一个跨段持久标志记住"客户端已走"，续段前一并判掉。
+        let clientGone = false;
         let lastTipRound = 0;       // 上次推「快到点了」提醒的轮次（防每轮刷一条，2026-11-11）
         let timedOut = false;       // 段墙中止但**有进展**（进度已保留，可再次点击继续）
         let noProgressWall = false; // 段墙中止且**毫无进展**（环境问题，按失败处理）
@@ -363,6 +394,12 @@ export function forgeRoutes(deps, shared) {
                 if (!calls.length) { summary = typeof msg.content === 'string' ? msg.content : ''; break segments; }
                 messages.push(assistantHistoryEntry(msg, { tool_calls: calls }));
                 for (const call of calls) {
+                  // 2026-11-24 修（P2）：_shared.js 明确承诺"断开后循环内部应自行
+                  //   检查客户端收尾"，但三处写循环都只判超时。用户刷新页面
+                  //   后 Node 不会取消 handler，这里仍持续调 LLM 计费。断开即中止。
+                  // 2026-11-27 修（P1）：原判据 req.destroyed 在读完 body 后恒真，
+                  //   导致正常请求第一次工具调用就被 abort；改用事件标志 clientIsGone。
+                  if (clientIsGone()) { clientGone = true; ac.abort(new Error('客户端已断开')); break; }
                   if (ac.signal.aborted) break;
                   const name = call?.function?.name || '';
                   const argsRaw = call?.function?.arguments ?? '{}';
@@ -390,6 +427,7 @@ export function forgeRoutes(deps, shared) {
               clearTimeout(timer);
             }
 
+            if (clientGone) break;                        // 客户端已断开（跨段）→ 不再续段计费
             if (!wallHit) break;                          // 段内正常收尾（拿到总结/轮次用满）→ 不续段
             // 2026-11-11：判「有进展」要看**有没有真的改写草稿**，不能只看工具调用次数。
             //   原来用 trace.length —— 但 read_file / list_files 也会往里记，于是模型
@@ -464,6 +502,7 @@ export function forgeRoutes(deps, shared) {
       // 起草完成后**不自动安装** —— 必须用户在前面点确认（见下面 /api/forge/install）。
       method: 'POST', pattern: '/api/forge/draft',
       handler: async ({ req, res, json }) => {
+        const clientIsGone = watchClientGone(req, res);   // 2026-11-27：断开检测须在读完 body 前注册
         const body = await bodyOf(req);
         // 修改模式（带 draftId）下 requirement 允许为空 —— 原始需求从草稿元数据里取，
         // 输入框里装的是"本轮补充说明"（note）。新建模式 requirement 仍然必填。
@@ -474,7 +513,7 @@ export function forgeRoutes(deps, shared) {
         if (requirement.length > 2000) return json(res, 400, { ok: false, error: '需求描述过长（上限 2000 字）' });
         // 「继续修改」是在已有草稿上重写（reviseDraftId 非空）—— 必须和适配/安装互斥。
         // 新建草稿时还没有 id，不会冲突，acquire 会直接放行。
-        if (reviseDraftId && !lockForgeDraft(res, json, reviseDraftId, '起草')) return;
+        if (reviseDraftId && !lockForgeDraft(res, json, sanitizeDraftId(reviseDraftId), '起草')) return;
 
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('forge.draft', ctx);
@@ -786,6 +825,9 @@ export function forgeRoutes(deps, shared) {
               }
               messages.push(assistantHistoryEntry(msg, { tool_calls: calls }));
               for (const call of calls) {
+                // 2026-11-24 修（P2）：客户端断开即中止（与 adapt / upgrade 同口径）。
+                // 2026-11-27 修（P1）：改用事件标志，不用恒真的 req.destroyed。
+                if (clientIsGone()) { ac.abort(new Error('客户端已断开')); break; }
                 if (ac.signal.aborted) break;
                 const name = call?.function?.name || '';
                 const argsRaw = call?.function?.arguments ?? '{}';
@@ -960,7 +1002,7 @@ export function forgeRoutes(deps, shared) {
             human: true
           });
           if (out?.ok) {
-            log('info', `[forge] 人工确认：草稿 ${String(body.draftId)}（摘要 ${String(out.digest || '').slice(0, 12)}…，10 分钟内有效）`);
+            logger.info('routes', `[forge] 人工确认：草稿 ${String(body.draftId)}（摘要 ${String(out.digest || '').slice(0, 12)}…，10 分钟内有效）`);
           }
           return json(res, 200, { available: true, ...out });
         } catch (error) {
@@ -979,7 +1021,7 @@ export function forgeRoutes(deps, shared) {
         const body = await bodyOf(req);
         // 安装会按当前草稿内容落地 + 备份原版：草稿同时在改会让"闸门结论"与
         // "真正装进去的东西"不是同一份（前端有守卫，这里兜后端/多窗口）。
-        if (!lockForgeDraft(res, json, body.draftId, '安装')) return;
+        if (!lockForgeDraft(res, json, sanitizeDraftId(body.draftId), '安装')) return;
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('forge.install', ctx);
         if (!provs.length) return json(res, 200, { ok: false, available: false, error: '「扩展锻造台」插件未启用' });
@@ -1031,7 +1073,7 @@ export function forgeRoutes(deps, shared) {
         const body = await bodyOf(req);
         // 丢弃是破坏性的：正在适配/升级时把草稿删掉，那条请求会继续往同一个
         // draftId 写文件，"删掉的草稿自己复活"（前端也有守卫，这里兜后端）。
-        if (!lockForgeDraft(res, json, body.draftId, '丢弃')) return;
+        if (!lockForgeDraft(res, json, sanitizeDraftId(body.draftId), '丢弃')) return;
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('forge.discard', ctx);
         if (!provs.length) return json(res, 200, { ok: false, available: false, error: '「扩展锻造台」插件未启用' });
@@ -1075,13 +1117,14 @@ export function forgeRoutes(deps, shared) {
       // 对话升级：模型读草稿副本、按用户的升级要求修改，改完自动跑闸门 + 对比原版
       method: 'POST', pattern: '/api/forge/upgrade',
       handler: async ({ req, res, json }) => {
+        const clientIsGone = watchClientGone(req, res);   // 2026-11-27：断开检测须在读完 body 前注册
         const body = await bodyOf(req);
         const draftId = String(body.draftId || '').trim();
         const note = String(body.note || '').trim().slice(0, 2000);
         if (!draftId) return json(res, 400, { ok: false, error: '缺少 draftId' });
         if (!note) return json(res, 400, { ok: false, error: '缺少升级要求（note）' });
         // 与适配同一把锁：升级也是一次几分钟的多轮写操作
-        if (!lockForgeDraft(res, json, draftId, '升级')) return;
+        if (!lockForgeDraft(res, json, sanitizeDraftId(draftId), '升级')) return;
 
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('forge.draft', ctx);
@@ -1217,6 +1260,9 @@ export function forgeRoutes(deps, shared) {
               if (!calls.length) { summary = typeof msg.content === 'string' ? msg.content : ''; break; }
               messages.push(assistantHistoryEntry(msg, { tool_calls: calls }));
               for (const call of calls) {
+                // 2026-11-24 修（P2）：客户端断开即中止（与 adapt / draft 同口径）。
+                // 2026-11-27 修（P1）：改用事件标志，不用恒真的 req.destroyed。
+                if (clientIsGone()) { ac.abort(new Error('客户端已断开')); break; }
                 if (signal.aborted) break;
                 const name = call?.function?.name || '';
                 const argsRaw = call?.function?.arguments ?? '{}';
@@ -1317,7 +1363,7 @@ export function forgeRoutes(deps, shared) {
         const body = await bodyOf(req);
         // 与 install 同理：落地前必须确保草稿没在被改写
         const draftKey = String(body.draftId || '').trim();
-        if (draftKey && !lockForgeDraft(res, json, draftKey, '升级安装')) return;
+        if (draftKey && !lockForgeDraft(res, json, sanitizeDraftId(draftKey), '升级安装')) return;
         // 再按**目标目录**上一把锁：升级安装与回滚写同一个 plugins/<dir> / skills/<dir>，
         // 二者 draftId 不同（回滚根本没有草稿），只锁草稿拦不住交叉覆盖（2026-11-16 审计修）。
         const targetKey = forgeTargetLockKey(body.kind, body.dir);

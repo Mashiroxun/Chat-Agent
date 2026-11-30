@@ -40,7 +40,18 @@
   background: rgba(255, 255, 255, .95);
   box-shadow: 0 1px 4px rgba(0, 0, 0, .2);
   align-self: center;
-  font-size: 14px; font-weight: 900;
+  /* 2026-11-26：用户要求再粗一点。font-weight 已到 900（雅黑没有更重的字面），
+     用极细描边把笔画补厚半档 —— 比换字体/加粗整个顶栏稳得多。
+     比例对齐托盘图标（assets/icon.png）：Q 墨迹占白底约 64%×68%，
+     所以字号取 16.5px（15px 时只有 59%×61%，显得偏小）。
+     padding 不是留白：雅黑大写字形的墨迹中心比 em 框偏右下（Q 的尾巴更明显）。
+     2026-11-26 四调：第三版把字母推得偏右了，用户觉得视觉重心差一点；
+     把水平补正从"左 0.3px"改成"右 0.6px"（往回拉约 0.5px），垂直保持偏下 1.5px。
+     10 倍渲染实测：左 4.6 / 右 4.2、上 5.1 / 下 3.1，水平重心基本居中、垂直略偏下。
+     box-sizing:border-box，白底仍是 22×22。 */
+  font-size: 16.5px; font-weight: 900;
+  -webkit-text-stroke: .45px currentColor;
+  padding: 1px .6px 0 0;
   color: var(--topbar-2); line-height: 1;
 }
 .brand-sub {
@@ -979,6 +990,19 @@ tr.quote-selected td { background: color-mix(in srgb, var(--accent) 10%, transpa
 }
 .bubble-assistant .asr-label { color: var(--muted); font-size: 11px; margin-bottom: 4px; }
 
+/* 会话详情里的模型推理（reasoning）：复用 .collapsible 的折叠行为，
+   但去掉卡片外观 —— 它是气泡内的一段说明，不是独立卡片。
+   默认收起，避免把详情页撑成文字墙；展开状态按 data-key 记住。 */
+.msg-flow .rsn-block {
+  border: 0; background: transparent; box-shadow: none;
+  margin: 0 0 6px; padding: 0;
+}
+.msg-flow .rsn-block > summary { padding: 0; font-size: 11px; color: var(--muted); }
+.msg-flow .rsn-block .coll-body {
+  padding: 5px 0 0; font-family: inherit; font-size: 12px; color: var(--muted);
+  max-height: 260px; line-height: 1.65;
+}
+
 /* 会话详情工具卡片：浮起的小板 */
 .tool-card-flow {
   border: 1px solid var(--border);
@@ -1013,4 +1037,54 @@ tr.quote-selected td { background: color-mix(in srgb, var(--accent) 10%, transpa
   box-shadow: var(--inset-edge);
   color: var(--red); border-radius: 10px; padding: 10px 14px; white-space: pre-wrap;
 }
+
+/* ── 左栏搜索 / 筛选（2026-11-26）────────────────────────────────────────
+   会话、消息存档、记忆三个左栏共用一套手感：搜索框 + 状态胶囊 + 匹配计数。
+   高度与列表头现有按钮对齐（22–26px），不改变左栏宽度。 */
+#session-list .list-head,
+#chat-list .list-head,
+#memory-list .list-head { flex-wrap: wrap; }
+.list-head-row {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; flex: 1 1 100%; min-width: 0;
+}
+.list-filter {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  flex: 1 1 100%; min-width: 0; margin-top: 7px;
+}
+.list-search {
+  flex: 1 1 120px; min-width: 0; height: 26px;
+  padding: 0 9px; border: 1px solid var(--border); border-radius: 7px;
+  background: var(--inset-bg); color: var(--text); font: inherit; font-size: 12px;
+  outline: none;
+}
+.list-search::placeholder { color: var(--muted); }
+.list-search:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.filter-chips { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.filter-chip {
+  height: 22px; padding: 0 8px; border: 1px solid var(--border);
+  border-radius: 999px; background: transparent; color: var(--muted);
+  font: inherit; font-size: 11px; line-height: 20px; cursor: pointer;
+}
+.filter-chip:hover { color: var(--text); border-color: var(--muted); }
+.filter-chip.on {
+  color: var(--accent); border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.list-filter-count { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.list-check {
+  display: inline-flex; align-items: center; gap: 4px;
+  color: var(--muted); font-size: 11px; white-space: nowrap; cursor: pointer;
+}
+.list-check input { margin: 0; }
+.chat-del-all { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.chat-del-all input { margin: 0; }
+.cc-filter { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; padding: 0 2px 6px; }
+.cc-filter[hidden] { display: none; }
+.cc-filter-set { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.cc-filter-set[hidden] { display: none; }
+
 

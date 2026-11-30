@@ -35,7 +35,18 @@ function read() {
     if (t.charCodeAt(0) === 0xFEFF) t = t.slice(1);
     const j = JSON.parse(t);
     return Array.isArray(j.memes) ? j.memes : [];
-  } catch {
+  } catch (e) {
+    // ⚠️ 2026-11-18 修（P2）：解析失败先把原文件改名留证，再回落空库。
+    //   否则下一次 write() 会用"只有一条新梗"整份覆盖，历史梗全部消失（无备份）。
+    //   这是 schedule 在 2026-10-14 修过的同一条链，这里没跟上。
+    try {
+      const st = fs.statSync(FILE);
+      if (st.size > 0) {
+        const bak = `${FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+        fs.renameSync(FILE, bak);
+        console.error(`[knowledge-memes] memes.json 解析失败（${e?.message || e}），原文件已备份到 ${bak}`);
+      }
+    } catch { /* 文件不存在 / 改名失败：保持原状 */ }
     return [];
   }
 }
@@ -76,13 +87,16 @@ function bigrams(s) {
   return out;
 }
 
-/** 保存一条条目；同名（忽略大小写）视为同一条，累加 uses 而不是新增。 */
+/** 保存一条条目；同名（忽略大小写与标点/空白差异）视为同一条，累加 uses 而不是新增。 */
 export function saveMeme({ text, tags = [], note = '', kind = 'meme' } = {}) {
   const body = String(text || '').trim().slice(0, 120);
   if (!body) return { ok: false, error: '内容不能为空' };
   const list = read();
-  const key = body.toLowerCase();
-  const existing = list.find((m) => String(m.text || '').toLowerCase() === key);
+  // 2026-11-28 修（审查 P3）：去重键原来是小写全等 —— 模型复述同一条梗时多打
+  // 一个标点/空格就重复入库。归一化（去空白与常用标点、转小写）后再比对。
+  const norm = (s) => String(s || '').toLowerCase().replace(/[\s，。！？、；：""''「」…,.!?;:'"~\-]+/g, '');
+  const key = norm(body);
+  const existing = list.find((m) => norm(m.text) === key);
   if (existing) {
     existing.uses = (existing.uses || 0) + 1;
     existing.updatedAt = Date.now();

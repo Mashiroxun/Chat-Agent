@@ -937,6 +937,100 @@ test('generation/cancel：旧流水线被 cancel 后自检退出，不再写 pen
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
+// ── 发版窗口：version.json 已推进 / Release 还是 draft ──────────────────────
+// 流水线的顺序是「推 tag → 建 draft Release + 补丁 → 人工传全量包 → 发布」。
+// 在"已推 version.json、Release 还没发布"的窗口里，resolveRelease（读
+// releases/latest）拿到的是上一版。旧行为：job 直接回 idle「已是最新」——
+// 可首页刚弹过「发现新版本」，用户点完一键更新看到这句只会以为更新坏了。
+const cmpSemverForTest = (a, b) => {
+  const pa = String(a).split('.').map(Number);
+  const pb = String(b).split('.').map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+};
+
+async function waitForJob(svc, want, timeoutMs = 4000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const st = svc.status();
+    if (want.includes(st.state)) return st;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return svc.status();
+}
+
+async function makeDraftWindowService(tmp, { advertised, releaseTag }) {
+  const server = http.createServer((req, res) => {
+    res.setHeader('Content-Type', 'application/json');
+    if (String(req.url).startsWith('/version.json')) {
+      res.end(JSON.stringify({ version: advertised }));
+      return;
+    }
+    res.end(JSON.stringify({
+      tag_name: releaseTag,
+      assets: [{ name: `patch-${releaseTag.replace(/^v/, '')}.zip`, browser_download_url: 'http://127.0.0.1:9/p.zip', size: 1, digest: null }]
+    }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const svc = createSelfUpdateService({
+    appDir: tmp,
+    log: () => {},
+    getConfig: () => ({
+      update: {
+        releaseApi: `http://127.0.0.1:${port}/releases/latest`,
+        checkUrl: `http://127.0.0.1:${port}/version.json`
+      }
+    }),
+    localVersion: () => '0.4.9.5',
+    compareSemver: cmpSemverForTest
+  });
+  return { svc, close: async () => { server.closeAllConnections?.(); await new Promise((r) => server.close(r)); } };
+}
+
+test('apply：version.json 已推进、Release 还是 draft → 明确报「发布中」，不谎报已是最新', async () => {
+  const tmp = mkTmp();
+  const { svc, close } = await makeDraftWindowService(tmp, { advertised: '0.4.9.6', releaseTag: 'v0.4.9.5' });
+  try {
+    await svc.apply();
+    const st = await waitForJob(svc, ['error', 'idle']);
+    assert.equal(st.state, 'error', '不能把"Release 还没发布"当成"已是最新"');
+    assert.match(st.error, /0\.4\.9\.6/);
+    assert.match(st.error, /发布中/);
+    assert.match(st.error, /去下载/);
+  } finally { await close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('apply：更新源与 Release 一致时仍然如实报「已是最新」', async () => {
+  const tmp = mkTmp();
+  const { svc, close } = await makeDraftWindowService(tmp, { advertised: '0.4.9.5', releaseTag: 'v0.4.9.5' });
+  try {
+    await svc.apply();
+    const st = await waitForJob(svc, ['error', 'idle']);
+    assert.equal(st.state, 'idle');
+    assert.equal(st.message, '已是最新');
+  } finally { await close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('runJanitor：更新结果里的目标版本会进日志（成功/失败都能看出升到了哪版）', () => {
+  const tmp = mkTmp();
+  const logs = [];
+  write(path.join(tmp, UPDATE_ARTIFACTS.result),
+    JSON.stringify({ ok: true, type: 'patch', version: '9.9.9', message: '补丁已应用（3 个文件）' }));
+  runJanitor(tmp, (line) => logs.push(String(line)));
+  assert.ok(logs.some((l) => l.includes('v9.9.9')), `成功日志必须带版本号：${logs.join(' | ')}`);
+
+  write(path.join(tmp, UPDATE_ARTIFACTS.result),
+    JSON.stringify({ ok: false, type: 'full', version: '9.9.9', error: '磁盘满' }));
+  const logs2 = [];
+  runJanitor(tmp, (line) => logs2.push(String(line)));
+  assert.ok(logs2.some((l) => l.includes('v9.9.9')), `失败日志也要带目标版本：${logs2.join(' | ')}`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
 // ── 助手进程 fail-closed：路径逃逸 / 缺 sha256（2026-11-16 审查）───────────────
 test('applyPatchFromStaging：safeRel 拒绝 ../、绝对路径、盘符、反斜杠与不可信段，fail-closed', async () => {
   const tmp = mkTmp();
@@ -1011,5 +1105,42 @@ test('runStartupSelfCheck：依赖 exports 用 * 通配符时不误报安装不�
   const result = runStartupSelfCheck(tmp);
   const entryProblems = result.problems.filter((p) => p.type === 'dep-entry');
   assert.deepEqual(entryProblems, [], `通配符目标被误报：${JSON.stringify(entryProblems)}`);
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+// ── BUG-2 回归（2026-11-17）：full 替换中途抛错，回滚账本不丢 ──────────────
+test('applyFullFromStaging：中途 rename 失败时，调用方传入的 moved 账本仍保留已备份条目', () => {
+  const tmp = mkTmp();
+  const rootDir = tmp;
+  const staging = path.join(tmp, '.update-staging');
+  const backup = path.join(tmp, '.update-old');
+  // 旧安装：一个文件；新包：两个条目，其中 second 是新版本独有。
+  write(path.join(rootDir, 'QQ Agent.exe'), 'old exe');
+  write(path.join(rootDir, 'resources', 'app', 'electron', 'main.js'), '// old main');
+  write(path.join(rootDir, 'resources', 'app', 'package.json'), JSON.stringify({ name: 'qq-agent', version: '0.4.9.4', main: 'electron/main.js' }));
+  buildFullStaging(staging);
+  // 制造中途失败：让第二个 staging 条目变成一个无法 rename 的形状（目录占用）。
+  // 用 fs.renameSync 的 monkeypatch 在第二次 rename 抛错，精确控制中断点。
+  const realRename = fs.renameSync;
+  let renameCount = 0;
+  fs.renameSync = function (...args) {
+    renameCount += 1;
+    if (renameCount === 2) throw new Error('模拟替换中途失败');
+    return realRename.apply(this, args);
+  };
+  const moved = [];   // 调用方持有的账本（修复后必须原地填充）
+  let threw = false;
+  try {
+    applyFullFromStaging({ staging, rootDir, backupDir: backup, moved });
+  } catch (e) {
+    threw = /模拟替换中途失败/.test(String(e.message));
+  } finally {
+    fs.renameSync = realRename;
+  }
+  assert.equal(threw, true, '应如实在第二个条目处抛错');
+  // 核心断言：即使抛错，已完成的第一个条目也在账本里，回滚能据此回收。
+  assert.ok(moved.length >= 1, '异常中断时调用方账本不能是空的（BUG-2）');
+  assert.equal(moved[0].name, 'QQ Agent.exe');
+  assert.equal(moved[0].backedUp, true);
   fs.rmSync(tmp, { recursive: true, force: true });
 });

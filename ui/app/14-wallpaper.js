@@ -23,6 +23,11 @@
 // ── 本页模块状态（经典脚本，全局名一律 wp 前缀防撞）──────────────────────
 const WP_STORE_KEY = 'wp-console-bg';   // localStorage：{ id,title,kind,blur,dim,monet,fit }
 let wpItems = [];
+// 上一次渲染时服务端的模块设置（用于判断页面重建时输入框里是否有未保存改动）
+let wpLastSettings = null;
+// 列表加载失败时把未保存的输入暂存在这里：错误页没有白名单/勾选框，等下次
+// 成功渲染再回填（否则一次刷新失败就把用户手打的内容彻底弄丢）。
+let wpPendingDraft = null;
 let wpLoadSeq = 0;
 let wpAnalyzeSeq = 0;   // 换壁纸期间旧分析结果晚到时作废
 
@@ -30,13 +35,17 @@ function wpCfgLoad() {
   try { return JSON.parse(localStorage.getItem(WP_STORE_KEY) || '') || null; } catch { return null; }
 }
 function wpCfgSave(cfg) {
+  // 2026-11-19 修（第三轮 P2）：用户 UI 保存也要更新 wpLocalWriteAt。原来只有
+  // wpCfgSaveLocal（拉取结果写回）更新这个时间戳，wpPullState 用它丢弃
+  // 「拉取期间被本地写覆盖」的过期响应 —— 用户经 UI 换壁纸走的是这里，
+  // 不碰时间戳 → 拉取在途时选了新壁纸，守卫失效，旧远端响应把新选择覆盖回去。
+  wpLocalWriteSeq += 1;   // 单调序号守卫，见 wpPullState
   try { cfg ? localStorage.setItem(WP_STORE_KEY, JSON.stringify(cfg)) : localStorage.removeItem(WP_STORE_KEY); }
   catch { /* 存储满/被禁用时静默：本功能纯装饰 */ }
   wpPushState(cfg);   // 同步给后端（机器人技能/多窗口一致性），失败静默
 }
 function wpMediaUrl(id, kind) {
-  const t = typeof CONSOLE_MARKER === 'string' ? `&token=${encodeURIComponent(CONSOLE_MARKER)}` : '';
-  return `/api/wallpaper/file?id=${encodeURIComponent(id)}&kind=${kind === 'preview' ? 'preview' : 'media'}${t}`;
+  return withConsoleToken(`/api/wallpaper/file?id=${encodeURIComponent(id)}&kind=${kind === 'preview' ? 'preview' : 'media'}`);
 }
 
 // ── 莫奈取色 + 智能取景（canvas 像素分析，纯前端，零后端依赖）──────────
@@ -459,13 +468,20 @@ function wpApplyText(cfg) {
 /** 按 localStorage 配置铺/清背景层。可重复调用（幂等）。 */
 /* 底色不透明度 = 100 时给 html 挂 data-wp-veil='on'，由 wpGlassCss 里那条规则
    把残留的壁纸层/压暗罩收起来（见那边的注释）。真值在 config.ui.frameAlpha。 */
-function wpSyncVeil() {
+function wpSyncVeil(uiArg = null) {
   try {
-    const fa = Math.round(Number(state?.config?.ui?.frameAlpha ?? 100));
-    if (Number.isFinite(fa) && fa >= 100) document.documentElement.setAttribute('data-wp-veil', 'on');
+    const ui = uiArg || (state && state.config && state.config.ui);
+    // 2026-11-25 修（P1）：配置尚未加载时不要按默认 100 处理 —— 那会在开机首帧
+    //   给 html 挂 data-wp-veil='on'，把用户已选的壁纸层整块 display:none；
+    //   之后 applyUiCustom 虽然把底色改透明，但没人重算遮罩，壁纸一直不显示。
+    //   未知 ≠ 100：直接不动，等 applyUiCustom 就绪后通过 window.wpSyncVeil 重算。
+    if (!ui || !Number.isFinite(Number(ui.frameAlpha))) return;
+    const fa = Math.round(Number(ui.frameAlpha));
+    if (fa >= 100) document.documentElement.setAttribute('data-wp-veil', 'on');
     else document.documentElement.removeAttribute('data-wp-veil');
   } catch { /* state 还没就绪 */ }
 }
+try { window.wpSyncVeil = wpSyncVeil; } catch { /* ignore */ }
 
 /* 改「底色不透明度」（config.ui.frameAlpha）的唯一入口：即时生效 + 落盘 + 同步设置页滑条。
    「用底色遮住」按钮传 100，选壁纸时传 0 —— 两边必须走同一套，否则一个改了 DOM、
@@ -490,7 +506,9 @@ function wpSetFrameAlpha(v) {
     // 只上报一个键：后端 updateConfig 是 deepMerge，不会动别的字段
     if (typeof api === 'function') {
       api('/api/config', { method: 'POST', body: JSON.stringify({ ui: { frameAlpha: next } }) })
-        .then((r) => { if (r?.config?.ui) state.config.ui = r.config.ui; })
+        // 本地 state/CSS 已在这一步之前同步写好；**不要**再用响应回写 —— 两条
+        // 反方向的请求（遮住 ↔ 选壁纸）乱序返回时，慢的旧回包会把刚设的值写回去，
+        // 下次 wpSyncVeil() 就会把壁纸重新藏起来（2026-11-20 复审 P2）。
         .catch(() => { /* 存不下就只本次生效 */ });
     }
   } catch { /* state 结构变化时忽略 */ }
@@ -602,10 +620,47 @@ setInterval(wpEnsureVideoPlaying, 3000);
 const WP_CFG_FIELDS = ['id', 'title', 'kind', 'blur', 'dim', 'monet', 'fit'];
 function wpPushState(cfg) {
   if (typeof api !== 'function') return;
-  api('/api/wallpaper/state', {
-    method: 'POST',
-    body: JSON.stringify(wpCfgCanonical(cfg))
-  }).catch(() => { /* 旧后端/离线：本地照常 */ });
+  // 2026-11-26 终审（P3）：同一时间只允许一个 POST 在途，后来的保存合并成最后一版。
+  //   旧实现允许连点滑条时多个完整快照并发 POST，服务端落盘顺序不保证 → 拉回来
+  //   可能是较早的快照，界面“自己跳回刚才的位置”。
+  if (wpPushInFlight) { wpPushQueued = cfg; wpPushPending = 1; return; }
+  wpPushInFlight = true;
+  // 2026-11-26 外部审查（P3）：记录在途推送。wpPullState 若在 POST 完成前拿到旧远端值，
+  //   会因为“startSeq 已经包含这次本地写”而把刚选的壁纸覆盖回去；有在途推送时先不采纳远端。
+  wpPushPending = 1;
+
+  const onSettled = () => {
+    wpPushInFlight = false;
+    if (wpPushQueued) {
+      const next = wpPushQueued;
+      wpPushQueued = null;
+      wpPushState(next);       // 继续占住 wpPushPending，不让旧远端值插进来
+      return;
+    }
+    wpPushPending = 0;
+    // 在途期间被丢弃的远端变更：推送落地后补拉一次（否则机器人换壁纸的事件
+    // 会被永久吞掉，直到下一次 wallpaper-changed 或重启）。
+    if (wpPullRetry) {
+      wpPullRetry = false;
+      setTimeout(() => { try { wpPullState(); } catch { /* ignore */ } }, 0);
+    }
+  };
+
+  let req;
+  try {
+    req = api('/api/wallpaper/state', {
+      method: 'POST',
+      body: JSON.stringify(wpCfgCanonical(cfg))
+    });
+  } catch {
+    onSettled();
+    return;
+  }
+  if (!req || typeof req.catch !== 'function') {
+    onSettled();
+    return;
+  }
+  return req.catch(() => { /* 旧后端/离线：本地照常 */ }).finally(onSettled);
 }
 function wpCfgCanonical(cfg) {
   if (!cfg || !cfg.id) return null;
@@ -626,9 +681,27 @@ function wpCfgCanonical(cfg) {
 }
 async function wpPullState() {
   if (typeof api !== 'function') return;
+  // 2026-11-18 修（P2）：拉取期间用户可能刚选完壁纸（本地已写、POST 还在途中），
+  // 这次拉到的还是旧远端值 → 原来会把旧值覆盖回本地。记下发起时刻，
+  // 返回时若本地在期间被写过就丢弃这次结果。
+  // 2026-11-23 修（P3）：用单调序号替代毫秒时间戳，消除"拉取发起与本地写同一毫秒"
+  // 时 startedAt === wpLocalWriteAt 导致守卫失效、旧响应覆盖新选择的问题。
+  const startSeq = wpLocalWriteSeq;
   try {
     const r = await api('/api/wallpaper/state');
+    if (wpLocalWriteSeq !== startSeq) return;   // 期间本地已更新，丢弃过期响应
+    if (wpPushPending > 0) { wpPullRetry = true; return; }   // 本地 POST 在途：落地后补拉
     if (!r?.ok || !('cfg' in r)) return;   // 旧后端没有这个接口
+    // 墓碑：后端明确记过「主动关闭」。即使 wallpaper-changed 的 SSE 丢了，
+    // 这一拉也要清本地；否则下面的「远端空 → 推回本地」会把刚关掉的壁纸复活。
+    if (!r.cfg && r.offAt) {
+      if (wpCfgLoad()) {
+        wpCfgSaveLocal(null);
+        wpRenderBackground();
+        if (document.getElementById('wallpaper-page')?.offsetParent !== null) loadWallpaperPage();
+      }
+      return;
+    }
     const remote = wpCfgCanonical(r.cfg);
     const local = wpCfgLoad();
     const localCanon = wpCfgCanonical(local);
@@ -648,7 +721,15 @@ async function wpPullState() {
     }
   } catch { /* 静默 */ }
 }
+let wpLocalWriteAt = 0;
+let wpLocalWriteSeq = 0;   // 单调序号：与 wpPullState 的 startSeq 比对，替代毫秒时间戳
+let wpPushPending = 0;     // 0/1：是否有本地推送意图（在途或排队）；>0 时不采纳远端拉取结果
+let wpPushInFlight = false; // 当前是否有 POST 在途
+let wpPushQueued = null;    // 在途期间的最新一次本地快照（合并为一次补推）
+let wpPullRetry = false;    // 推送在途时丢弃过远端结果 → 落地后补拉一次
 function wpCfgSaveLocal(cfg) {
+  wpLocalWriteAt = Date.now();   // 保留：其它旧逻辑可能还在读
+  wpLocalWriteSeq += 1;          // 新守卫：wpPullState 用它丢弃"拉取期间被本地写覆盖"的过期响应
   try { cfg ? localStorage.setItem(WP_STORE_KEY, JSON.stringify(cfg)) : localStorage.removeItem(WP_STORE_KEY); }
   catch { /* 静默 */ }
 }
@@ -944,6 +1025,29 @@ async function loadWallpaperPage() {
   // 进页先按当前 frameAlpha 把「盖住壁纸」的状态对齐一次（首屏 state 未必就绪）
   wpSyncVeil();
   const seq = ++wpLoadSeq;
+  // ⚠️ 2026-11-20 修（P2）：这个函数会整页重建（点刷新 / 在 QQ 里让机器人换壁纸
+  //    触发的远端同步都会走这里）。用户在小红车目录 / 管家白名单里手打了一半的值
+  //    会被"已保存值"无声盖掉。先记下"有未保存改动"的那几项，画完再回填。
+  const prevSet = wpLastSettings || {};
+  const pend = wpPendingDraft;
+  const keepUi = {
+    dir: pend ? pend.dir : $('#wp-wedir')?.value,
+    wh: pend ? pend.wh : $('#wp-whitelist')?.value,
+    llm: pend ? pend.llm : $('#wp-llm-c')?.checked,
+    scroll: (() => { const h = box.closest('.model-modal-body'); return h ? h.scrollTop : 0; })()
+  };
+  const dirtyDir = keepUi.dir != null && keepUi.dir !== String(prevSet.wallpaperEngineDir || '');
+  const dirtyWh = keepUi.wh != null && keepUi.wh !== String(prevSet.whitelist || '');
+  const dirtyLlm = keepUi.llm != null && keepUi.llm !== (prevSet.llmControl === true);
+  // 失败页只有「安装目录」一个输入框：能回填的先回填，其余（白名单/勾选）
+  // 暂存到 wpPendingDraft，等下次成功渲染再补。
+  const keepDraftOnFail = () => {
+    if (dirtyDir || dirtyWh || dirtyLlm) {
+      wpPendingDraft = { dir: keepUi.dir, wh: keepUi.wh, llm: keepUi.llm };
+    }
+    const di = $('#wp-dir-input');
+    if (di && keepUi.dir) di.value = keepUi.dir;
+  };
   box.innerHTML = '<div class="muted" style="padding:20px">正在扫描壁纸库…</div>';
   let data;
   try {
@@ -952,12 +1056,14 @@ async function loadWallpaperPage() {
     if (seq !== wpLoadSeq) return;
     box.innerHTML = wpMissingHtml(String(e?.message || e));
     wpBindMissing();
+    keepDraftOnFail();
     return;
   }
   if (seq !== wpLoadSeq) return;
   if (!data.ok) {
     box.innerHTML = wpMissingHtml(String(data.error || '未知错误'));
     wpBindMissing();
+    keepDraftOnFail();
     return;
   }
   wpItems = data.items || [];
@@ -969,6 +1075,9 @@ async function loadWallpaperPage() {
     const all = (typeof state !== 'undefined' && state.config) || await api('/api/config');
     wpSettings = all?.skills?.wallpaper || {};
   } catch { /* 读不到就留空：输入框空着，保存时照常可写 */ }
+  // 上面又 await 了一次（/api/config）。期间用户可能点了「刷新」/返回设置页，
+  // 代次已前进 —— 此时再写 box 会把旧页面画到新页面上。
+  if (seq !== wpLoadSeq) return;
   // kind 自愈：本地因某次瞬态错误被降级成 still（视频加载失败会持久降级），
   // 但列表最新认定它是可播视频（原生视频或已导入的动态循环）时，自动升回
   // video 并重铺背景 —— 不用用户手点一遍才恢复。
@@ -981,6 +1090,23 @@ async function loadWallpaperPage() {
     }
   }
   box.innerHTML = wpPageHtml(data, cfg, wpSettings);
+  wpLastSettings = wpSettings;
+  // 回填未保存的输入（只回填"确实和上次服务端值不同"的那些，避免覆盖远端新值）
+  if (dirtyDir) { const el = $('#wp-wedir'); if (el) el.value = keepUi.dir; }
+  if (dirtyWh) { const el = $('#wp-whitelist'); if (el) el.value = keepUi.wh; }
+  if (dirtyLlm) {
+    const el = $('#wp-llm-c');
+    if (el) {
+      el.checked = keepUi.llm;
+      const w = $('#wp-whitelist');
+      if (w) w.disabled = !keepUi.llm;
+    }
+  }
+  if (keepUi.scroll) {
+    const h = box.closest('.model-modal-body');
+    if (h) h.scrollTop = keepUi.scroll;
+  }
+  wpPendingDraft = null;   // 已成功渲染：暂存的草稿已经回填或确认无需回填
 
   // 回设置（页头左起第一颗）。正常态和空状态都有这颗按钮，绑法一致。
   $('#wp-back')?.addEventListener('click', wpBackToSettings);
@@ -988,11 +1114,19 @@ async function loadWallpaperPage() {
   // 小红车目录：「浏览…」按钮弹原生目录选择框（点输入框本身不弹，留给手填/粘贴）。
   // 这里**不自动保存** —— 同一行还有管家白名单，一起点「保存设置」才合理。
   wpBindDirPicker($('#wp-wedir'), $('#wp-wedir-browse'));
+  // 勾选「聊天里可控制壁纸」即时解锁/锁定白名单输入框（保存前也要能填）——
+  // 旧实现 disabled 只在渲染时算一次，勾上保存后输入框仍是灰的，本视图内填不了。
+  $('#wp-llm-c')?.addEventListener('change', (e) => {
+    const w = $('#wp-whitelist');
+    if (w) w.disabled = !e.target.checked;
+  });
   // 模块设置保存：只上报这两个键（后端 updateConfig 是 deepMerge，不会碰别的字段）。
   $('#wp-settings-save')?.addEventListener('click', async () => {
     const btn = $('#wp-settings-save');
     const msg = $('#wp-settings-msg');
     const nextLlm = !!$('#wp-llm-c')?.checked;
+    // 本次加载时的值（保存后不能用它比"有没有变"——那会永远显示"没变"）
+    const wasLlm = wpSettings?.llmControl === true;
     const patch = { skills: { wallpaper: {
       wallpaperEngineDir: ($('#wp-wedir')?.value || '').trim(),
       whitelist: ($('#wp-whitelist')?.value || '').trim(),
@@ -1006,9 +1140,13 @@ async function loadWallpaperPage() {
       if (r?.config?.skills?.wallpaper && typeof state !== 'undefined' && state.config) {
         state.config.skills = { ...(state.config.skills || {}), wallpaper: r.config.skills.wallpaper };
       }
+      // 记住这次保存后的值：同一次停留里再点一次「保存设置」时，
+      // "有没有改动"要跟上次保存比，而不是跟进入页面时的快照比。
+      wpSettings = { ...wpSettings, llmControl: nextLlm };
+      wpLastSettings = wpSettings;
       if (msg) {
         // 工具注册发生在 setup（启动时），改完必须重启 —— 说清楚，别让人以为保存就生效。
-        msg.textContent = nextLlm !== (wpSettings?.llmControl === true)
+        msg.textContent = nextLlm !== wasLlm
           ? '已保存。聊天工具开关要重启应用才生效'
           : '已保存（目录下次扫描生效）';
       }
@@ -1065,7 +1203,7 @@ async function loadWallpaperPage() {
           //   典型症状是"刚在设置页改好的背景图，拖一下透明度就退回去了"。
           //   后端 updateConfig 是 deepMerge，只给一个键就只动这一个键。
           api('/api/config', { method: 'POST', body: JSON.stringify({ ui: { panelAlpha: pct } }) })
-            .then((r) => { if (r?.config?.ui) state.config.ui = r.config.ui; })
+            // 同上：本地已同步，回写只会在乱序响应时把旧值带回来。
             .catch(() => { /* 存不下就只本次生效 */ });
         }
       }
@@ -1080,12 +1218,15 @@ async function loadWallpaperPage() {
     const fire = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      // 2026-11-25 修（P2）：没选壁纸时也先给视觉反馈，等点壁纸时由
+      //   wp-cell 读取当前控件值一起落盘；原实现在 !c.id 时直接 return，
+      //   用户以为点了没反应。
+      $$('.wp-sw', box).forEach((x) => x.classList.toggle('on', x === sw));
       const c = wpCfgLoad();
       if (!c?.id) return;
       c.text = sw.dataset.textKey || 'theme';
       wpCfgSave(c);
       wpApplyText(c);
-      $$('.wp-sw', box).forEach((x) => x.classList.toggle('on', x === sw));
     };
     sw.addEventListener('click', fire);
     sw.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') fire(e); });
@@ -1110,12 +1251,24 @@ async function loadWallpaperPage() {
       const it = wpItems.find((x) => x.id === cell.dataset.id);
       if (!it) return;
       const cur = wpCfgLoad() || {};
+      // 2026-11-25 修（P2）：用户可能先调模糊/压暗/取景/莫奈/字色、后选壁纸。
+      //   那些控件的 change 在"还没选壁纸"时不会落盘，原实现选壁纸时只读
+      //   localStorage 的旧值，于是刚调的参数被静默丢弃、控件与实际配置打架。
+      //   这里以**当前控件值**为准（控件不存在/非法才回退到旧配置）。
+      const ctrlBlur = Number(blurR?.value);
+      const ctrlDim = Number(dimR?.value);
+      const ctrlPanel = Number(panelR?.value);
+      const ctrlFit = $('#wp-fit-s')?.value;
+      const ctrlMonet = $('#wp-monet-c')?.checked;
+      const ctrlText = $$('.wp-sw.on', box)[0]?.dataset.textKey;
       wpCfgSave({
         id: it.id, title: it.title, kind: it.kind,
-        blur: cur.blur ?? 18, dim: cur.dim ?? 0.25,
-        panel: cur.panel ?? 0.46,
-        text: cur.text || 'theme',
-        monet: cur.monet ?? true, fit: cur.fit ?? 'smart'
+        blur: Number.isFinite(ctrlBlur) ? ctrlBlur : (cur.blur ?? 18),
+        dim: Number.isFinite(ctrlDim) ? ctrlDim / 100 : (cur.dim ?? 0.25),
+        panel: Number.isFinite(ctrlPanel) ? ctrlPanel / 100 : (cur.panel ?? 0.46),
+        text: ctrlText || cur.text || 'theme',
+        monet: typeof ctrlMonet === 'boolean' ? ctrlMonet : (cur.monet ?? true),
+        fit: ctrlFit || cur.fit || 'smart'
       });
       // 选壁纸 = 我要看这张 —— 底色不透明度一律放回 0（透明），
       // 否则点了「用底色遮住」之后再挑壁纸，背景被不透明底色挡着，看着像"选了没反应"。
@@ -1143,6 +1296,19 @@ async function loadWallpaperPage() {
     if (btn.getAttribute('aria-disabled') === 'true') return;
     btn.setAttribute('aria-disabled', 'true');
     btn.textContent = redo ? '清缓存中…' : '提交中…';
+    // 2026-11-20 修（P1）：重新录制要先把正在播的视频降级成静态图释放文件句柄，
+    // 这一步会写进持久配置。一旦导入失败（ffmpeg 没装 / 转码失败），旧实现不回滚 ——
+    // 用户当前的动态壁纸就永久变成静态图，重开控制台也一样。失败分支统一还原。
+    const cfgBefore = wpCfgLoad();
+    const prevKind = (cfgBefore && cfgBefore.id === id) ? cfgBefore.kind : '';
+    const restorePrevKind = () => {
+      if (prevKind !== 'video') return;
+      const c = wpCfgLoad();
+      if (!c || c.id !== id || c.kind === 'video') return;
+      c.kind = 'video';
+      wpCfgSave(c);
+      wpRenderBackground();
+    };
     if (redo) {
       // 正在当视频播的壁纸，文件句柄被 <video> 占着删不掉（Windows）：
       // 先切回静态图释放句柄再让后端删缓存。
@@ -1170,11 +1336,13 @@ async function loadWallpaperPage() {
       r = await api('/api/wallpaper/import', { method: 'POST', body: JSON.stringify({ id, redo: !!redo }) });
     } catch (e) {
       wpImportFail(btn, '提交失败', e?.message || e);
+      restorePrevKind();
       btn.removeAttribute('aria-disabled');
       return;
     }
     if (!r?.ok) {
       wpImportFail(btn, '启动失败', r?.error || '未知错误');
+      restorePrevKind();
       btn.removeAttribute('aria-disabled');
       return;
     }
@@ -1191,28 +1359,37 @@ async function loadWallpaperPage() {
         // 漏掉这一句会让按钮本次会话永久锁死（其他三条失败分支都有解禁）。
         clearInterval(timer);
         wpImportFail(btn, '查询失败', e?.message || e);
+        restorePrevKind();
         btn.removeAttribute('aria-disabled');
         return;
       }
-      if (seq !== wpLoadSeq) { clearInterval(timer); return; }   // 页面已重渲染：旧按钮作废
+      // ⚠️ 2026-11-20 复审（P1）：不要再用"页面代次"终止轮询。转码期间用户点一次
+      //    「刷新列表」或机器人在别处换了壁纸，都会让 wpLoadSeq 前进；旧实现直接
+      //    clearInterval 走人 —— 后台任务其实跑完了，但成功结果没人接：kind 停在
+      //    降级后的 still，界面也永远不刷新。轮询继续跑，只是旧按钮离线时不再写它。
+      const btnAlive = btn.isConnected;
       pollTicks += 1;
       if (pollTicks > MAX_POLL_TICKS) {
         clearInterval(timer);
         wpImportFail(btn, '查询超时', '转动态任务长时间未完成，请点按钮重试');
-        btn.removeAttribute('aria-disabled');
+        restorePrevKind();
+        if (btnAlive) btn.removeAttribute('aria-disabled');
         return;
       }
       if (s?.ok && !s.done) {
-        btn.textContent = `⏳ ${s.stage}${s.detail ? `·${s.detail}` : ''}`.slice(0, 60);
+        if (btnAlive) btn.textContent = `⏳ ${s.stage}${s.detail ? `·${s.detail}` : ''}`.slice(0, 60);
         return;
       }
       clearInterval(timer);
       if (s?.ok && s.done && !s.error) {
-        btn.textContent = redo ? '✓ 已重录' : '✓ 已动态';
-        setTimeout(() => loadWallpaperPage(), 600);   // 刷新徽标与选中态（kind 变 video）
+        if (btnAlive) btn.textContent = redo ? '✓ 已重录' : '✓ 已动态';
+        // 页面即使已经切走也要刷新一次：这次刷新负责把 kind 从 still 自愈回
+        // video、并更新列表；写的是隐藏容器，不会干扰当前页面。
+        setTimeout(() => loadWallpaperPage(), 600);
       } else {
         wpImportFail(btn, s?.error ? '导入失败' : '导入失败', s?.error || '未知错误');
-        btn.removeAttribute('aria-disabled');
+        restorePrevKind();
+        if (btnAlive) btn.removeAttribute('aria-disabled');
       }
     }, 1000);
   };

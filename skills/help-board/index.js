@@ -476,18 +476,30 @@ async function renderPng(html, width) {
         backgroundColor: '#f4f6fb',
         webPreferences: { ...pref, backgroundThrottling: false }
       });
-      const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error('渲染超时')), 15000));
-      const buf = await Promise.race([
-        (async () => {
-          await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
-          const h = await win.webContents.executeJavaScript('document.documentElement.scrollHeight');
-          win.setSize(w, Math.min(Math.max(Number(h) || 600, 200), 6000));
-          await new Promise((r) => setTimeout(r, 150));   // 给重排一点时间
-          const img = await win.webContents.capturePage();
-          return img.toPNG();
-        })(),
-        timeout
-      ]);
+      // 2026-11-26 白板审查（P3）：Promise.race 不会取消落败的定时器。原实现
+      // 每次成功截图（约 150ms）后，那个 15s 定时器及其闭包仍留在事件循环里，
+      // 两次 attempt 最多留两个孤儿；频繁 /help 会持续累积。
+      // 与 image-generate / schedule 技能同口径：finally 里显式清掉。
+      let timeoutId = 0;
+      const timeout = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error('渲染超时')), 15000);
+      });
+      let buf;
+      try {
+        buf = await Promise.race([
+          (async () => {
+            await win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+            const h = await win.webContents.executeJavaScript('document.documentElement.scrollHeight');
+            win.setSize(w, Math.min(Math.max(Number(h) || 600, 200), 6000));
+            await new Promise((r) => setTimeout(r, 150));   // 给重排一点时间
+            const img = await win.webContents.capturePage();
+            return img.toPNG();
+          })(),
+          timeout
+        ]);
+      } finally {
+        clearTimeout(timeoutId);
+      }
       // 过小的 PNG 基本都是空白图（隐藏窗口没画出来），换下一种配置重试
       if (buf && buf.length > 2000) return buf;
       lastError = new Error(`截图为空白（${buf?.length ?? 0} 字节）`);
@@ -523,7 +535,14 @@ export function setup(api) {
         const c = cfg();
         const exclude = c.excludeSelf !== false ? ['help-board'] : [];
         const manifests = loadManifests();
-        const tools = listTools();
+        // ⚠️ 2026-11-23 修（P2）：listTools() 是注册表全量（含已关闭插件/技能注册
+        //   的工具）。直接列出来会让群友看到一堆"关掉了但帮助里还在"的指令，
+        //   照着试又调不到。按 isSkillActive 过滤；内置工具没有 skillId，保留。
+        const tools = listTools().filter((t) => {
+          const sid = String(t?.skillId ?? '');
+          if (!sid) return true;
+          try { return api.isSkillActive ? api.isSkillActive(sid, {}) : true; } catch { return true; }
+        });
         const hasTools = new Set(tools.map((t) => String(t?.skillId ?? '')).filter(Boolean));
 
         if (c.seedTriggers !== false) {
@@ -563,8 +582,7 @@ export function setup(api) {
         if (!groups.length && !passive.length) return { content: '当前没有任何已启用的插件提供功能。' };
 
         // ① 先试图片
-        try {
-          const html = buildBoardHtml({
+        const html = buildBoardHtml({
             title: c.title || '功能指令一览',
             subtitle: c.subtitle || '',
             groups,
@@ -572,24 +590,34 @@ export function setup(api) {
             width: c.width ?? 760,
             showState: c.showState !== false
           });
-          const buf = await renderPng(html, c.width ?? 760);
+          // ① 渲染（只有这段的失败才该降级成文字）
+          let buf;
+          try {
+            buf = await renderPng(html, c.width ?? 760);
+          } catch (renderError) {
+            log(`图片渲染失败，降级为文字：${renderError?.message ?? renderError}`);
+            if (c.textFallback === false) throw renderError;
+            const text = buildText({ groups, passive, subtitle: c.subtitle || '', showState: c.showState !== false });
+            await ctx.sender.sendTextBatch(ctx.chatKey, [text]);
+            return { content: `当前环境不支持生成图片，已改为发送文字版一览：\n${text}\n不要再复述一遍。` };
+          }
+          // ② 发送。2026-11-18 修（P2）：
+          //   · 文件名带时间戳+随机，避免两个群同时 /help 时互相覆盖同一张图；
+          //   · 走 sender（限频/去重/留档），不再直接调 onebot；
+          //   · 发送失败不再被当成"渲染失败"而触发文字降级（那会造成重复内容）。
           fs.mkdirSync(OUT_DIR, { recursive: true });
-          const file = path.join(OUT_DIR, 'help-board.png');
+          const file = path.join(OUT_DIR, `help-board-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);
           fs.writeFileSync(file, buf);
-          await ctx.onebot.sendImage(ctx.kind, ctx.chatId, file);
+          try {
+            if (typeof ctx.sender?.sendImage === 'function') await ctx.sender.sendImage(ctx.chatKey, { file }, {});
+            else await ctx.onebot.sendImage(ctx.kind, ctx.chatId, file);
+          } finally {
+            try { fs.unlinkSync(file); } catch { /* 协议端可能还在读，删不掉就留给下次覆盖 */ }
+          }
           const total = groups.reduce((n, g) => n + g.items.length, 0);
           log(`已发送功能一览图：${groups.length} 个插件 / ${total} 条指令 / ${passive.length} 项自动功能（${args?.reason ?? '未注明原因'}）`);
           return { content: `功能一览图已发出（${groups.length} 个插件 / ${total} 条指令 / ${passive.length} 项自动功能）。不要再复述一遍列表。` };
-        } catch (renderError) {
-          log(`图片渲染失败，降级为文字：${renderError?.message ?? renderError}`);
-          if (c.textFallback === false) throw renderError;
-
-          // ② 降级：文字列表
-          const text = buildText({ groups, passive, subtitle: c.subtitle || '', showState: c.showState !== false });
-          await ctx.sender.sendTextBatch(ctx.chatKey, [text]);
-          return { content: `当前环境不支持生成图片，已改为发送文字版一览：\n${text}\n不要再复述一遍。` };
-        }
-      } catch (error) {
+        } catch (error) {
         return { content: `生成功能一览失败：${error?.message ?? error}`, isError: true };
       }
     }

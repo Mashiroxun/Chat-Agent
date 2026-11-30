@@ -78,6 +78,11 @@ export function prepareTriageBatches(findings, appRoot, opts = {}) {
       const snippet = buildSnippet(lines, chunk.map((h) => h.line), radius, maxChars);
       out.push({
         file: rel,
+        // 2026-11-19 修（第四轮 P2）：同文件拆多批时 file 相同，routes/doctor.js 原来
+        // 用 file 当回包键 → 后批覆盖前批，mergeVerdicts 再把同一份 reply 套用到
+        // 每一批（index 1..8 撞车）→ 第 2+ 批拿到第 1 批的结论。现在每批带唯一 key
+        // （`file#chunk`），产出、回包、合并三处同步用它。
+        key: `${rel}#${i / maxHits}`,
         totalInFile: hits.length,
         hits: chunk.map((h) => ({
           ruleId: h.ruleId, severity: h.severity, line: h.line,
@@ -193,7 +198,9 @@ export function parseTriageReply(text, expectCount) {
 export function mergeVerdicts(batches, replies) {
   const map = new Map();
   for (const batch of batches) {
-    const reply = replies[String(batch.file)] || replies[batch.hits[0]?.line] || null;
+    // 2026-11-19 修（第四轮 P2）：回包键改为每批唯一的 batch.key（`file#chunk`），
+    // 同文件多批不再互相覆盖；旧格式（纯 file 键）保留兜底。
+    const reply = replies[String(batch.key || '')] || replies[String(batch.file)] || replies[batch.hits[0]?.line] || null;
     if (!reply) continue;
     for (const v of reply) {
       const h = batch.hits[v.index - 1];

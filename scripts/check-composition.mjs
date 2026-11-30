@@ -78,6 +78,13 @@ function main() {
     }
     try {
       const manifest = readManifest(layerDir);
+      // 2026-11-26 白板审查：运行时 loader 对 enabled:false 的层完全跳过，
+      // 其组件路径不存在也不该让诊断门禁变红。id 重复检查早已跳过停用层，
+      // 这里的文件检查必须同口径，否则停用一个层反而比启用它更容易报错。
+      if (manifest.enabled === false) {
+        layers.push({ dir: entry.name, manifest, resolved: [], order: Number(manifest.order) || 100 });
+        continue;
+      }
       const decls = manifest.components ?? {};
       if (typeof decls !== 'object' || Array.isArray(decls)) throw new Error('components 必须是对象');
       const resolved = [];
@@ -106,6 +113,11 @@ function main() {
     layers.sort((a, b) => (a.order - b.order) || a.dir.localeCompare(b.dir));
     const ids = new Map();
     for (const layer of layers) {
+      // 2026-11-25 修（逐行补审 P2）：与运行时 loader.js:238-240 及本文件下方
+      // owner 计算（127-129 行）口径一致 —— 停用层不参与 id 重复检查。
+      // 否则两个同 id 的层只要有一个 enabled:false，运行时明明正常，checker
+      // 却误报"层 id 重复"并置 exitCode=1。
+      if (layer.manifest.enabled === false) continue;
       if (ids.has(layer.manifest.id)) {
         errors.push(`层 id 重复：${layer.manifest.id}（${ids.get(layer.manifest.id)} 与 ${layer.dir}）`);
       }

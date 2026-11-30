@@ -355,6 +355,10 @@ async function requestImages(settings, body) {
       signal: controller.signal
     });
   } catch (error) {
+    // 2026-11-19 修（第十三轮 P3）：apiFetch 自身抛错（网络/SSRF 拒绝）会直接 throw，
+    //   绕过下方 res.text() 的 finally → abort 定时器泄漏（持有 controller 闭包，
+    //   存活 settings.timeoutMs）。这里在抛出前先清 timer；下方读 body 的超时保护不受影响。
+    clearTimeout(timer);
     // 连不上 / 被中断：结果未知，不重试（图可能已经生成并计费）
     if (controller.signal.aborted || isTimeoutLike(error)) {
       throw new Error(`接口超时（${Math.round(settings.timeoutMs / 1000)} 秒没返回）。`
@@ -734,7 +738,10 @@ function saveLocal(buffer, mime, index) {
     const dir = path.join(os.tmpdir(), 'qq-agent-image-generate');
     fs.mkdirSync(dir, { recursive: true });
     const ext = mime === 'image/jpeg' ? 'jpg' : mime.split('/')[1];
-    const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${index + 1}.${ext}`;
+    // 2026-11-24 修（P3）：文件名加随机段 —— 原先仅毫秒时间戳＋调用内 index，两个会话
+    //   并发 draw 且各自 materialize(index 0) 落同一毫秒时同名覆盖，先完成的调用按
+    //   file 路径优先发出的会是后一张图的内容（发错图）。downloader.js:178 早已有同款随机段。
+    const name = `${new Date().toISOString().replace(/[:.]/g, '-')}-${index + 1}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
     const filePath = path.join(dir, name);
     fs.writeFileSync(filePath, buffer);
     pruneLocal(dir);

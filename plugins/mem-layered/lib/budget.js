@@ -15,6 +15,7 @@
 // 卸载后留一地文件。
 import path from 'node:path';
 import { ensureDir, readJson, writeJson, dayKeyOf } from './util.js';
+import { elapsedSince } from '../../../src/elapsed.js';
 
 /**
  * 三档的含义（level 越大砍得越狠）：
@@ -83,8 +84,10 @@ export class Budget {
       this.data.chats = next;
     }
     // 节流：内存数据是实时真相源，磁盘只为崩溃恢复服务（见 WRITE_INTERVAL_MS）
+    // 2026-11-29：时钟回拨后裸减法为负，节流会一直不落盘（预算只活在内存里，
+    // 崩溃即丢）。elapsedSince 对未来时间戳返回 Infinity，正常时间下与减法等价。
     const now = Date.now();
-    if (!force && now - (this.lastWriteAt || 0) < WRITE_INTERVAL_MS) return;
+    if (!force && elapsedSince(this.lastWriteAt || 0, now) < WRITE_INTERVAL_MS) return;
     writeJson(this.file, this.data);
     this.lastWriteAt = now;
   }
@@ -105,6 +108,18 @@ export class Budget {
   }
 
   /**
+   * 跨天就重置日累计。report / shouldReduce 共用 —— 两边口径必须一致，
+   * 否则"上报时算昨天、判断时算今天"，护栏会漏掉一整段。
+   * @returns {boolean} 是否发生了重置
+   */
+  #rollDay() {
+    const day = dayKeyOf(Date.now());
+    if (this.data.day === day) return false;
+    this.data = { version: 1, day, totalPrompt: 0, totalCached: 0, chats: {} };
+    return true;
+  }
+
+  /**
    * 记一次运行的本轮增量用量。
    * ⚠️ 必须传**本轮增量**：宿主 after-response 每轮都触发，而 ctx.session.usage
    *    是运行级累计值 —— 内置版踩过这个坑（真实 791K 被记成 1285K，×1.62）。
@@ -113,6 +128,12 @@ export class Budget {
   report(chatKey, { promptTokens = 0, cachedTokens = 0 } = {}) {
     const { on } = this.#limits();
     if (!on) return { ok: true, skipped: true };
+    // 2026-11-26 终审（P3）：先跨天重置再累加。原来只有 shouldReduce() 会重置，
+    //   而 report() 直接往 totalPrompt 上加 —— 插件常驻跨过 00:00 后、在下一轮
+    //   shouldReduce() 之前上报的那部分 token 会被加进**昨天**的累计，
+    //   随后 shouldReduce 把 data 整体换成新的一天，今天的日累计被低估，
+    //   护栏因此略微放松（该砍的时候没砍）。
+    this.#rollDay();
     const p = Math.max(0, Number(promptTokens) || 0);
     const c = Math.max(0, Number(cachedTokens) || 0);
     const key = String(chatKey || '');
@@ -139,10 +160,7 @@ export class Budget {
     if (!on) return { level: 0, reason: 'off', ...pick(0) };
 
     // 跨天时先重置（钩子里不会调 report 的那一轮也可能来问）
-    const day = dayKeyOf(Date.now());
-    if (this.data.day !== day) {
-      this.data = { version: 1, day, totalPrompt: 0, totalCached: 0, chats: {} };
-    }
+    this.#rollDay();
 
     const dayPrompt = Number(this.data.totalPrompt) || 0;
     const chatPrompt = Number(this.data.chats?.[String(chatKey)]?.prompt) || 0;

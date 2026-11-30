@@ -232,6 +232,10 @@ export function readFileTool(ctx, args) {
   //    工具 schema 里本来就没暴露 draft_id，所以正常调用永远走 ctx 这一支；
   //    保留 args 兜底只是让本文件能被直接调用（测试/未来复用），不改变优先级。
   const draftId = ctx.draftId || args.draft_id;
+  // 2026-11-25 修（P3）：与同文件 writeFile/listFiles/deleteFile 三个工具对齐 ——
+  // 旧版漏了这道校验，draftId 全空时 sanitizeDraftId(undefined) 会静默回退到
+  // 默认草稿，读到的不是调用方想要的那份。
+  if (!draftId) return { content: '缺少 draft_id', isError: true };
   const r = resolveDraftPath(ctx, draftId, args.path);
   if (!r.ok) return { content: `读取被拒：${r.error}`, isError: true };
   let text;
@@ -450,14 +454,35 @@ export function extractZipToDraft(ctx, draftId, buffer, parseZip) {
   }
 
   const files = [];
+  // 2026-11-26 修（P2）：原来写盘失败也塞进 `skipped`，与「mac 垃圾/根目录外
+  // 文件」混在一起，调用方只记一行日志就当成功。但写盘失败意味着草稿是**残缺**
+  // 的：清单写失败而入口写成功时，`kind` 会从 skill 退成 plugin/null，后续闸门
+  // 尺度跟着判错；用户也会看到「导入成功」却装出缺文件的扩展。
+  // 体积超限的「绝不写一半」防护只覆盖了规划阶段，没覆盖真实 IO 失败 —— 这里补上。
+  const writeFailures = [];
   for (const p of plan) {
     try {
       fs.mkdirSync(path.dirname(p.abs), { recursive: true });
       fs.writeFileSync(p.abs, p.data);
       files.push(p.rel);
     } catch (e) {
-      skipped.push(`${p.rel}（写盘失败：${e.message}）`);
+      writeFailures.push(`${p.rel}（写盘失败：${e.message}）`);
     }
+  }
+
+  if (writeFailures.length) {
+    // 已经落地的部分必须清掉，免得留下半截草稿被后续清单/闸门当成完整包。
+    // 只删「写成功的」那几个 —— 失败路径可能正被外部占着（EISDIR/只读），
+    // 对它调 rmSync 有可能误删用户原先就在那儿的同名文件。
+    for (const p of plan) {
+      if (!files.includes(p.rel)) continue;
+      try { fs.rmSync(p.abs, { force: true }); } catch { /* ignore */ }
+    }
+    return {
+      ok: false,
+      error: `zip 解压时部分文件写盘失败，已回滚已写入内容（磁盘空间/权限或路径被占用）：${writeFailures.slice(0, 3).join('；')}`,
+      files: [], skipped: [...skipped, ...writeFailures]
+    };
   }
 
   if (!files.length) {

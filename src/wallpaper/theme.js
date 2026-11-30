@@ -34,10 +34,15 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { getConfig, updateConfig, DATA_DIR } from '../config.js';
+import { safeJoinInside } from './lib/paths.js';
 
 const APPID = '431960';
 const BG_PREFIX = 'bg-we-';
 const EXE_NAMES = ['wallpaper64.exe', 'wallpaper32.exe'];
+// 2026-11-27：第三方壁纸的 preview 没有体积上限时，copyFileSync 会把它原样
+// 复制进 data/ui —— 一个被塞大的 preview 就能把用户磁盘写满。32MB 给 4K
+// 预览留足余量，超过就按“没有预览”处理（不影响壁纸列表本身）。
+const MAX_BG_PREVIEW_BYTES = 32 * 1024 * 1024;
 const DEFAULT_SETTINGS = { follow: true, allowMature: false, intervalSec: 8, softenSmall: true };
 
 let cfg = () => DEFAULT_SETTINGS;
@@ -168,10 +173,15 @@ function currentWallpaper(we) {
   try { meta = readJson(projectFile); } catch { /* 写坏的 project.json 也不该让插件崩 */ }
 
   const declared = String(meta.preview || '').trim();
+  // 2026-11-19 修（第五轮 P3）：preview 路径过目录内校验 —— 与 core.js 的扫描
+  // 路径同一道闸（safeJoinInside 已提为共享模块 lib/paths.js）。恶意创意工坊
+  // 壁纸把 preview 写成 ../.. 时，原来能把任意本机文件复制进 data/ui/bg-*.jpg
+  // （follow 默认开、8 秒一 tick，还可经 /api/ui-bg/<name> 取回）。逃逸/绝对
+  // 路径返回 '' → 该候选被 find 丢弃，只剩固定的 preview.* 兜底名。
   const previewFile = [declared, 'preview.gif', 'preview.jpg', 'preview.png', 'preview.webp']
     .filter(Boolean)
-    .map((n) => path.join(dir, n))
-    .find((p) => fileExists(p)) || '';
+    .map((n) => safeJoinInside(dir, n))
+    .find((p) => p && fileExists(p)) || '';
 
   return {
     title: String(meta.title || path.basename(dir)),
@@ -231,6 +241,7 @@ function copyPreview(entry, { softenSmall }) {
   if (!entry.previewFile) return null;
   let stat;
   try { stat = fs.statSync(entry.previewFile); } catch { return null; }
+  if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_BG_PREVIEW_BYTES) return null;
   const ext = path.extname(entry.previewFile).toLowerCase() || '.jpg';
   const key = crypto.createHash('md5')
     .update(`${entry.previewFile}|${stat.size}|${stat.mtimeMs}`)

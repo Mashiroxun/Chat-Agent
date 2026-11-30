@@ -76,7 +76,9 @@ html.no-theme body{background:radial-gradient(900px 500px at 7% -10%,#cfe4ff,tra
 <div class="toast" id="toast"></div>
 <script>
 const API='/api/community';let items=[],cat='all',me=null;
-const $=s=>document.querySelector(s);function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';setTimeout(()=>e.style.display='none',2600)}
+const $=s=>document.querySelector(s);function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}/* 2026-11-25 修（P3）：与 plugin-market 同口径 —— 连续 toast 时先清掉旧计时器，
+   否则前一条的 2.6s 定时器会把刚显示的新提示提前隐藏（批量复制口令时表现为"闪一下就没"）。 */
+function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(e._t);e._t=setTimeout(()=>e.style.display='none',2600)}
 
 /* ── 账号系统：token 存 localStorage，右上角登录/注册 ── */
 const TOKEN_KEY='qqa-market-token';
@@ -131,12 +133,18 @@ async function doAuth(){
   finally{btn.disabled=false;btn.textContent=authMode==='login'?'确认登录':'确认注册'}
 }
 $('#amGo').onclick=doAuth;
-$('#amPassword').addEventListener('keydown',e=>{if(e.key==='Enter'&&authMode==='login')doAuth()});
-$('#amPassword2').addEventListener('keydown',e=>{if(e.key==='Enter')doAuth()});
+$('#amPassword').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.keyCode!==229&&authMode==='login')doAuth()});
+$('#amPassword2').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.keyCode!==229)doAuth()});
 
-function render(){const q=$('#search').value.trim().toLowerCase();const list=items.filter(x=>(cat==='all'||x.category===cat)&&(!q||`${x.name} ${x.description} ${x.id}`.toLowerCase().includes(q)));$('#grid').innerHTML=list.length?list.map(x=>`<article class="card"><div class="cardtop"><span class="badge">${esc(x.categoryName||x.category||'其他')}</span><span class="meta">v${esc(x.version||'0.0.0')}</span></div><h2>${esc(x.name||x.id)}</h2><p>${esc(x.description||'暂无描述')}</p><div class="meta"><span>${esc(x.author||'未声明作者')}</span><span>${esc(x.id)}</span></div><div class="actions">${x.downloadUrl?`<a class="btn" href="${esc(x.downloadUrl)}">下载 ZIP</a>`:''}${x.installCode?`<button class="btn code-btn" data-code="${esc(x.installCode)}">复制口令！</button>`:'<span class="meta" style="font-size:12px">待审核通过后开放下载</span>'}</div></article>`).join(''):'<div class="empty">没有匹配的 Skill</div>';
+// downloadUrl 来自远端市场数据，esc() 只转义字符、不阻止 `javascript:` 伪协议。
+// 与 ui/plugin-market/index.html 同一处 P2（2026-11-18 修）对齐：先断言协议再渲染，
+// 本页 localStorage 里同样存着登录票据。
+function safeHttpUrl(u){try{const x=new URL(String(u),location.origin);return (x.protocol==='https:'||x.protocol==='http:')?x.href:''}catch(e){return ''}}
+function render(){const q=$('#search').value.trim().toLowerCase();const list=items.filter(x=>(cat==='all'||x.category===cat)&&(!q||`${x.name} ${x.description} ${x.id}`.toLowerCase().includes(q)));$('#grid').innerHTML=list.length?list.map(x=>`<article class="card"><div class="cardtop"><span class="badge">${esc(x.categoryName||x.category||'其他')}</span><span class="meta">v${esc(x.version||'0.0.0')}</span></div><h2>${esc(x.name||x.id)}</h2><p>${esc(x.description||'暂无描述')}</p><div class="meta"><span>${esc(x.author||'未声明作者')}</span><span>${esc(x.id)}</span></div><div class="actions">${safeHttpUrl(x.downloadUrl)?`<a class="btn" href="${esc(safeHttpUrl(x.downloadUrl))}">下载 ZIP</a>`:''}${x.installCode?`<button class="btn code-btn" data-code="${esc(x.installCode)}">复制口令！</button>`:'<span class="meta" style="font-size:12px">待审核通过后开放下载</span>'}</div></article>`).join(''):'<div class="empty">没有匹配的 Skill</div>';
   document.querySelectorAll('[data-code]').forEach(b=>b.onclick=async()=>{await navigator.clipboard?.writeText(b.dataset.code||'');toast('口令已复制：'+b.dataset.code+' —— 到 QQ Agent 的「添加技能」里粘贴')});}
-async function load(){try{const d=await fetch(API+'/skills').then(r=>r.json());items=(d.items||[]).map(x=>({...x,categoryName:(d.categories||{})[x.category]||x.category}));const cats=[['all','全部'],...Object.entries(d.categories||{})];$('#categories').innerHTML=cats.map(([k,v])=>`<button class="cat ${k===cat?'active':''}" data-cat="${esc(k)}">${esc(v)}</button>`).join('');document.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{cat=b.dataset.cat;document.querySelectorAll('.cat').forEach(x=>x.classList.toggle('active',x===b));render()});render();}catch(e){$('#grid').innerHTML='<div class="empty">市场暂时无法连接，请稍后重试。</div>';}}
+async function load(){try{// 与 plugin-market 的 2026-11-18 修复对齐：上游「连上但不返回」时裸 fetch 永不落地，
+// 页面会一直停在「加载中」。独立页没有主应用的 api() 封装，超时自己加。
+const d=await fetch(API+'/skills',{signal:AbortSignal.timeout(15000)}).then(r=>r.json());items=(d.items||[]).map(x=>({...x,categoryName:(d.categories||{})[x.category]||x.category}));const cats=[['all','全部'],...Object.entries(d.categories||{})];$('#categories').innerHTML=cats.map(([k,v])=>`<button class="cat ${k===cat?'active':''}" data-cat="${esc(k)}">${esc(v)}</button>`).join('');document.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{cat=b.dataset.cat;document.querySelectorAll('.cat').forEach(x=>x.classList.toggle('active',x===b));render()});render();}catch(e){$('#grid').innerHTML='<div class="empty">市场暂时无法连接，请稍后重试。</div>';}}
 $('#search').oninput=render;
 // 上传：点按钮 → 未登录先弹登录；已登录选文件直接传（走账号发布）
 const upModal=$('#upModal');

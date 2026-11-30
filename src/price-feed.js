@@ -22,6 +22,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { withinWindow } from './elapsed.js';
 import { setRemotePrices } from './model-prices.js';
 import { FIXED_PRICE_FEED_URL } from './community.js';
 
@@ -48,20 +49,24 @@ let timer = null;
 /** 校验并规范化一条价格条目；不合格返回 null。 */
 function normEntry(v) {
   if (!v || typeof v !== 'object') return null;
-  const i = Number(v.in), o = Number(v.out);
+  // 2026-11-26 白板审查：契约写明 in/out 必须是数字，但 Number(true) === 1、
+  // Number(false) === 0、Number('') === 0 都会蒙混过关。远程表一旦把布尔值
+  // 写进字段，就会静默生成 in:1/out:0 的假价格。这里只接受 number 类型。
+  const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
+  const i = num(v.in), o = num(v.out);
   // in/out 至少一个是有限数字（免费模型 0/0 合法；完全没有数字才是坏条目）
-  if (!Number.isFinite(i) && !Number.isFinite(o)) return null;
+  if (i === null && o === null) return null;
   const e = {
-    in: Number.isFinite(i) ? i : 0,
-    out: Number.isFinite(o) ? o : 0,
-    cached: v.cached == null ? null : (Number.isFinite(Number(v.cached)) ? Number(v.cached) : null)
+    in: i ?? 0,
+    out: o ?? 0,
+    cached: v.cached == null ? null : num(v.cached)
   };
   if (v.peak && typeof v.peak === 'object') {
-    const pi = Number(v.peak.in), po = Number(v.peak.out), pc = Number(v.peak.cached);
+    const pi = num(v.peak.in), po = num(v.peak.out), pc = num(v.peak.cached);
     e.peak = {
-      in: Number.isFinite(pi) ? pi : e.in,
-      out: Number.isFinite(po) ? po : e.out,
-      cached: Number.isFinite(pc) ? pc : e.cached
+      in: pi ?? e.in,
+      out: po ?? e.out,
+      cached: pc ?? e.cached
     };
   }
   // 图片计费规则结构各异（capped/pixel/unknown），原样透传，由 imageTokens 解读
@@ -99,7 +104,11 @@ export function normalizePriceFeed(data) {
     if (!key || !e) { dropped++; continue; }
     prices[key] = e;
   }
-  if (!Object.keys(prices).length && dropped) return null;   // 全是垃圾 → 判失败
+  // 2026-11-27 BUGHUNT-Y2 BUG-2：此前只有"全垃圾且 dropped>0"才判失败，
+  // 服务端返回 {} 或 {"prices":[]} 这类"空但合法"载荷时 prices={}、dropped=0，
+  // 被当成成功 → applyPrices({}) 静默清空已缓存覆盖价，且 ok=true 抑制重试。
+  // 空表一律判失败，保留本地已有价格。
+  if (!Object.keys(prices).length) return null;
   return { prices, dropped };
 }
 
@@ -195,9 +204,11 @@ export function initPriceFeed(_url) {
   applyDiskCache(url);            // 先用缓存顶上，拉到新的再覆盖
   refreshPriceFeed(url).catch(() => {});   // 启动即拉（异步，不阻塞启动）
   timer = setInterval(() => {
-    const age = Date.now() - (status.fetchedAt || 0);
-    if (status.ok && age < SUCCESS_INTERVAL_MS) return;
-    if (!status.ok && age < FAILURE_RETRY_MS) return;
+    // 2026-11-27：用 withinWindow 而不是裸减法。fetchedAt 落在未来时
+    // （时钟回拨/备份恢复）负差值会恒小于间隔，价格表会一直不重拉；
+    // withinWindow 对“未来”判 false → 立即重试，正常时钟下行为不变。
+    if (status.ok && withinWindow(status.fetchedAt || 0, SUCCESS_INTERVAL_MS)) return;
+    if (!status.ok && withinWindow(status.fetchedAt || 0, FAILURE_RETRY_MS)) return;
     refreshPriceFeed(status.url).catch(() => {});
   }, TICK_MS);
   timer.unref?.();   // 别让定时器拖着进程不退出（测试/脚本场景）
@@ -205,7 +216,8 @@ export function initPriceFeed(_url) {
 
 /** 当前状态（给 /api/model-prices 与设置页展示）。 */
 export function priceFeedStatus() {
-  return { ...status, url: FIXED_PRICE_FEED_URL };
+  // 生产环境与 FIXED 一致；测试注入源时也要如实显示真实来源，不能覆盖成假地址。
+  return { ...status, url: status.url || FIXED_PRICE_FEED_URL };
 }
 
 /** 停止价格表定时刷新（app.stop() 调用）。重置 enabled，下次 initPriceFeed 能正常重启。 */

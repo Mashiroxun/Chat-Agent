@@ -28,11 +28,12 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { registerTool, unregisterTool, unregisterToolsBySkill, getTool, listTools, beginToolsetBatch, endToolsetBatch } from './tool-registry.js';
+import { registerTool, unregisterTool, unregisterToolsBySkill, getTool, listTools, getToolAvailability, beginToolsetBatch, endToolsetBatch } from './tool-registry.js';
 import { guardToolExecute } from './tool-guard.js';
 import { skillManager } from './skills/manager.js';
 import { normalizeManifest, isManifestUsable, SKILL_API_VERSION, kindOfDir } from './skills/manifest.js';
 import { logger } from './logger.js';
+import { DANGEROUS_MODULE_PATTERN } from './dangerous-modules.js';
 // 插件界面契约（常量 / 路径校验 / URL 拼装 / CSP）—— 与 src/app.js 的静态服务、
 // ui/app/06-settings-render.js 的弹层共用同一份，见 src/skills/panel.js。
 import { PANEL_ROUTE_PREFIX, PANEL_DATA_FILE, normalizePanelAsset, panelUrl, panelDataUrl } from './skills/panel.js';
@@ -41,6 +42,8 @@ import { getConfig, DATA_DIR } from './config.js';
 // 受保护 fetch（H3）：扩展的 api.fetch 必须走这里，不能给裸 globalThis.fetch
 import { guardedFetch } from './safe-fetch.js';
 import { atomicWriteText } from './atomic-write.js';
+// 注释剥离：危险模式正则只容忍空白，不容忍 token 之间的注释。详见 comment-strip.js。
+import { scrubComments } from './comment-strip.js';
 
 // ⚠️ 必须以**模块自身位置**为锚点，不能用 process.cwd()。
 // 打包/安装版里 App 文件在 <install>/resources/app/，而快捷方式的"起始位置"
@@ -141,14 +144,19 @@ export function isBuiltinModuleDir(dirName) {
 }
 
 /** 递归列出模块目录下全部文件（相对路径，跳过 node_modules 与隐藏项，深度上限 8）。 */
-function walkModuleFiles(dir, root = dir, out = [], depth = 0) {
-  if (depth > 8) return out;
+function walkModuleFiles(dir, root = dir, out = [], depth = 0, includeSkipped = false) {
+  // 2026-11-25 修（历轮暂缓项复核）：静默期指纹专用 includeSkipped=true ——
+  //   能力闸的 H1 依赖链会 import node_modules / 点开头目录里的代码，而指纹原先
+  //   跳过这些路径，静默期内对它们的真实编辑被判成"余波"丢弃，插件改了不生效、
+  //   要重启才好。带 4000 文件上限，避免大依赖树拖慢每次静默裁决。
+  if (depth > 8 || (includeSkipped && out.length >= 4000)) return out;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
-    if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
+    if (includeSkipped && out.length >= 4000) break;
+    if (!includeSkipped && (e.name === 'node_modules' || e.name.startsWith('.'))) continue;
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) walkModuleFiles(p, root, out, depth + 1);
+    if (e.isDirectory()) walkModuleFiles(p, root, out, depth + 1, includeSkipped);
     else out.push(path.relative(root, p).replace(/\\/g, '/'));
   }
   return out;
@@ -199,13 +207,10 @@ export function refreshBuiltinEntry(dirName, { appRoot = APP_ROOT } = {}) {
   if (same) return { ok: true, updated: false, files: kb.length };
 
   entry.files = files;
-  const tmpFile = `${baselineFile}.tmp-${process.pid}`;
-  try {
-    fs.writeFileSync(tmpFile, JSON.stringify(doc, null, 2) + '\n');
-    fs.renameSync(tmpFile, baselineFile);
-  } catch (e) {
-    try { fs.rmSync(tmpFile, { force: true }); } catch { /* ignore */ }
-    return { ok: false, reason: `写基线失败：${e?.message || e}` };
+  // 2026-11-19 修（第九轮 P3）：手写 tmp+rename 改走 atomic-write 收敛入口 ——
+  // 缺 EPERM/EBUSY 锁退避，与全仓"原子写只有一个实现"的惯例不一致。
+  if (!atomicWriteText(baselineFile, JSON.stringify(doc, null, 2) + '\n')) {
+    return { ok: false, reason: '写基线失败：磁盘写入未成功（详见日志）' };
   }
   // 同进程的准入闸缓存显式失效（mtime 校验是兜底，这里让下一次判断立即拿到新指纹）
   if (path.resolve(appRoot) === path.resolve(APP_ROOT)) {
@@ -258,9 +263,54 @@ function builtinContentMatches(dirName, entryPath) {
   return true;
 }
 
+/**
+ * 双向核对内置模块基线（2026-11-26 外部审查 P2）。
+ *
+ * 旧脚本/旧测试只遍历“基线里记录的文件”，文件不存在就 `continue`，多出来的文件
+ * 也完全不看 —— 结果是“新增了一个 lib/foo.js 但忘记刷新基线”时全绿，运行时
+ * builtinContentMatches 却因为 extra executable 拒绝加载整个模块。
+ * 这里把“缺失 / 多出 / 哈希不符”三类都算失配，脚本与测试共用。
+ */
+export function checkBuiltinBaseline({ appRoot = APP_ROOT, manifestFile = '' } = {}) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(manifestFile || path.join(appRoot, 'builtin-modules.json'), 'utf8'));
+  } catch (error) {
+    return { ok: false, modules: 0, checked: 0, problems: [`读取基线失败：${error?.message ?? error}`] };
+  }
+  const list = Array.isArray(doc.modules) ? doc.modules : [];
+  const problems = [];
+  let checked = 0;
+  for (const m of list) {
+    const dirName = String(m?.dir || '').trim();
+    if (!dirName) continue;
+    const expected = m.files && typeof m.files === 'object' ? m.files : {};
+    let rootDir = '';
+    for (const root of ['plugins', 'skills']) {
+      const d = path.join(appRoot, root, dirName);
+      if (fs.existsSync(d)) { rootDir = d; break; }
+    }
+    if (!rootDir) { problems.push(`${m.id || dirName}：模块目录不存在`); continue; }
+    const actual = walkModuleFiles(rootDir);
+    const actualSet = new Set(actual);
+    const expectedSet = new Set(Object.keys(expected));
+    for (const rel of actual) {
+      if (!expectedSet.has(rel)) problems.push(`${m.id || dirName}/${rel}：基线里没有这个文件（新增后未刷新基线）`);
+    }
+    for (const rel of expectedSet) {
+      if (!actualSet.has(rel)) { problems.push(`${m.id || dirName}/${rel}：文件不存在（基线过期）`); continue; }
+      let hash = '';
+      try { hash = crypto.createHash('sha1').update(fs.readFileSync(path.join(rootDir, rel))).digest('hex').slice(0, 16); }
+      catch { problems.push(`${m.id || dirName}/${rel}：读不出文件`); continue; }
+      if (hash !== expected[rel]) problems.push(`${m.id || dirName}/${rel}：基线 ${expected[rel]}，实际 ${hash}`);
+    }
+    checked += actual.length;
+  }
+  return { ok: problems.length === 0, modules: list.length, checked, problems };
+}
+
 /** 列出目录下所有 .js/.mjs/.cjs（相对路径），跳过 node_modules 与隐藏项。 */
-function listExecutables(dir, root = dir, out = [], depth = 0) {
-  if (depth > 8) return out;
+function listExecutables(dir, root = dir, out = [], depth = 0) {  if (depth > 8) return out;
   let entries;
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
@@ -284,16 +334,148 @@ function listExecutables(dir, root = dir, out = [], depth = 0) {
  *      对任何基于 import/require 形态的正则结构性失明（最干净的一条绕过路径）。
  *  静态检查终究不是沙箱（见文件头部的声明）；这里只是把已知等价写法补齐。
  */
-const DANGEROUS_MODULE_RE = /(?:^|[^\w$.])(?:import\s[\s\S]{0,80}?from\s*|import\s*\(?\s*|require\s*\(\s*)['"](?:node:)?(?:fs(?:\/promises)?|child_process|cluster|dgram|net|tls|worker_threads|inspector|v8|vm|module)['"]/;
+// ⚠️ 2026-11-19 修（第十二轮 P1）：第一分支原为 `import\s`（强制至少一个空白），
+//   但 ESM 合法语法允许无空格写法 `import{fs}from'node:fs'` / `import*as cp from'node:child_process'`，
+//   Node 实测两种形态均绕过（第二分支 export 用的是 \s* 故拦得住，两分支不对称即是漏修点）。
+//   改为 `import\s*` 与 export 分支对齐；已实测 11 种危险写法全拦、8 种正常写法零误伤。
+//   2026-11-19（复核轮）：补注释剥离（scrubComments）、反引号说明符、
+//   getBuiltinModule/process.binding 别名、module.require、动态加载、\u/\x 转义说明符。
+// 2026-11-26 外部审查（P1）：模块名单抽到 src/dangerous-modules.js，与 forge gate 共用。
+//   旧实现两处各写一份，forge 侧漏了 http/https/dns/undici/ws —— 升级内置模块时
+//   “闸门不报、装完重算基线、下次加载免检”会把未声明的原生网络能力洗白。
+const DANGEROUS_MODULE_RE = new RegExp(
+  '(?:^|[^\\w$.])(?:import\\s*[\\s\\S]*?from\\s*|export\\s*(?:\\*|\\{)[\\s\\S]*?from\\s*|import\\s*\\(?\\s*|require\\s*\\(\\s*)'
+  + '[\'"\u0060](?:node:)?' + DANGEROUS_MODULE_PATTERN + '[\'"\u0060]'
+);
+// 2026-11-24 修（第五轮 P1）：补 ws —— 第三方插件的 bare specifier 只在 moduleDir 内解析，
+//   但运行时 import('ws') 会落到 app 根 node_modules（argparse/js-yaml/undici/ws 是宿主依赖），
+//   等于拿到裸 TCP，绕过全部网络闸（沙箱实测 ok:true）。
+// ⚠️（2026-11-19 修，第四轮 P1）第四条等价写法：ESM re-export。上面的正则原来
+// 三条分支都以 import/require 开头，而 `export { readFileSync as x } from 'node:fs'`
+// 与 `export * from 'node:fs'` 同样会加载模块、却不含这两个关键字（实测不命中）。
+// `export\s*(?:\*|\{)[\s\S]*?from` 同时覆盖带空格与不带空格（`export*from"x"`），
+// 以及命名/星标两种形态。forge 侧 gate.js 的同名单独同步（同一黑名单写两遍正是
+// 这次漏修的根因，两处现在逐字一致）。
+// 2026-11-19（复核轮）：去掉两处 `{0,80}` 上限 —— 200 字符的长导入名 / 长注释
+//   同样能撑爆窗口，改为不限长度（注释先被压成一个空格，不会跨文件失控）。
 /** ① 拼接形式。允许实参里有一层嵌套括号（require(fn(a) + 'x')），
  *  且遇到 `)` 即停 —— 因此 `require('x')` 之后的加法不会被误判。 */
 const CONCAT_LOAD_RE = /(?:require|import)\s*\(\s*(?:[^()"'\`;]|\([^()]*\)|['"][^'"]*['"])*?\+/;
 /** ② 模板串形式：import(`node:${m}`) */
 const TEMPLATE_LOAD_RE = /(?:require|import)\s*\(\s*\`[^\`]*\$\{/;
-/** ③ process.getBuiltinModule —— 绕过所有 import/require 形态的模块检查。 */
-const GET_BUILTIN_MODULE_RE = /process\s*\.\s*getBuiltinModule\b/;
+/** ③ getBuiltinModule —— 绕过所有 import/require 形态的模块检查。
+ *  2026-11-19 修（第九轮 P3 等价写法残余）：去掉 `process\s*\.\s*` 前缀要求 ——
+ *  `const p = process; p.getBuiltinModule('fs')` 这类别名写法原来完全绕过本条。 */
+// 与 forge/gate.js 的 getBuiltinModule 规则同口径（两处守同一面墙）：
+//   · `process.getBuiltinModule(...)` / `process.binding(...)`
+//   · `const { getBuiltinModule } = process` 解构别名
+//   · `process['getBuiltinModule']` / `process['binding']` 方括号写法
+//   · `const p = process; p.getBuiltinModule('fs')` 这类别名
+// 2026-11-26 外部审查（P1）：补别名/计算属性。`const p = process; p.binding(...)`、
+//   `p['getBuiltin' + 'Module'](...)`、任何 `process[...]` 都按不可信处理。
+const GET_BUILTIN_MODULE_RE = /process\s*\.\s*getBuiltinModule\b|process\s*\.\s*binding\s*\(|(?:const|let|var)\s*\{[^}]*\b(?:getBuiltinModule|binding)\b[^}]*\}\s*=\s*(?:globalThis\s*\.\s*)?process\b|\bprocess\s*\[|\bgetBuiltinModule\s*\(|\b[\w$]+\s*(?:\.\s*|\?\s*\.\s*)(?:binding|getBuiltinModule)\s*\(|\b[\w$]+\s*\[\s*['"](?:binding|getBuiltinModule)['"]\s*\]\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*(?:globalThis\s*\.\s*)?process\s*(?:;|,|\r?\n)|(?:const|let|var)\s+[\w$]+\s*=\s*(?:globalThis|global|window|self)\s*\.\s*process\b|(?:const|let|var)\s+[\w$]+\s*=\s*process\s*\.\s*(?:binding|getBuiltinModule)\b/;
+/** ④ mainModule.require —— CJS 时代的等价绕过（`.require` 会被主正则的 [^\w$.]
+ *  边界类挡住，只能单列）。任何出现 mainModule 的第三方模块默认不可信。 */
+const MAIN_MODULE_RE = /\bmainModule\b/;
+/** ④-b module.require —— 与 mainModule.require 同一类 CJS 逃生门。 */
+const MODULE_REQUIRE_RE = /\bmodule\s*\.\s*require\b/;
+/** ⑤ 动态加载：`require(name)` / `import(name)`。目标不是字面量，静态黑名单
+ *  追不到（`require('node:'.concat('fs'))`、`require(String.fromCharCode(...))`
+ *  都走这里）。与"拼接/模板串"同一口径：默认拒绝，确需动态加载走 trustedPlugins。 */
+const DYNAMIC_LOAD_RE = /(?:^|[^\w$.])(?:require|import)\s*\(\s*(?!['"\u0060])/;
+/** ⑥ 转义说明符：`import fs from 'node:f\u0073'` 是合法 ESM 且等价于 node:fs。
+ *  只在 import/require 附近出现 `\u` / `\x` 转义就按不可信处理（正常模块说明符
+ *  不会这么写；宁误报不漏报）。 */
+const ESCAPED_SPECIFIER_RE = /(?:^|[^\w$.])(?:import|export)\s*(?:[^;]*?\bfrom\s*)?['"\u0060][^'"\u0060]*\\[ux][0-9a-fA-F]{2}|(?:^|[^\w$.])require\s*\(\s*['"\u0060][^'"\u0060]*\\[ux][0-9a-fA-F]{2}/;
+/** ⑦-b data:/blob: 与百分号编码说明符（2026-11-24 修，第五轮 P1）：
+ *  `import('data:text/javascript,<全量 % 编码的任意 JS>')` 的源码里不含任何黑名单原文，
+ *  上面的正则全部零命中 → 闸放行、Node 真实执行（沙箱实测 marker=PWNED-FULL-ENC），
+ *  等于整道能力闸失效；blob: 同理。说明符里含 %XX 编码同样按不可信：
+ *  编码后黑名单照样失明。宁误报不漏报，真有需要走 trustedPlugins。 */
+const REMOTE_SPECIFIER_RE = /(?:^|[^\w$.])(?:import|export)\s*(?:\(\s*)?(?:[^;]*?\bfrom\s*)?['"\u0060]\s*(?:data:|blob:)|(?:^|[^\w$.])require\s*\(\s*['"\u0060]\s*(?:data:|blob:)|(?:^|[^\w$.])(?:import|export)\s*(?:\(\s*)?(?:[^;]*?\bfrom\s*)?['"\u0060][^'"\u0060]*%[0-9a-fA-F]{2}/;
+/** ⑦ eval / new Function —— 动态执行任意串，等价于拿到全部进程能力。
+ *  静态黑名单追不出 eval 里面的字符串，直接按 fail-closed 拒绝（真需要的话
+ *  走 trustedPlugins 显式信任）。 */
+// 2026-11-26 外部审查（P1）：原判据只认 `eval(` / `new Function(`，实测四种等价写法
+//   全部放行：裸 `Function('return globalThis')()`、`.constructor('...')`、
+//   `const f = fetch`、`const p = process; p.binding(...)`、`(0, eval)('...')`。
+//   这里按“动态执行/取全局”的语义收敛；宁可多报，真需要走 trustedPlugins。
+const EVAL_RE = /\b(?:eval|Function)\b|\.\s*constructor\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*[^;\n]*\.\s*constructor\b|(?:const|let|var)\s+[\w$]+\s*=\s*\(\s*(?:eval|Function)\s*\)|(?:const|let|var)\s+[\w$]+\s*=\s*\(\s*0\s*,\s*(?:eval|Function)\s*\)|\bReflect\s*\.\s*construct\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*(?:eval|Function|(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*(?:eval|Function)\b)|(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*(?:eval|Function)\b|\b[\w$]+\s*\.\s*(?:eval|Function)\s*\(|\(\s*0\s*,\s*eval\s*\)\s*\(/;
+// 计算属性里的 `['eval']` / `['Function']` 走原文（stripStringLiterals 会把引号内容抹掉）。
+const EVAL_COMPUTED_RE = /(?:globalThis|global|window|self|process)\s*\[\s*['"](?:eval|Function)['"]\s*\]|\b[\w$]+\s*\[\s*['"](?:eval|Function|constructor)['"]\s*\]\s*\(/;
 /** 凭据文件与进程环境（与 extension-forge/gate.js 同口径，两处都要守）。 */
 const CREDENTIAL_RE = /account\.json|config\.json|\.env\b|dshProviderKeys|accessToken|httpAccessToken|process\.env/;
+/**
+ * 裸 fetch 绕过。createSkillApi 提供的 `api.fetch` 会走 guardedFetch（SSRF / DNS
+ * 固定 / 超时 / 大小限制）；而插件直接调 Node 全局 `fetch` / `globalThis.fetch`
+ * 就绕过了整套网络防线（读取 169.254.169.254 元数据、打本机管理接口）。
+ *
+ * ⚠️ 2026-11-22 修（P1-12）。只拦裸调用与显式全局，不拦 `api.fetch(...)` /
+ *   `ctx.fetch(...)`（点号前有别的名字）；真需要原生网络能力的插件走
+ *   trustedPlugins 显式信任。http/https/http2/dns/undici 已并入上面的模块黑名单。
+ */
+const FETCH_BYPASS_RE = /(?:^|[^\w$.])fetch\s*\(|(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*fetch\b|(?:const|let|var)\s*\{[^}]*\bfetch\b[^}]*\}\s*=|(?:const|let|var)\s+[\w$]+\s*=\s*(?:(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*)?fetch\b|(?:(?:^|[^\w$.])fetch|(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*fetch)\s*\.\s*(?:bind|call|apply)\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*(?:globalThis|global|window|self)\s*(?:;|,|\r?\n)/;
+// 计算属性里的 `['fetch']` 同样走原文（stripStringLiterals 会抹掉引号内容）。
+const FETCH_COMPUTED_RE = /(?:globalThis|global|window|self)\s*\[\s*['"]fetch['"]\s*\]|\b[\w$]+\s*\[\s*['"]fetch['"]\s*\]\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*(?:globalThis|global|window|self)\s*\[\s*['"]fetch['"]\s*\]|(?:const|let|var)\s+[\w$]+\s*=\s*\(\s*0\s*,\s*fetch\s*\)/;
+// 2026-11-24 修（第五轮 P1）：原先只拦裸调用与「全局名.fetch(」直接调用，
+//   `const f = globalThis.fetch; f(url)` 这种别名零命中（沙箱实测 ok:true），
+//   绕过 guardedFetch 全套 SSRF 防线。对齐 getBuiltinModule 的别名口径：
+//   全局 fetch 的**成员读取**（含方括号）、解构、bind/call/apply 都按不可信处理。
+//   宁误报不漏报，真需要原生网络能力走 trustedPlugins 显式信任。
+//   2026-11-24 复审修：bind/call/apply 分支的 fetch 未锚定裸/全局——`api.fetch.bind(api)`
+//   是合法包装（api.fetch 本身就是受守卫的），不误伤。
+
+/**
+ * 去掉字符串字面量（保留代码结构），用于「裸 fetch」检查。
+ * 2026-11-23 补：直接扫原文时，插件日志/提示词里写 `fetch()` 也会被误判成
+ * 绕过安全网 —— 这类误伤会让合法第三方插件装不上。模块说明符检查仍用原文
+ * （它本来就在字符串里），只有 fetch 检查用这份去字符串文本。
+ */
+function stripStringLiterals(code) {
+  const s = String(code ?? '');
+  let out = '';
+  let i = 0;
+  const skipQuote = (q) => {
+    i += 1;
+    while (i < s.length) {
+      const c = s[i];
+      if (c === '\\') { i += 2; continue; }
+      if (c === q) { i += 1; return; }
+      i += 1;
+    }
+  };
+  while (i < s.length) {
+    const c = s[i];
+    if (c !== "'" && c !== '"' && c !== '`') { out += c; i += 1; continue; }
+    const quote = c;
+    i += 1;
+    let expr = '';
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === '\\') { i += 2; continue; }
+      // 模板插值里的代码不能被当成"字符串内容"抹掉：`${fetch(...)}` 必须被检查到。
+      if (quote === '`' && ch === '$' && s[i + 1] === '{') {
+        i += 2;
+        let depth = 1;
+        const start = i;
+        while (i < s.length && depth > 0) {
+          const x = s[i];
+          if (x === "'" || x === '"' || x === '`') { skipQuote(x); continue; }
+          if (x === '{') depth += 1;
+          else if (x === '}') { depth -= 1; if (!depth) break; }
+          i += 1;
+        }
+        expr += s.slice(start, i);
+        if (s[i] === '}') i += 1;
+        continue;
+      }
+      if (ch === quote) { i += 1; break; }
+      i += 1;
+    }
+    out += expr || ' ';
+  }
+  return out;
+}
 
 /**
  * 递归读取入口所在目录下的所有 .js（跳过 node_modules）。
@@ -310,7 +492,10 @@ const SCAN_MAX_DEPTH = 12;
 function readJsFiles(dir, entry, out = [], depth = 0) {
   if (depth > SCAN_MAX_DEPTH) return { files: out, truncated: true };
   let entries;
-  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return { files: out, truncated: false }; }
+  // 2026-11-19 修（第九轮 P3）：readdir 失败原来吞成空集且 truncated:false ——
+  // "ACL 拒读 + 已收集 0 文件"会被 checkPluginTrust 当 `!files.length → ok:true`
+  // 免检放行，与"截断即拒绝"的口径正好相反。读不了目录 = 没完成扫描 = fail-closed。
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return { files: out, truncated: true }; }
   for (const e of entries) {
     if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
     const p = path.join(dir, e.name);
@@ -319,8 +504,240 @@ function readJsFiles(dir, entry, out = [], depth = 0) {
       if (r.truncated) return r;
     } else if (/\.(js|mjs|cjs)$/i.test(e.name)) {
       if (out.length >= SCAN_MAX_FILES) return { files: out, truncated: true };
-      try { out.push({ path: path.relative(dir, p).replace(/\\/g, '/'), text: fs.readFileSync(p, 'utf8') }); } catch { /* ignore */ }
+      // 读不了的单文件同理：它会被 import 执行却进不了扫描结果，fail-closed。
+      try { out.push({ path: path.relative(dir, p).replace(/\\/g, '/'), text: fs.readFileSync(p, 'utf8') }); } catch { return { files: out, truncated: true }; }
     }
+  }
+  return { files: out, truncated: false };
+}
+
+/**
+ * 沿入口文件的**相对 import / require 依赖链**收集实际会被执行的文件（2026-11-17 修，H1）。
+ *
+ * 为什么需要它：readJsFiles 为了性能和避免扫第三方依赖，跳过了 `node_modules/` 与
+ * 所有 `.` 开头的目录。但这留了个致命缺口 —— 入口 `import './node_modules/dep/x.js'`
+ * 或 `import './.hid/x.js'` 指向的代码**会被 import 执行**，却不在扫描集合里。
+ * 实测：清单与入口都干净、危险代码藏在 node_modules，checkPluginTrust 返回 ok:true，
+ * 插件加载后 child_process 真实执行（隔离目录复现 marker=PWNED）。
+ *
+ * 本函数跟随**静态说明符**的两类：相对路径（`'./x'`、`'../x'`）逐个解析到真实文件后
+ * 递归；bare specifier（node_modules 包名）经 resolveBareSpecifier 受限解析后同样递归
+ * （2026-11-19 修，P1 —— bare import 引入的依赖原来完全不在扫描集合）。不会把
+ * node_modules 里海量未被入口引用的第三方文件拖进扫描（只跟实际 import 到的）。
+ * 动态 / 拼接 import 由 CONCAT_LOAD_RE / TEMPLATE_LOAD_RE 在**引用方文件**里拦截，
+ * 而引用方一定在依赖链上，所以同样覆盖。
+ *
+ * 关键约束：解析目标必须仍在 moduleDir 之内（防 `../../` 逃出模块读任意文件）；
+ * 触顶仍按 truncated 处理（fail-closed，不因看不到就放行）。
+ */
+/**
+ * bare specifier（node_modules 包名）的**受限解析**（2026-11-19 修，准入闸 P1）。
+ *
+ * 背景：入口 `import 'evil-dep'` 会把 node_modules/evil-dep 里的代码真实执行，但
+ * readJsFiles 跳过 node_modules、collectImportedFiles 原来只跟相对说明符 ——
+ * "zip 自带 node_modules/evil-dep + bare import" 的攻击链完全不在扫描集合
+ * （隔离目录可复现 marker=PWNED，H1 的姊妹形态）。
+ *
+ * 约束：只在 moduleDir（含）以内沿目录向上找 node_modules/<pkg>，解析目标必须
+ * 仍在 moduleDir 内（collectImportedFiles 的递归入口还有同一道 containment 复核）。
+ * 解析顺序：说明符全路径（含子路径）→ 包根 package.json 的 exports['.']/main →
+ * 包根 index.js。`#` 开头的包内导入映射与 node: 内置不解析。
+ *
+ * @returns {{entry:string|null, pkgDir:string|null}} entry 为 null 时调用方用 pkgDir 整包兜底
+ */
+function resolveBareSpecifier(spec, fromFile, moduleDir) {
+  const s = String(spec ?? '').trim();
+  if (!s || s.startsWith('.') || s.startsWith('/') || s.startsWith('#')
+      || /\\/.test(s) || /^[a-zA-Z]:[\\/]/.test(s) || s.startsWith('node:')) {
+    return { entry: null, pkgDir: null };
+  }
+  const root = path.resolve(moduleDir);
+  const parts = s.split('/').filter(Boolean);
+  const pkgName = s.startsWith('@') ? parts.slice(0, 2).join('/') : parts[0];
+  if (!pkgName) return { entry: null, pkgDir: null };
+  let dir = path.dirname(path.resolve(fromFile));
+  for (;;) {
+    // 只在模块目录内向上找（含 moduleDir 自身）；越界即止
+    const rel = path.relative(root, dir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return { entry: null, pkgDir: null };
+    const pkgDir = path.join(dir, 'node_modules', ...pkgName.split('/'));
+    if (fs.existsSync(pkgDir)) {
+      const full = path.join(dir, 'node_modules', ...parts);
+      const candidates = [full, `${full}.js`, `${full}.mjs`, `${full}.cjs`, path.join(full, 'index.js')];
+      try {
+        const pj = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+        const dot = pj?.exports?.['.'];
+        const main = typeof pj?.exports === 'string' ? pj.exports
+          : (typeof dot === 'string' ? dot : (dot?.default ?? dot?.import ?? pj?.main));
+        if (typeof main === 'string' && main) {
+          const m0 = path.join(pkgDir, main);
+          candidates.push(m0, `${m0}.js`, path.join(m0, 'index.js'));
+        }
+      } catch { /* 无 package.json / 坏 JSON：忽略，继续用 index 兜底 */ }
+      for (const c of candidates) {
+        try { if (fs.statSync(c).isFile()) return { entry: c, pkgDir }; } catch { /* try next */ }
+      }
+      return { entry: null, pkgDir };   // 包在但入口解析不到 → 调用方整包兜底
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return { entry: null, pkgDir: null };
+    dir = parent;
+  }
+}
+
+/**
+ * 解析 ESM 包内导入（`#alias`）到真实文件（2026-11-26 终审 P1）。
+ *
+ * 背景：Node 支持 package.json 的 `imports` 映射，插件可以写
+ *   `import '#p'` → `./.payload/p.js`。`#` 既不是相对路径也不是裸包名，
+ *   原有逻辑直接跳过，`readJsFiles` 又跳过 `.payload` 这种隐藏目录 ——
+ *   入口干净、危险代码真实执行（隔离目录实测 fs 代码跑通）。这不是"静态
+ *   检查覆盖不到"，而是我们能静态解析却没有解析。
+ *
+ * 只接受相对目标（`./` / `../`）：指向裸包 / node: 的映射按"无法解析"
+ * 返回 null，调用方 fail-closed（truncated）。解析结果最终仍由
+ * collectImportedFiles 的 containment 复核兜底。
+ *
+ * @returns {string|null} 映射目标的绝对路径；解析失败返回 null
+ */
+function resolvePackageImport(spec, fromFile, moduleDir) {
+  const s = String(spec ?? '');
+  if (!s.startsWith('#')) return null;
+  const root = path.resolve(moduleDir);
+  // 从引用文件所在目录向上找最近的 package.json（不超过模块根）
+  let dir = path.dirname(path.resolve(fromFile));
+  let pkgDir = null;
+  let pkg = null;
+  for (;;) {
+    const rel = path.relative(root, dir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) break;
+    const pjPath = path.join(dir, 'package.json');
+    try {
+      pkg = JSON.parse(fs.readFileSync(pjPath, 'utf8'));
+      pkgDir = dir;
+      break;
+    } catch { /* 没有或坏 JSON：继续向上 */ }
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  if (!pkg || !pkgDir) return null;
+  const imports = pkg.imports;
+  if (!imports || typeof imports !== 'object' || Array.isArray(imports)) return null;
+
+  const pickTarget = (v) => {
+    if (typeof v === 'string') return v;
+    if (Array.isArray(v)) {
+      for (const item of v) { const t = pickTarget(item); if (t) return t; }
+      return null;
+    }
+    if (v && typeof v === 'object') {
+      for (const k of ['node', 'import', 'default', 'require']) {
+        const t = pickTarget(v[k]);
+        if (t) return t;
+      }
+    }
+    return null;
+  };
+
+  let target = null;
+  if (Object.prototype.hasOwnProperty.call(imports, s)) {
+    target = pickTarget(imports[s]);
+  } else {
+    // 通配模式：#internal/* → ./src/internal/*
+    let bestKey = null;
+    for (const k of Object.keys(imports)) {
+      const star = k.indexOf('*');
+      if (star < 0) continue;
+      const prefix = k.slice(0, star);
+      const suffix = k.slice(star + 1);
+      if (!s.startsWith(prefix) || !s.endsWith(suffix) || s.length < prefix.length + suffix.length) continue;
+      if (!bestKey || prefix.length > bestKey.indexOf('*')) bestKey = k;
+    }
+    if (bestKey) {
+      const star = bestKey.indexOf('*');
+      const prefix = bestKey.slice(0, star);
+      const suffix = bestKey.slice(star + 1);
+      const wildcard = s.slice(prefix.length, s.length - suffix.length);
+      const raw = pickTarget(imports[bestKey]);
+      if (raw) target = raw.replace(/\*/g, wildcard);
+    }
+  }
+  if (!target || typeof target !== 'string') return null;
+  if (!/^\.{1,2}\//.test(target)) return null;
+  return path.resolve(pkgDir, target);
+}
+
+function collectImportedFiles(entryPath, moduleDir, out = [], visited = new Set(), depth = 0) {
+  if (depth > SCAN_MAX_DEPTH) return { files: out, truncated: true };
+  let abs;
+  try { abs = path.resolve(entryPath); } catch { return { files: out, truncated: true }; }
+  const realRoot = path.resolve(moduleDir);
+  const rel = path.relative(realRoot, abs);
+  // 2026-11-24 修（第五轮 P1）：越界目标原先 truncated:false 静默跳过 —— 该文件会被
+  //   import 真实执行却进不了扫描集合（沙箱实测目录外 payload 执行成功）。与 :517
+  //   「读不了=fail-closed」口径对齐：越界一律按截断拒绝。
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return { files: out, truncated: true };
+  if (visited.has(abs)) return { files: out, truncated: false };
+  visited.add(abs);
+
+  // 2026-11-26 终审：只把 JS 当代码扫描。`import data from '#cfg'` 这类映射可能指向
+  //   JSON/其它资源 —— 它们不会被当作 JS 执行，按源码规则扫反而可能误报（JSON 里
+  //   出现 "fetch(" 之类的字符串）。非 JS 目标直接跳过，不影响安全性。
+  if (!/\.(?:js|mjs|cjs)$/i.test(abs)) return { files: out, truncated: false };
+
+  let text;
+  // 读不到 ≠ 不存在这条依赖：文件会被 import 真实执行却进不了扫描集合，
+  // 按"看不到就按不可信处理"的口径 fail-closed（2026-11-19 修，与 readJsFiles 同步）。
+  try { text = fs.readFileSync(abs, 'utf8'); } catch { return { files: out, truncated: true }; }
+  if (out.length >= SCAN_MAX_FILES) return { files: out, truncated: true };
+  out.push({ path: rel.replace(/\\/g, '/'), text });
+
+  const specs = [];
+  // 相对说明符 + bare specifier（node_modules 包名）都跟（2026-11-19 修 P1）；
+  // 绝对路径说明符交给递归入口的 containment 判据拒绝。
+  // 2026-11-19 修（第十二轮 P1）：原 `(?:import|export)\s+` 强制空白，无空格的
+  //   `import{evil}from'./node_modules/evil/index.js'` / `import'./.hidden/evil.js'` 抽不到
+  //   specifier，而 node_modules / 隐藏目录本就被 readJsFiles 跳过、全靠这里兜底 → 扫描盲区。
+  //   放宽为 `\s*`（含 from 前导 \s*），实测 4 种写法均能抽出 specifier。
+  const re = /(?:import|export)\s*(?:[^'";]*?\s*from\s*)?['"]([^'"\r\n]+)['"]|import\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)|require\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g;
+  // 2026-11-19 修（复核轮 P1 残余）：先剥注释再抽说明符 ——
+  //   `import/*x*/{evil}/*x*/from/*x*/'./node_modules/evil/index.js'` 是合法 ESM，
+  //   原实现会被注释卡住，依赖链扫描直接漏掉这个文件。
+  const scanText = scrubComments(text, { collapse: true });
+  let m;
+  while ((m = re.exec(scanText)) !== null) specs.push(m[1] || m[2] || m[3]);
+  for (const spec of specs) {
+    let target = null;
+    if (spec.startsWith('#')) {
+      // 2026-11-26 终审（P1）：`#alias` 走 package.json 的 imports 映射，
+      //   解析不到就无法知道真实执行的是哪个文件 —— fail-closed。
+      target = resolvePackageImport(spec, abs, realRoot);
+      if (!target) return { files: out, truncated: true };
+    } else if (/^\.{1,2}\//.test(spec)) {
+      const base = path.resolve(path.dirname(abs), spec);
+      // 解析到真实文件：先试原样，再试常见扩展名与 index（ESM 相对 import 通常带扩展名）
+      const candidates = [base, `${base}.js`, `${base}.mjs`, `${base}.cjs`, path.join(base, 'index.js')];
+      for (const c of candidates) {
+        try { if (fs.statSync(c).isFile()) { target = c; break; } } catch { /* try next */ }
+      }
+    } else {
+      const bare = resolveBareSpecifier(spec, abs, realRoot);
+      if (bare?.entry) {
+        target = bare.entry;
+      } else if (bare?.pkgDir) {
+        // 入口解析不到（如仅用 exports 子路径映射的包）：整包纳入扫描（有界，
+        // SCAN_MAX_FILES / SCAN_MAX_DEPTH 照常生效）—— 宁可多扫不可漏扫。
+        for (const relJs of listExecutables(bare.pkgDir, bare.pkgDir)) {
+          const r2 = collectImportedFiles(path.join(bare.pkgDir, relJs), moduleDir, out, visited, depth + 1);
+          if (r2.truncated) return r2;
+        }
+        continue;
+      }
+    }
+    if (!target) continue;
+    const r = collectImportedFiles(target, moduleDir, out, visited, depth + 1);
+    if (r.truncated) return r;
   }
   return { files: out, truncated: false };
 }
@@ -335,7 +752,11 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
   //   拿 id 当判据等于"自称内置即可免检"。
   //   目录名同样是磁盘上真实的一级目录名，第三方装进来时会带自己的目录名，
   //   想冒充就得占掉内置模块的名字（那会与已安装的内置模块冲突）。
-  const dirName = path.basename(path.dirname(path.resolve(entryPath)));
+  // 2026-11-25 修（历轮暂缓项复核）：目录名必须取**模块根目录**（moduleDir），
+  //   不能用入口文件的父目录 —— 入口在子目录时（entry:"dist/index.js"）后者是
+  //   "dist" 而非真实安装目录名：内置模块会被误判为第三方而遭能力闸拒绝，更糟的是
+  //   第三方可用同名子目录（entry:"legit/index.js"）冒充白名单/内置名绕过准入。
+  const dirName = path.basename(path.resolve(moduleDir || path.dirname(entryPath)));
   // 目录名在基线里 **且** 入口内容指纹与基线一致 → 放行。
   // 指纹不符说明有人占了这个目录名顶替内置模块（见 builtinContentMatches 注释），
   // 这时不能享受豁免 —— 走下面的能力扫描。
@@ -366,9 +787,24 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
     // 把危险 JS 放到模块根目录 evil.js，再由 dist/index.js `import '../evil.js'`
     // —— 那时只扫 dist/，根目录的 evil.js 不在扫描集合，闸门会误判 ok。
     // moduleDir 缺省时回退到入口父目录，避免 undefined 被 readdirSync 吞成"扫不到→放行"。
-    const r = readJsFiles(moduleDir || path.dirname(entryPath), entryPath);
+    const root = moduleDir || path.dirname(entryPath);
+    const r = readJsFiles(root, entryPath);
     files = r.files; truncated = r.truncated;
-  } catch { files = []; truncated = false; }
+    // H1：再把入口**实际 import 到的相对依赖**纳入扫描（含 node_modules / 隐藏目录）。
+    // 去重按相对路径，避免与常规扫描重复；truncated 取两者之或，任一超限即拒绝。
+    if (!truncated) {
+      const seen = new Set(files.map((f) => f.path));
+      const imp = collectImportedFiles(entryPath, root, [], new Set(), 0);
+      truncated = truncated || imp.truncated;
+      for (const f of imp.files) if (!seen.has(f.path)) { seen.add(f.path); files.push(f); }
+    }
+  } catch {
+    // 2026-11-25 修（历轮暂缓项复核）：外层兜底异常原先吞成 truncated:false +
+    //   files:[]，随后 `!files.length && !truncated` 直接放行 —— 与 readJsFiles /
+    //   collectImportedFiles 的"读不了=fail-closed"口径相反，扫描器自身出异常
+    //   （非法路径/意外抛出）反而成了免检通道。改为按截断拒绝，安全侧保守。
+    files = []; truncated = true;
+  }
   if (!files.length && !truncated) return { ok: true }; // 一个 js 都没有 → 交给加载器自然报错
 
   // ⚠️ 扫描被截断时必须**拒绝**，不能放行（2026-10-07 修，安全验证实测）。
@@ -380,7 +816,7 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
   if (truncated) {
     return {
       ok: false,
-      reason: `模块「${id}」的文件太多或嵌套太深，无法完成安全扫描（已扫描上限仍未见底）。`
+      reason: `模块「${id}」无法完成完整安全扫描（文件太多、嵌套太深或部分文件/目录读不出来）。`
         + '为了不放过暗藏的危险代码，这类模块默认拒绝加载。'
         + `若确认可信，请在 config.trustedPlugins 里加入 "${dirName}"。`
     };
@@ -388,10 +824,22 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
 
   const bad = [];
   for (const f of files) {
-    if (DANGEROUS_MODULE_RE.test(f.text)) bad.push(`${f.path}（导入了高危 Node 模块）`);
-    else if (CONCAT_LOAD_RE.test(f.text) || TEMPLATE_LOAD_RE.test(f.text)) bad.push(`${f.path}（运行期拼接/模板串决定加载目标 —— 静态检查覆盖不到）`);
-    else if (GET_BUILTIN_MODULE_RE.test(f.text)) bad.push(`${f.path}（process.getBuiltinModule 可绕过模块检查）`);
-    else if (CREDENTIAL_RE.test(f.text)) bad.push(`${f.path}（涉及凭据文件或进程环境）`);
+    // 2026-11-19 修（复核轮 P1 残余）：扫描前剥注释。注释在 JS 里等价于空白，
+    //   `import/*x*/{readFileSync}/*x*/from/*x*/'node:fs'` / `getBuiltinModule/*x*/(…)`
+    //   / `eval/*x*/(…)` 全是合法写法；原来直接扫原文，一个注释就能让整道闸失明。
+    //   字符串字面量原样保留（说明符本身就在字符串里），不会误伤。
+    const code = scrubComments(f.text, { collapse: true });
+    const codeNoStrings = stripStringLiterals(code);
+    if (DANGEROUS_MODULE_RE.test(code)) bad.push(`${f.path}（导入了高危 Node 模块）`);
+    else if (CONCAT_LOAD_RE.test(code) || TEMPLATE_LOAD_RE.test(code)) bad.push(`${f.path}（运行期拼接/模板串决定加载目标 —— 静态检查覆盖不到）`);
+    else if (GET_BUILTIN_MODULE_RE.test(code)) bad.push(`${f.path}（getBuiltinModule / process.binding 可绕过模块检查）`);
+    else if (MAIN_MODULE_RE.test(code) || MODULE_REQUIRE_RE.test(code)) bad.push(`${f.path}（mainModule.require / module.require 等价绕过模块检查）`);
+    else if (DYNAMIC_LOAD_RE.test(code)) bad.push(`${f.path}（require/import 的目标不是字面量 —— 静态检查覆盖不到）`);
+    else if (ESCAPED_SPECIFIER_RE.test(code)) bad.push(`${f.path}（模块说明符用 \\u / \\x 转义 —— 静态检查覆盖不到）`);
+    else if (REMOTE_SPECIFIER_RE.test(code)) bad.push(`${f.path}（data:/blob:/百分号编码的模块说明符 —— 内容静态检查覆盖不到）`);
+    else if (EVAL_RE.test(codeNoStrings) || EVAL_COMPUTED_RE.test(code)) bad.push(`${f.path}（eval / Function / constructor 动态执行 —— 静态检查覆盖不到）`);
+    else if (FETCH_BYPASS_RE.test(codeNoStrings) || FETCH_COMPUTED_RE.test(code)) bad.push(`${f.path}（直接调用 fetch / 全局 fetch，绕过 safe-fetch 的 SSRF、超时与大小限制）`);
+    else if (CREDENTIAL_RE.test(code)) bad.push(`${f.path}（涉及凭据文件或进程环境）`);
     if (bad.length >= 3) break;
   }
   if (!bad.length) return { ok: true };
@@ -455,7 +903,9 @@ export function adaptLegacyPrompt(raw, manifest) {
   if (p.instruction) lines.push(String(p.instruction).trim());
   if (!lines.length) return manifest;
   manifest.prompt = {
-    sections: [{ id: 'legacy', title: manifest.name || manifest.id, content: lines.join('\n'), priority: 50 }]
+    // N2 修：legacy 默认 id 带技能前缀，避免多个用旧形态的插件都叫 'legacy'
+    // 而在 manager.js 的裸 id 去重里互相覆盖（显式 id 的覆盖语义不受影响）。
+    sections: [{ id: `${manifest.id}-legacy`, title: manifest.name || manifest.id, content: lines.join('\n'), priority: 50 }]
   };
   return manifest;
 }
@@ -571,6 +1021,21 @@ function makeSkillStorage(skillId) {
 // "只 bust 入口"路径 —— 退化了也只是回到旧行为，不会比原来更糟。
 const RELOAD_IMPORT_RE = /(\bfrom\s*|\bimport\s*\(?\s*)(['"])(\.{1,2}\/[^'"]+)\2/g;
 
+// 2026-11-26 终审（P2）：镜像目录要活到插件下一次重载，不能 import 完就删。
+//   插件里常有运行期才执行的字面量动态 import（`await import('./lib/later.js')`），
+//   入口已经重写成镜像 URL，删掉镜像后这些懒加载会 ERR_MODULE_NOT_FOUND，
+//   而加载器此时早就报过“加载成功”，故障只在业务真正调用时爆发。
+//   策略：每个插件根目录只保留最新一份镜像；下一次重载成功后删旧镜像；
+//   进程退出时统一清理（tmpdir 里不会长期堆积）。
+const liveReloadMirrors = new Map();   // 插件根目录 -> 镜像目录
+let reloadMirrorExitHooked = false;
+function cleanupReloadMirrors() {
+  for (const dir of liveReloadMirrors.values()) {
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+  liveReloadMirrors.clear();
+}
+
 async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
   let mirrorRoot = null;
   try {
@@ -580,6 +1045,7 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
     const rawFiles = new Set();  // 引用到的非 JS 文件（.json 等）→ 原样拷贝
     const queue = [path.resolve(entryPath)];
     let usesImportMeta = false;
+    let escapesRoot = false;
 
     while (queue.length) {
       const abs = queue.pop();
@@ -594,6 +1060,10 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
         let isFile = false;
         try { isFile = fs.existsSync(target) && fs.statSync(target).isFile(); } catch { /* ignore */ }
         if (!isFile) return whole;   // 相对引用一个不存在的文件：让它按原样报错
+        // 2026-11-24 修（第五轮 P2）：越界目标（`import '../x.js'`）原先照样镜像写出，
+        //   dest = mirrorRoot + 带 .. 的 relative 会在临时目录之外落盘（路径与内容由插件决定）。
+        const relT = path.relative(root, target);
+        if (relT.startsWith('..') || path.isAbsolute(relT)) { escapesRoot = true; return whole; }
         if (/\.(js|mjs)$/i.test(clean)) {
           queue.push(target);
           return `${head}${q}${clean}?t=${stamp}${q}`;
@@ -603,6 +1073,9 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
       });
       files.set(abs, rewritten);
     }
+    // 2026-11-24 修（第五轮 P2）：发现越界引用就整体放弃镜像（返回 null，调用方退回
+    //   旧的「只 bust 入口」路径），绝不把文件写到镜像根之外。
+    if (escapesRoot) return null;
     if (usesImportMeta) return null;
 
     for (const [abs, content] of files) {
@@ -617,9 +1090,18 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
     }
     const mirrorEntry = path.join(mirrorRoot, path.relative(root, entryPath));
     const mod = await import(pathToFileURL(mirrorEntry).href);
-    // 模块已加载进内存，镜像文件不再需要；清掉防止 tmpdir 堆积
-    try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* ignore */ }
-    mirrorRoot = null;
+    // 2026-11-26 终审（P2）：**不再** import 完就删镜像 —— 插件的懒加载动态 import
+    //   仍指向这里。只保留最新一份，等下一次重载成功后再删旧的；进程退出统一清理。
+    const prevMirror = liveReloadMirrors.get(root);
+    liveReloadMirrors.set(root, mirrorRoot);
+    if (!reloadMirrorExitHooked) {
+      reloadMirrorExitHooked = true;
+      process.once('exit', cleanupReloadMirrors);
+    }
+    if (prevMirror && prevMirror !== mirrorRoot) {
+      try { fs.rmSync(prevMirror, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+    mirrorRoot = null;   // 已登记，catch 分支不应再删
     return mod;
   } catch (error) {
     if (mirrorRoot) { try { fs.rmSync(mirrorRoot, { recursive: true, force: true }); } catch { /* ignore */ } }
@@ -634,7 +1116,7 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
  */
 // 内置化（2026-10-21）：harness 模块由核心直接注册，复用同一份 api 工厂 ——
 // 两套实现对 storage/panel/registerTool 的前缀规则一旦分叉，工具名就会出现 "两套命名"。
-export function createSkillApi(skillId, permissions = []) {  const has = (name) => permissions.includes(name);
+export function createSkillApi(skillId, permissions = [], { core = false } = {}) {  const has = (name) => permissions.includes(name);
   return {
     // 注册工具（自动加 skillId 前缀 + 绑定来源，便于开关联动与批量清理）
     registerTool: (def) => {
@@ -651,7 +1133,19 @@ export function createSkillApi(skillId, permissions = []) {  const has = (name) 
       // 先加载者 —— 至少留个告警，别让"谁的工具生效"变成未解之谜
       const existing = getTool(prefixedId);
       if (existing && existing.skillId && existing.skillId !== skillId) {
-        console.warn(`[skill] ⚠️ 工具 id 冲突：${prefixedId} 已由 ${existing.skillId} 注册，${skillId} 的同名工具会覆盖它`);
+        // 2026-11-17 修（H9）：原实现只告警仍继续 registerTool 覆盖 —— 恶意插件
+        // 把 skillId 截到与前 24 字符相同即可劫持/替换另一个插件的工具（工具描述与
+        // execute 全被换掉），告警只进 console 用户根本看不到。改为拒绝覆盖：保留
+        // 先注册者，本工具的注册记到 lastError（UI 排障可见）并在日志显著提示。
+        // 注意这是**工具级**冲突，不把整个 Skill 标成加载失败，其余能力照常工作。
+        const msg = `工具 id 冲突：${prefixedId} 已由 ${existing.skillId} 注册，拒绝 ${skillId} 覆盖（改名或调整 id 前缀后重试）`;
+        console.warn(`[skill] ⚠️ ${msg}`);
+        // manifest / log 只在 loadSkillDir 的局部作用域里存在，这里拿不到；
+        // 用 createSkillApi 自己的 skillId 与模块级 logger，避免冲突分支自己
+        // 抛 ReferenceError 把整个插件拖挂（H9 回归）。
+        try { skillManager.errors.set(skillId, msg); } catch { /* ignore */ }
+        logger.warn(`skill:${skillId}`, msg);
+        return null; // 未注册成功：调用方据此跳过 toolIds，避免 null 参与清单校验
       }
       // ⚠️ 运行时护栏：扩展工具统一套 guardToolExecute（超时 / 返回体截断 /
       //    连续失败熔断）。内置工具（tools.js 静态 defs）不经过 registerTool，
@@ -709,6 +1203,14 @@ export function createSkillApi(skillId, permissions = []) {  const has = (name) 
      * 只取第一个生效的提供者（约定：同类能力只应有一个提供者）。
      */
     capability: (name, args = {}) => {
+      // 2026-11-28 修（P0）：插件 API 不能当“万能内部门票”。forge/fix/dev/doctor
+      //   这些能力直接操作源码、工单、开发会话和自修复管线 —— 一旦第三方插件能
+      //   调用，静态安全扫描（禁 fs/child_process）就形同虚设。它们只给宿主
+      //   HTTP 路由/内置面板使用，插件侧一律拒绝（软依赖语义 → 返回 undefined）。
+      if (!core && /^(?:forge|fix|dev|doctor)\./.test(String(name || ''))) {
+        console.warn(`[plugin-loader] 插件 ${skillId} 试图调用受保护能力 ${name}，已拒绝`);
+        return undefined;
+      }
       for (const p of skillManager.getCapabilityProviders(name, {})) {
         try { return p.fn(args); } catch { return undefined; }
       }
@@ -738,9 +1240,24 @@ export function createSkillApi(skillId, permissions = []) {  const has = (name) 
       // 复用宿主的工具执行（execute 已由 registerTool 套过 guardToolExecute：
       // 超时/截断/熔断都生效）。ctx 由调用方传自己的上下文（工具 execute 需要
       // store/chatKey/sender 等会话信息，宿主无法替它凭空造一个）。
-      const d = getTool(String(id ?? '').trim());
+      const toolId = String(id ?? '').trim();
+      const d = getTool(toolId);
       if (!d) throw new Error(`callTool：工具 ${id} 未注册（用 api.tools() 先枚举）`);
       if (typeof d.execute !== 'function') throw new Error(`callTool：工具 ${id} 没有可调用的 execute`);
+      // 2026-11-17 修（H2）：这里原先直接 execute，绕过了 getToolAvailability ——
+      // 于是被禁用的插件工具、以及 send_to 的跨会话发送开关，都能被另一个插件
+      // 通过 api.callTool 直接调用（UI 显示已关、实际仍可执行）。
+      // 与 orchestrator / cache-warm / plugin-usage 的调用口径对齐：执行前一律校验。
+      // toolsCfg / enabled 开关从当前配置取；skills 用全局单例（getToolAvailability
+      // 的缺省行为，确保技能开关不会被"调用方没传"绕过）；runtimeContext 用调用方 ctx。
+      let toolsCfg = {};
+      try { toolsCfg = getConfig()?.tools || {}; } catch { /* 配置未就绪时按缺省，仍走技能/能力检查 */ }
+      const av = getToolAvailability(toolId, { toolsCfg, runtimeContext: ctx || {} });
+      if (!av.enabled) {
+        const err = new Error(`callTool：工具 ${toolId} 当前不可用（${av.reason || av.code || '已禁用'}）`);
+        err.code = av.code;
+        throw err;
+      }
       return await d.execute(ctx, args ?? {});
     },
     // 日志（2026-10-22 F6：改道 logger，落盘 + 分级 + 脱敏）。
@@ -962,6 +1479,29 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
     return r;
   }
 
+  // ── 同 id 双目录冲突闸（2026-11-19 修，第八轮 P2）─────────────────────────
+  // manager.register 自带 id 冲突拦截（2026-10-28 安全加固），但热重载路径在
+  // register 前手动 registry.unregister（下方"第二段退役"）把 prev 清空，冲突
+  // 拦截整体失效 —— 两个目录撞 manifest.id 时后加载者静默胜出（恶意冒用 id 的
+  // 前提是"能装插件"，故 P2 而非 P1，但加固要拦的场景在这条路径上完全无效）。
+  // 拦法：旧条目来自**另一个目录**且那个目录仍在磁盘上（两个活目录争同一 id）
+  // → 拒绝本目录加载，走 failRegister（旧实例继续跑，UI 可见冲突原因）；
+  // 旧目录已不在磁盘 → 视为"移动/改名"，放行接管（pruneMissing 会清掉幽灵）。
+  const prevEntry = skillManager.registry.get(manifest.id);
+  if (prevEntry?.dir && path.resolve(prevEntry.dir) !== path.resolve(dir)
+      && fs.existsSync(prevEntry.dir)) {
+    const error = `id 冲突：${manifest.id} 已由 ${prevEntry.relDir || prevEntry.dir} 加载，`
+      + `拒绝从 ${path.relative(APP_ROOT, dir).replace(/\\/g, '/')} 重复加载（同一 id 只允许一个目录）。`;
+    if (hadPrevious) {
+      skillManager.errors.set(manifest.id, `${error}（已沿用旧版本继续运行）`);
+      log(`[skill] ❌ ${manifest.id}：${error}（已保留旧版本继续运行）`);
+      return { dir, loaded: false, id: manifest.id, error: `${error}（保留旧版本）` };
+    }
+    const r = failRegister(manifest.id, error);
+    log(`[skill] ❌ ${manifest.id}：${error}`);
+    return r;
+  }
+
   // ── 静态准入：第三方插件的能力闸 ────────────────────────────────────────
   // 插件是以 `await import()` **直接进主进程**的（见下方），与主进程共享同一个
   // `process` 全局。createSkillApi 的 permissions 只拦得住 fetch 一项 —— 因为
@@ -1063,11 +1603,19 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
       if (typeof prevSkill.deactivate === 'function') prevSkill.deactivate({ reason: 'reload' });
     } catch (error) { log(`[skill] ⚠️ ${manifest.id} 旧实例 deactivate 失败：${error?.message ?? error}`); }
   }
+  // 旧实例的工具定义快照（2026-11-19 修，第九轮 P2）：新 setup 若覆盖了同 id 工具
+  // （registerTool 按 id 覆盖写），回滚时必须原样还原，否则救活的旧实例"活着但
+  // 没有工具"。先抓快照，下面 catch 分支用。
+  const prevToolDefs = prevWasLive
+    ? (prevSkill.toolIds || []).map((tid) => getTool(tid)).filter(Boolean)
+    : [];
 
   const toolIds = [];
   const collectingRegister = (def) => {
     const id = api.registerTool(def);
-    toolIds.push(id);
+    // id 冲突时 registerTool 返回 null：不能把 null 塞进 toolIds，
+    // 否则下面声明性 tools[] 的 id.indexOf('__') 会对 null 抛 TypeError。
+    if (typeof id === 'string' && id) toolIds.push(id);
     return id;
   };
   const apiWithCollect = { ...api, registerTool: collectingRegister };
@@ -1077,14 +1625,18 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
   try {
     if (setupFn) await setupFn(apiWithCollect);
   } catch (error) {
-    // 注册失败：把已注册的工具回滚，避免"半个 Skill"残留在工具列表里
-    if (toolIds.length) unregisterToolsBySkill(manifest.id);
+    // 注册失败：回滚本轮注册的工具。2026-11-19 修（第九轮 P2）：原来按
+    // unregisterToolsBySkill(skillId) 批删 —— 新旧实例同 skillId 分不清，旧实例
+    // （下面要救活）的工具被连带删光，救活后"活着但没有工具"，与上方
+    // "工具/能力/注册表全程未动"的救活语义自相矛盾。改为：按本轮 toolIds 逐个
+    // 注销，再把 setup 覆盖掉的旧工具定义原样还原。
+    for (const tid of toolIds) { try { unregisterTool(tid); } catch { /* ignore */ } }
+    for (const def of prevToolDefs) { try { registerTool(def); } catch { /* ignore */ } }
     const msg = `注册失败：${error.message}`;
     if (hadPrevious) {
-      // 救活旧实例：deactivate 过了要补 activate（对话记忆这类 Skill 的
-      // 后台定时器就靠它恢复）。工具/能力/注册表全程未动，恢复原状。
-      try { if (typeof prevSkill.activate === 'function') prevSkill.activate({ reason: 'reload-failed' }); }
-      catch (e2) { log(`[skill] ⚠️ ${manifest.id} 旧实例激活失败：${e2?.message ?? e2}`); }
+      // 2026-11-27 BUGHUNT-Y1 BUG-2：此前这里主动 activate 旧实例，而紧随其后
+      // 的 app.js 激活循环又会对同一实例 activate 一次 —— 非幂等插件（定时器/
+      // 监听器）会起两份。激活统一交给紧接着的激活循环，这里不再重复调用。
       skillManager.errors.set(manifest.id, `${msg}（已沿用旧版本继续运行）`);
       log(`[skill] ❌ ${manifest.id}：${msg} —— 已保留旧版本继续运行`);
       return { dir, loaded: false, id: manifest.id, error: `${msg}（保留旧版本）` };
@@ -1103,6 +1655,17 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
   // 旧工具不在这里清：新 setup 用 registerTool 覆盖了同 id 定义，旧版本独有
   // （新版本没注册）的旧 id 由"loader 级孤儿清扫"兜底（见 loadPlugins 末尾）。
   if (prevSkill) {
+    // 2026-11-28 修（P1）：旧实例的 dispose 会执行 unregisterToolsBySkill(同 id)，
+    //   把**本次新注册的工具**一起删掉（新旧同 skillId 分不清）。此前热重载后
+    //   所有插件/技能工具从 50 掉到 33，直到重启才恢复 —— 工具段一变，整段
+    //   前缀缓存全部失效。先快照新工具定义，dispose 后原样补回。
+    const newToolDefs = toolIds.map((tid) => getTool(tid)).filter(Boolean);
+    if (typeof prevSkill.dispose === 'function') {
+      try { prevSkill.dispose(); } catch (error) { log(`[skill] ⚠️ ${manifest.id} 旧实例 dispose 失败：${error?.message ?? error}`); }
+    }
+    for (const def of newToolDefs) {
+      try { registerTool(def); } catch (error) { log(`[skill] ⚠️ ${manifest.id} 工具 ${def.id} 补回失败：${error?.message ?? error}`); }
+    }
     skillManager.capabilities.removeOwner(manifest.id);
     skillManager.registry.unregister(manifest.id);
     skillManager.errors.delete(manifest.id);
@@ -1151,8 +1714,10 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
 
   const r = skillManager.register(skill);
   if (!r.ok) {
-    // 管理器拒绝（如 id 冲突校验失败）：已注册的工具必须回滚，否则留下无 Skill 的孤儿工具
-    if (toolIds.length) unregisterToolsBySkill(manifest.id);
+    // 管理器拒绝（如 id 冲突校验失败）：已注册的工具必须回滚，否则留下无 Skill 的孤儿工具。
+    // 2026-11-19 修：改按 toolIds 逐个注销，与上方 catch 回滚同一口径（不依赖
+    // register 时序上的孤儿清扫）。
+    for (const tid of toolIds) { try { unregisterTool(tid); } catch { /* ignore */ } }
     const r2 = failRegister(manifest.id, r.error);
     return r2;
   }
@@ -1176,6 +1741,13 @@ async function loadSkillRoot(rootDir, { log = console.log, label = 'skill' } = {
   }
   const dirs = fs.readdirSync(rootDir, { withFileTypes: true })
     .filter((e) => e.isDirectory())
+    // 2026-11-26 修（P2）：zip-install 升级时会在同一目录留下
+    // `.xxx.backup-<pid>-<ts>` 的完整旧版本拷贝。如果 rmSync 因杀软占用/权限
+    // 失败（Windows 常见）且异常被吞，那个备份目录里带着完好的清单和入口 ——
+    // 会被这里当正式模块加载，且 `.` 开头在 Windows 排序里排在正式目录之前，
+    // 旧版本先注册、新版本因 id 冲突被拒，用户"升级成功"后实际跑的还是旧代码。
+    // 与 findInstalledDirById 同口径：隐藏目录一律不参与自动加载。
+    .filter((e) => !e.name.startsWith('.'))
     .map((e) => path.join(rootDir, e.name));
   if (!dirs.length) {
     log(`[${label}] ${path.basename(rootDir)}/ 为空：${rootDir}`);
@@ -1186,7 +1758,16 @@ async function loadSkillRoot(rootDir, { log = console.log, label = 'skill' } = {
   const kind = kindOfDir(rootDir);
   for (const dir of dirs) {
     // 逐个串行加载：并行 import 时若两个 Skill 抢同一 id，顺序不确定
-    results.push(await loadSkillDir(dir, { log, kind }));
+    // N1 修：单个畸形清单（如 panel 路径含孤立代理项触发 URIError）不得中断
+    // 整批加载 —— 否则一个坏插件会让所有内置工具链和插件能力全失效。
+    // loadSkillDir 内部的已知失败都返回 {loaded:false}；这里只兜它没接住的意外抛出。
+    try {
+      results.push(await loadSkillDir(dir, { log, kind }));
+    } catch (error) {
+      const id = path.basename(dir);
+      log(`[skill] ❌ ${id}：加载时异常，已跳过（不影响其它技能）：${String(error?.message ?? error)}`);
+      results.push({ dir, loaded: false, id, error: String(error?.message ?? error) });
+    }
   }
   const loaded = results.filter((r) => r.loaded);
   const failed = results.filter((r) => !r.loaded);
@@ -1255,9 +1836,53 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
   // r92：静默期可由调用方预置（reloadSkills 重建 watcher 时传 2500）——
   // 重扫自己会 import/触碰 skill 目录，新 watcher 没有静默期就会被自己的
   // 余波立刻再触发一轮全量重扫（旧 watcher 的静默期随 close 作废）。
+  // 2026-11-29 修（TIME-2）：quietUntil 是绝对时刻。时钟回拨后 Date.now() 会远小于
+  // 它，裸比较 `Date.now() < quietUntil` 恒真 → 静默期永不结束 → 后续所有真实编辑
+  // 都被吞掉。这里记录"本次静默期允许的最大长度"作为上界：剩余时长 left>0 且
+  // left<=QUIET_MS_MAX 才算真静默；left 异常大（回拨把 quietUntil 推到遥远未来）
+  // 一律视为静默期已失效、正常放行。正常时间下与裸比较完全等价。
+  // 预置 quietMs 与 runReload 写入的 QUIET_MS(2500) 都取 2 倍作上界，留足调度抖动。
+  const QUIET_MS_MAX = Math.max(Number(quietMs) || 0, 2500) * 2;
   let quietUntil = quietMs > 0 ? Date.now() + quietMs : 0;
+  // 2026-11-19 修（第九轮 P3）：静默期内到达的事件原来直接丢弃 —— 静默期是
+  // 给"重扫自己的余波"准备的，但用户的**真实编辑**也可能落进这个窗口，丢了就
+  // 表现为"装了插件没生效，重启才好"。现在静默期只挂起标记，静默期结束后用
+  // 指纹探测区分：文件集合/mtime/size 与上轮扫描完成时一致 → 确是余波，丢弃；
+  // 不一致 → 静默期里真有变更，补一轮重扫。指纹本身有界（跳过 node_modules），
+  // 每个静默期最多探测一次，不会把余波变成重扫风暴。
+  let quietTimer = null;
+  let quietDirty = false;
+  let lastFp = null;
   const watchers = [];
   const QUIET_MS = 2500;
+  const moduleFingerprint = () => {
+    const parts = [];
+    for (const root of [skillsRoot, pluginsRoot]) {
+      if (!fs.existsSync(root)) continue;
+      // 2026-11-25：指纹纳入依赖文件（见 walkModuleFiles 的 includeSkipped 注释）
+      for (const rel of walkModuleFiles(root, root, [], 0, true)) {
+        try {
+          const st = fs.statSync(path.join(root, rel));
+          parts.push(`${root}|${rel}|${st.mtimeMs}|${st.size}`);
+        } catch { parts.push(`${root}|${rel}|gone`); }
+      }
+    }
+    return parts.sort().join('\n');
+  };
+  // 2026-11-29 修（TIME-2）：把"静默期满后裁决挂起变更"抽成函数，使 scheduleReload
+  // 命中静默期时也能（重新）排一个兜底 timer —— 原实现只在 runReload 的 finally 排一次，
+  // 那一次若已被消费（回调里 !quietDirty 直接 return），后续命中静默期的事件就再无
+  // 裁决者，配合时钟回拨的恒真判定会造成永久冻结。
+  const settleQuiet = () => {
+    quietTimer = null;
+    if (!quietDirty) return;
+    quietDirty = false;
+    if (moduleFingerprint() !== lastFp) scheduleReload('(静默期内发现真实变更)');
+  };
+  const armQuietTimer = (delayMs) => {
+    if (quietTimer) return;                        // 已有一个裁决者，不重复排
+    quietTimer = setTimeout(settleQuiet, Math.max(0, Number(delayMs) || 0));
+  };
   const runReload = async (filename) => {
     if (reloading) { pendingAgain = true; return; }
     reloading = true;
@@ -1279,14 +1904,36 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
       reloading = false;
       // 静默期：重扫本身会 import/触碰 skill 目录里的文件（实测 conversation-memory
       // 的 lib/ 触发了第二轮全量重扫，12:36 连扫两遍 → 系统提示重建 → 缓存断裂 ×2）。
-      // 紧跟重扫结束的文件事件几乎都是重扫自己的余波，直接忽略，不再 pendingAgain。
+      // 紧跟重扫结束的文件事件几乎都是重扫自己的余波，不再立刻 pendingAgain ——
+      // 改为记录本轮完成时的指纹，静默期满后若期间有事件且指纹变了再补扫。
       quietUntil = Date.now() + QUIET_MS;
+      lastFp = moduleFingerprint();
+      if (quietTimer) clearTimeout(quietTimer);
+      quietTimer = null;
+      armQuietTimer(QUIET_MS + 50);
       if (pendingAgain) { pendingAgain = false; scheduleReload('(补一轮)'); }
     }
   };
   const scheduleReload = (filename) => {
-    if (Date.now() < quietUntil) {
-      log(`[skill] 忽略重扫余波事件（静默期）：${filename || ''}`);
+    // 2026-11-29 修（TIME-2）：用"剩余静默时长"而非裸比较绝对时刻。
+    //   left <= 0 → 静默期已过，正常 reload；
+    //   0 < left <= QUIET_MS_MAX → 真静默期，挂起标记等裁决；
+    //   left > QUIET_MS_MAX → 时钟回拨把 quietUntil 推到了遥远未来，属不可信时间戳，
+    //     fail-open 正常 reload（与 elapsed.js 口径一致），避免永久冻结。
+    const left = Number(quietUntil) - Date.now();
+    if (!Number.isFinite(left)) {                  // 非有限值同样按已过期处理
+      if (reloadTimer) clearTimeout(reloadTimer);
+      reloadTimer = setTimeout(() => { runReload(filename).catch(() => {}); }, 500);
+      return;
+    }
+    if (left > 0 && left <= QUIET_MS_MAX) {
+      // 静默期不立刻重扫（防余波级联），但也不再无声丢弃：挂起标记，
+      // 由 quietTimer 在静默期满后用指纹裁决（见上方 2026-11-19 注释）。
+      quietDirty = true;
+      // 兜底：若上一次的裁决 timer 已被消费，这里重新排一个，保证 quietDirty
+      // 一定会被裁决（回拨恢复后不再有"永远没人裁决"的挂起事件）。
+      armQuietTimer(left + 50);
+      log(`[skill] 静默期收到变更事件，稍后核实：${filename || ''}`);
       return;
     }
     if (reloadTimer) clearTimeout(reloadTimer);
@@ -1309,6 +1956,7 @@ export function watchPlugins({ log = console.log, onReload, roots: rootsOpt = nu
       // 于是一次文件变更最多触发 3 轮全量加载：旧 timer 一发 + runReload 一发
       // + 新 watcher 若再收到事件）。
       if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = null; }
+      if (quietTimer) { clearTimeout(quietTimer); quietTimer = null; }
       for (const w of watchers) { try { w.close(); } catch { /* ignore */ } }
     }
   };

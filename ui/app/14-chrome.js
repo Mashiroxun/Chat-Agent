@@ -335,6 +335,19 @@
     var m = (c.blocklist || {})[String(k.id)] || (c.blocklist || {})[String(chatKey)] || [];
     return Array.isArray(m) ? m.length : 0;
   }
+  // 2026-11-25 修复 #26：su-allow 点下到后端返回前的在途目标值（null = 无在途）。
+  // 这段窗口里每条 chat-update 都会触发 renderSetupPane，按尚未更新的 state.config
+  // 把复选框画回旧值 → 用户以为没生效再点一次，造成反向二次提交。
+  // 2026-11-25 复审：pending 必须带会话 key —— 全局单值时，A 群在途期间切到 B 群
+  // 会把 B 群的 #su-allow 也画成 A 的目标值，直到回包才纠正（视觉闪烁）。
+  // 2026-11-25 修（P2）：改成按 chatKey 索引的 Map —— 全局单值时，A、B 两个
+  // 白名单开关同时在途，A 先回包就清掉整槽，B 的勾选被旧 config 画回，用户
+  // 再点一次造成反向提交。每 key 独立记录/清理，互不干扰。
+  // 值带 seq（请求序号）：同一会话快速连点两次时，只有"最后一次"的回包才清槽，
+  // 先到的旧回包不能抹掉仍在途的新请求保护。
+  var suAllowPending = new Map(); // chatKey -> { value: checked, seq: number }
+  var suAllowSeq = 0;             // 单调递增的请求序号
+  var suAllowChain = Promise.resolve(); // 串行队列：白名单保存一个接一个，基于最新 config
   /* 统一的 patch 提交口：POST /api/config 回 `{config}`，回写 state.config 供重渲染。 */
   function suSave(patch) {
     return api('/api/config', { method: 'POST', body: JSON.stringify(patch) }).then(function (r) {
@@ -443,14 +456,26 @@
       // ⚠️（2026-10-10 r86 修 P2）当前二级页要能被读屏识别。视觉靠 .on / .sn-bar，
       //    但对屏幕阅读器来说「一排长得一样的按钮」等于没有导航状态。
       (active ? ' aria-current="page"' : '') +
-      ' role="button" tabindex="0"' + subTitle +
+      ' role="button" tabindex="0"' + subTitle + '>' +
       '<span class="sn-bar"></span>' +
       '<svg class="sn-logo" viewBox="0 0 24 24" aria-hidden="true"><path d="' + (SUB_ICON[sub] || '') +
       '" stroke-linejoin="round" stroke-linecap="round"/></svg>' +
       '<span class="sn-t">' + SUB_LABEL[sub] + '</span></button>';
   }
 
+  /** 渲染二级导航。2026-11-20：整块 innerHTML 重建会销毁被聚焦的按钮 → 焦点掉回
+   *  body（键盘用户每翻一页都要从头 Tab）。重建前记住焦点在不在导航里，重建后
+   *  把它还给当前项。 */
   function renderSideNav(name, group) {
+    if (!sideNav) return;
+    var hadFocus = sideNav.contains(document.activeElement);
+    renderSideNavInner(name, group);
+    if (hadFocus) {
+      try { sideNav.querySelector('.sn-item.on')?.focus({ preventScroll: true }); } catch (e) { /* 忽略 */ }
+    }
+  }
+
+  function renderSideNavInner(name, group) {
     if (!sideNav) return;
     if (group.key === 'usage') {
       var cur = usageDimNow();
@@ -541,10 +566,12 @@
   // chatKey 形如 group:123456 / private:654321（冒号分隔），与 qqAvatarUrl 的正则一致。
   function setupAvatarHtml(key, label) {
     var m = /^(group|private):(\d{5,12})$/.exec(String(key || ''));
-    var fb = escH(String(label || '?').charAt(0) || '?');
+    // 2026-11-23 修（P3）：firstGrapheme 专项修复的遗漏点——charAt(0) 会把 emoji
+    // 这个 2 单元代理对劈成一半显示成方块，改用按可见字符取首字的全局函数。
+    var fb = escH(firstGrapheme(String(label || '?'), '?'));
     var url = m ? (m[1] === 'group'
       ? 'https://p.qlogo.cn/gh/' + m[2] + '/' + m[2] + '/100'
-      : '/api/avatar/' + m[2] + '?s=100') : '';
+      : withConsoleToken('/api/avatar/' + m[2] + '?s=100')) : '';
     if (!url) return '<span class="bp-av"><span class="av-l">' + fb + '</span></span>';
     return '<span class="bp-av" data-avk="' + escH(key) + '">' +
       '<img class="av-img" src="' + url + '" alt="" loading="lazy" referrerpolicy="no-referrer" />' +
@@ -647,6 +674,22 @@
   function renderSetupNav() {
     var left = $('#bp-setup-left');
     if (!left) return;
+    // 2026-11-25 修复 #25：整块 innerHTML 重建会销毁聚焦中的 #bp-q（打字每键、
+    // 技能/插件/人设异步回来都会走到这里），焦点与光标掉回 body。照 renderSideNav
+    // 的做法：重建前记焦点与选区，重建后还给同一个元素（优先 #bp-q）。
+    var ae = document.activeElement;
+    var focusSel = '';
+    var selStart = -1, selEnd = -1;
+    if (ae && left.contains(ae)) {
+      if (ae.id) focusSel = '#' + ae.id;
+      else if (ae.dataset && ae.dataset.sub) focusSel = '[data-sub="' + ae.dataset.sub + '"]';
+      else if (ae.dataset && ae.dataset.setupExt) focusSel = '[data-setup-ext="' + ae.dataset.setupExt + '"]';
+      else if (ae.dataset && ae.dataset.setupAll) focusSel = '[data-setup-all="' + ae.dataset.setupAll + '"]';
+      if (ae.tagName === 'INPUT' && typeof ae.selectionStart === 'number') {
+        selStart = ae.selectionStart;
+        selEnd = ae.selectionEnd;
+      }
+    }
     var list = setupChatList();
     // R131：搜索框 —— 与「会话选择」页左栏同款（.bp-search + sticky 挡板，
     // 样式见 style.css 的 #bp-setup-left .bp-search-wrap 两条）。
@@ -677,6 +720,16 @@
       '" stroke-linejoin="round" stroke-linecap="round"/></svg>' +
       '<span>打开完整设置页</span></button>';
     left.innerHTML = h;
+    // 2026-11-25 修复 #25：把焦点还给重建前的元素；#bp-q 还额外恢复光标位置。
+    if (focusSel) {
+      try {
+        var again = left.querySelector(focusSel);
+        if (again) {
+          again.focus({ preventScroll: true });
+          if (selStart >= 0 && again.setSelectionRange) again.setSelectionRange(selStart, selEnd);
+        }
+      } catch (e) { /* 旧环境或选择器不匹配：忽略，不让焦点逻辑拖累渲染 */ }
+    }
   }
 
   /* 打字时的轻量刷新（R131）：只换行容器，搜索框本身不重建 —— 焦点与光标不丢。
@@ -734,13 +787,29 @@
     var isGroup = k.kind === 'group';
     var inAllow = !!allowMapOf()[key];   // r60：归一化比对（裸号白名单 vs 带前缀 chatKey）
 
+    // 2026-11-29 BUGHUNT-Z5 F1（P2）：开关此前只反映"在不在白名单"，与后端
+    // isChatAllowed 的真实判定（deny + allowAllWhenEmpty）不一致 —— 出现"显示未勾选
+    // 却全在回话""勾上一个把其它所有群静默踢出""deny 命中却仍显示已勾选"。
+    // 这里按后端口径算出**实际是否参与**，单独显示，开关仍只表示白名单成员态。
+    var allowArr = ((c.allow || {})[isGroup ? 'groups' : 'private'] || []).map(bareIdOf);
+    var denyArr = ((c.deny || {})[isGroup ? 'groups' : 'private'] || []).map(bareIdOf);
+    var isDenied = denyArr.indexOf(String(k.id)) >= 0;
+    var allowAll = c.allowAllWhenEmpty === true;
+    var effective = !isDenied && (allowArr.length > 0 ? inAllow : allowAll);
+    var effWhy = isDenied ? '（在拒绝名单中）'
+      : (allowArr.length > 0
+        ? (inAllow ? '' : '（不在白名单内，其它会话有名单时不参与）')
+        : (allowAll ? '（白名单为空，已按"允许所有会话"放行）' : '（白名单为空且未开启"允许所有会话"）'));
+
     // ① 白名单
     var allowCard =
       '<section class="su-card">' +
       '<h3>参与白名单</h3>' +
       '<div class="checkbox-row"><input type="checkbox" class="sw" id="su-allow"' + (inAllow ? ' checked' : '') + ' />' +
-      '<label for="su-allow">机器人参与这个会话</label></div>' +
-      '<div class="hint">关闭 = 从白名单移除：这个会话里的消息不再存档、不触发回复。"白名单为空时允许所有会话"若开着，移除后仍会被其它规则放行 —— 那一条在「设置 → 聊天」里。</div>' +
+      '<label for="su-allow">把这个会话加入白名单</label></div>' +
+      '<div class="hint" id="su-allow-effective" data-eff="' + (effective ? '1' : '0') + '">当前实际状态：<b>' +
+      (effective ? '会参与' : '不会参与') + '</b>' + effWhy + '</div>' +
+      '<div class="hint">白名单一旦有会话，其它未加入的会话就不再自动参与（即使"允许所有会话"开着）。该总开关在「设置 → 聊天」。</div>' +
       '</section>';
 
     // ② 人设覆盖
@@ -838,7 +907,23 @@
       ' · ' + (inAllow ? '在白名单' : '未加白名单') + '</div>' +
       '</div>';
 
+    // 2026-11-23 修（P2）：chat-update 每条消息都会触发重画，旧实现直接 innerHTML
+    // 把用户的滚动位置和焦点冲掉，正在拨的开关会被画回旧值。重画前存、重画后还原。
+    const prevTop = box.scrollTop;
+    const activeEl = document.activeElement;
+    const activeId = activeEl && box.contains(activeEl) ? String(activeEl.id || '') : '';
     box.innerHTML = head + allowCard + personaCard + tierCard + muteCard + blockCard;
+    box.scrollTop = prevTop;
+    if (activeId) {
+      const again = document.getElementById(activeId);
+      try { again?.focus({ preventScroll: true }); } catch { /* 旧环境 */ }
+    }
+    // 2026-11-25 修复 #26：在途 su-allow 按用户刚点的目标值校正 checked，
+    // 不被旧 state.config 画回去（成功回包会清掉 pending，正常重画不受影响）。
+    if (suAllowPending.has(key)) {
+      var allowInput = box.querySelector('#su-allow');
+      if (allowInput) allowInput.checked = suAllowPending.get(key).value;
+    }
   }
 
   /* ── 会话设置：事件委托（绑在长期容器上，内容随 innerHTML 重建不丢）── */
@@ -915,6 +1000,9 @@
      保存 = POST /api/config {allow:{groups|private:{__replace__:[...]}}}
      （数组必须整体替换，deepMerge 对数组是覆盖不是拼接）。 */
   function openAddChatModal() {
+    // 2026-11-28：+ 连点会叠出两个「添加会话」弹窗（各自有输入框和拉取状态），
+    // 确定其中一个后另一个还压在上面。已有同款弹窗就直接返回。
+    if (document.querySelector('.model-modal-overlay:not(.closing) #bp-add-id')) return;
     var overlay = modelModalShell({
       head: '添加会话',
       body:
@@ -927,7 +1015,7 @@
         '</div></div>' +
         '<div id="bp-add-pick"></div>' +
         '<div class="hint">可以直接「拉取群聊」从机器人已加入的群里选，也可以手动填号。' +
-        '添加后自动加入白名单并选中。会话名称会在机器人收到该会话的消息后自动带出。</div>',
+        '添加后自动加入白名单；多选时会选中第一个新会话。会话名称会在机器人收到该会话的消息后自动带出。</div>',
       foot:
         '<button class="btn" id="bp-add-cancel" type="button">取消</button>' +
         '<button class="btn btn-primary" id="bp-add-ok" type="button">添加</button>'
@@ -937,75 +1025,203 @@
     var idIn = overlay.querySelector('#bp-add-id');
     var pullBtn = overlay.querySelector('#bp-add-pull');
     var pickBox = overlay.querySelector('#bp-add-pick');
+    var pullSeq = 0;   // 拉取请求序号：切类型 / 重新拉取时作废旧请求，避免旧结果盖新列表
+    // 卡片列表：点一行 = 选中/取消选中，可多选；已添加的行只展示、不可选。
+    // 手动输入框仍用于单个号；「添加」会把选中的 + 手动填的一起加进去。
+    function selectedIds() {
+      return Array.from(pickBox.querySelectorAll('.bp-add-item.on'))
+        .map(function (r) { return r.dataset.id; })
+        .filter(Boolean);
+    }
+    function allowSetNow(field) {
+      var out = {};
+      (((cfgNow().allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) { out[x] = 1; });
+      return out;
+    }
+    function updatePickCount() {
+      var rows = pickBox.querySelectorAll('.bp-add-item');
+      var total = rows.length;
+      var added = pickBox.querySelectorAll('.bp-add-item.is-added').length;
+      var sel = selectedIds();
+      var n = sel.length;
+      var manual = String(idIn.value || '').trim();
+      // 2026-11-28 修（P2）：手动填的号如果已在白名单里，不能算进“添加 N 个” ——
+      //   保存路径会把它过滤掉，旧计数会让按钮显示 3 个、实际只加 2 个。
+      var fieldNow = isPrivate() ? 'private' : 'groups';
+      var wlNow = allowSetNow(fieldNow);
+      var extra = (/^\d{4,}$/.test(manual) && sel.indexOf(manual) < 0 && !wlNow[manual]) ? 1 : 0;
+      var meta = pickBox.querySelector('#bp-add-pick-meta');
+      if (meta) {
+        meta.textContent = (total && added === total)
+          ? '都在白名单里了'
+          : (n ? ('共 ' + total + ' 个 · 已选 ' + n + ' 个') : ('共 ' + total + ' 个 · 点一行选中，可多选'));
+      }
+      var clear = pickBox.querySelector('#bp-add-clear');
+      if (clear) clear.disabled = n === 0;
+      if (okBtn) okBtn.textContent = (n + extra) ? ('添加 ' + (n + extra) + ' 个') : '添加';
+    }
+    function togglePickRow(row) {
+      if (!row || row.dataset.added === '1') return;
+      var on = !row.classList.contains('on');
+      row.classList.toggle('on', on);
+      row.setAttribute('aria-selected', on ? 'true' : 'false');
+      updatePickCount();
+    }
+    function clearPickSelection() {
+      pickBox.querySelectorAll('.bp-add-item.on').forEach(function (r) {
+        r.classList.remove('on');
+        r.setAttribute('aria-selected', 'false');
+      });
+      updatePickCount();
+    }
+    pickBox.addEventListener('click', function (e) {
+      if (e.target.closest && e.target.closest('#bp-add-clear')) { clearPickSelection(); return; }
+      togglePickRow(e.target.closest && e.target.closest('.bp-add-item'));
+    });
+    pickBox.addEventListener('keydown', function (e) {
+      if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+      var row = e.target.closest && e.target.closest('.bp-add-item');
+      if (!row) return;
+      e.preventDefault();
+      togglePickRow(row);
+    });
+    // 手动填号也计入「添加 N 个」；不清空多选
+    idIn.addEventListener('input', updatePickCount);
     function isPrivate() { return kindSel.value === 'private'; }
     function pullLabel() { return isPrivate() ? '拉取好友' : '拉取群聊'; }
     kindSel.addEventListener('change', function () {
+      pullSeq += 1;   // 作废还在路上的拉取结果
       idLabel.textContent = isPrivate() ? 'QQ 号' : '群号';
       idIn.placeholder = isPrivate() ? '只填数字，如 10001' : '只填数字，如 123456789';
       // 切类型后旧列表作废（群 ≠ 好友），按钮文案跟着回位
       pickBox.innerHTML = '';
+      idIn.value = '';   // 群号和 QQ 号不能串用，切类型就清空
+      updatePickCount();
+      pullBtn.disabled = false;
       pullBtn.textContent = pullLabel();
     });
     pullBtn.addEventListener('click', function () {
       var isP = isPrivate();
+      var seq = ++pullSeq;
       var ep = isP ? '/api/onebot/friends' : '/api/onebot/groups';
       var key = isP ? 'friends' : 'groups';
       var unit = isP ? '好友' : '群';
       var field = isP ? 'private' : 'groups';
       pullBtn.disabled = true; pullBtn.textContent = '拉取中…';
       api(ep).then(function (d) {
+        // 拉取期间切了类型 / 又点了拉取：这份结果已经过期，不能盖到新列表上
+        if (seq !== pullSeq || isPrivate() !== isP) return;
         var list = ((d && d[key]) || []).map(function (g) {
           return { id: String(g.id), name: String(g.name || g.id) };
         }).filter(function (g) { return /^\d+$/.test(g.id); });
         if (!list.length) {
           pickBox.innerHTML = '<div class="hint" style="color:var(--orange)">没有拉到任何' + unit +
             '（机器人上报的' + unit + '列表是空的）。</div>';
+          updatePickCount();
           return;
         }
-        // 已在白名单的标出来并禁选，避免"选了却发现重复"
+        // 2026-11-28：原生 select 在下拉里只能看到“名字 · 号”，长群名被截成一条，
+        // 群一多就要在系统下拉里滚，选起来很难受。改成和会话页同款的卡片行：
+        // 头像 + 群名 + 群号 + “已添加”胶囊，列表自己滚动。
         var seen = {}, wl = [];
         (((cfgNow().allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) {
           if (!seen[x]) { seen[x] = 1; wl.push(x); }
         });
-        var opts = list.map(function (g) {
-          var has = wl.indexOf(g.id) >= 0;
-          return '<option value="' + escH(g.id) + '"' + (has ? ' disabled' : '') + '>' +
-            escH(g.name) + ' · ' + escH(g.id) + (has ? '（已添加）' : '') + '</option>';
+        var items = list.map(function (g) {
+          return { id: g.id, name: g.name, has: wl.indexOf(g.id) >= 0 };
+        });
+        // 2026-11-28（P3）：重新拉取时保留已经勾选的行，旧实现会把多选直接清空。
+        var keepSel = selectedIds();
+        items.forEach(function (g) { g.pick = !g.has && keepSel.indexOf(g.id) >= 0; });
+        items.sort(function (a, b) { return (a.has ? 1 : 0) - (b.has ? 1 : 0); });
+        var rows = items.map(function (g) {
+          var key = (isP ? 'private:' : 'group:') + g.id;
+          var url = '';
+          try {
+            // 预览模式没有 /api/avatar 后端；私聊头像别去请求，免得 404 触发全局错误提示。
+            var isPreview = (typeof state !== 'undefined' && state && state.preview);
+            if (typeof qqAvatarUrl === 'function' && !(isP && isPreview)) url = qqAvatarUrl(key, 100);
+          } catch { /* 头像只是装饰，生成失败就退回首字 */ }
+          var fb = (typeof firstGrapheme === 'function') ? firstGrapheme(g.name, '?') : String(g.name || '?').slice(0, 1);
+          var av = url
+            ? '<span class="bp-av"><img class="av-img" src="' + escH(url) + '" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-fb" hidden>' + escH(fb) + '</span></span>'
+            : '<span class="bp-av"><span class="av-l">' + escH(fb) + '</span></span>';
+          return '<div class="bp-row bp-add-item' + (g.has ? ' is-added' : '') + (g.pick ? ' on' : '') + '"' +
+            ' data-id="' + escH(g.id) + '" data-added="' + (g.has ? '1' : '0') + '"' +
+            ' role="option" aria-selected="' + (g.pick ? 'true' : 'false') + '" aria-disabled="' + (g.has ? 'true' : 'false') + '"' +
+            ' tabindex="' + (g.has ? '-1' : '0') + '"' + (g.has ? ' title="已在白名单里"' : '') + '>' +
+            av +
+            '<span class="bp-rl"><span class="bp-rt">' + escH(g.name) + '</span>' +
+            '<span class="bp-ri">' + (isP ? 'QQ ' : '群号 ') + escH(g.id) + '</span></span>' +
+            (g.has ? '<span class="cc-pill cc-gray">已添加</span>' : '<span class="bp-add-mark" aria-hidden="true">✓</span>') +
+            '</div>';
         }).join('');
         pickBox.innerHTML =
-          '<div class="field"><label>' + unit + '列表（共 ' + list.length + ' 个）</label>' +
-          '<select id="bp-add-pick-sel"><option value="">— 从列表里选一个 —</option>' + opts + '</select></div>';
-        pickBox.querySelector('#bp-add-pick-sel').addEventListener('change', function (e) {
-          if (e.target.value) { idIn.value = e.target.value; idIn.focus(); }
-        });
+          '<div class="bp-add-pick-head"><span>' + unit + '列表</span>' +
+          '<span class="bp-add-pick-meta" id="bp-add-pick-meta"></span>' +
+          '<button class="bp-add-clear" id="bp-add-clear" type="button" disabled>清空</button></div>' +
+          '<div class="bp-add-pick-list" role="listbox" aria-multiselectable="true" aria-label="' + unit + '列表">' + rows + '</div>';
+        updatePickCount();
+        if (typeof bindArchiveAvatarFallback === 'function') {
+          try { bindArchiveAvatarFallback(pickBox.querySelector('.bp-add-pick-list')); } catch { /* 装饰失败不影响选择 */ }
+        }
+        try { pickBox.scrollIntoView({ block: 'nearest' }); } catch { /* 旧 Chromium 不支持参数时忽略 */ }
       }).catch(function (err) {
+        if (seq !== pullSeq || isPrivate() !== isP) return;
         var msg = (err && err.message) ? err.message : String(err);
         pickBox.innerHTML = '<div class="hint" style="color:var(--red)">拉取失败：' + escH(msg) +
           '<br />机器人可能没连上 OneBot（没上报' + unit + '列表）。手动填号一样能添加。</div>';
+        updatePickCount();
       }).then(function () {
+        if (seq !== pullSeq) return;
         pullBtn.disabled = false; pullBtn.textContent = pullLabel();
       }).catch(function () { /* r108：兜底自检 unhandledRejection —— 按钮状态在 then 内已恢复 */ });
     });
     overlay.querySelector('#bp-add-cancel').addEventListener('click', function () { closeModelModal(overlay); });
     var okBtn = overlay.querySelector('#bp-add-ok');
     okBtn.addEventListener('click', function () {
-      var id = String(idIn.value || '').trim();
-      if (!/^\d{4,}$/.test(id)) { suAlert('请输入正确的数字 ID（群号 / QQ 号，只填数字）'); return; }
-      var kind = kindSel.value === 'private' ? 'private' : 'group';
-      var field = kind === 'private' ? 'private' : 'groups';   // 白名单字段名（后端 allow.groups/private）
-      var seenA = {}, cur = [];
-      (((cfgNow().allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) {
-        if (!seenA[x]) { seenA[x] = 1; cur.push(x); }
-      });
-      if (cur.indexOf(id) >= 0) {
-        suAlert('这个' + (kind === 'private' ? 'QQ 号' : '群号') + '已经在列表里了');
+      var manual = String(idIn.value || '').trim();
+      if (manual && !/^\d{4,}$/.test(manual)) {
+        suAlert('请输入正确的数字 ID（群号 / QQ 号，只填数字）');
         return;
       }
-      var patch = { allow: {} };
-      patch.allow[field] = { __replace__: cur.concat([id]) };
+      var kind = kindSel.value === 'private' ? 'private' : 'group';
+      var field = kind === 'private' ? 'private' : 'groups';   // 白名单字段名（后端 allow.groups/private）
+      // 手动填的 + 列表里勾选的，一起加；重复的只留一份
+      var wanted = [];
+      if (manual) wanted.push(manual);
+      selectedIds().forEach(function (id) { if (wanted.indexOf(id) < 0) wanted.push(id); });
+      if (!wanted.length) {
+        suAlert('请先选一个' + (kind === 'private' ? '好友' : '群聊') + '，或手动填号');
+        return;
+      }
+      // 2026-11-28 修（P2）：旧实现用点击瞬间的 cfgNow() 快照拼 __replace__ 整体覆盖，
+      //   且不走 setAllowState 的串行队列。① state.config 未加载（接口失败）时 cur=[]
+      //   会把服务器上原有白名单全删；② 与别处的白名单写入并发时后到者覆盖前者。
+      //   改为：进同一条串行队列，轮到执行时才读最新配置。
       okBtn.disabled = true;
-      suSave(patch).then(function () {
-        setupChat = kind + ':' + id;   // chatKey 前缀是 group/private，不是字段名 groups
+      // scan-ignore-next-line: unhandled-promise —— rejection 由下面的 job.catch 接住
+      var job = suAllowChain.then(function () {
+        var cur = [], seenA = {};
+        (((cfgNow().allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) {
+          if (!seenA[x]) { seenA[x] = 1; cur.push(x); }
+        });
+        var addThese = wanted.filter(function (id) { return cur.indexOf(id) < 0; });
+        if (!addThese.length) return null;
+        var patch = { allow: {} };
+        patch.allow[field] = { __replace__: cur.concat(addThese) };
+        return suSave(patch).then(function (r) {
+          setupChat = kind + ':' + addThese[0];   // chatKey 前缀是 group/private，不是字段名 groups
+          return r || true;
+        });
+      });
+      suAllowChain = job.catch(function () { /* 失败由下面的 job.catch 提示；队列必须继续 */ });
+      job.then(function (saved) {
+        if (!saved) {
+          okBtn.disabled = false;
+          suAlert('选中的' + (kind === 'private' ? 'QQ 号' : '群号') + '都已在列表里了');
+          return;
+        }
         closeModelModal(overlay);
         renderSetupNav();
         renderSetupPane();
@@ -1014,15 +1230,41 @@
         suAlert('保存失败：' + (err && err.message ? err.message : err));
       });
     });
-    idIn.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); okBtn.click(); } });
+    idIn.addEventListener('keydown', function (e) { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); okBtn.click(); } });
   }
   suPane && suPane.addEventListener('change', function (e) {
     var t = e.target;
     if (!t || !t.id) return;
     if (t.id === 'su-allow') {
       var on = t.checked;
-      setAllowState(on).then(function () { renderSetupNav(); renderSetupPane(); })
-        .catch(function (err) { t.checked = !on; suAlert('保存失败：' + (err && err.message ? err.message : err)); });
+      // Z5 F1：白名单从空变非空会让"允许所有会话"失效 —— 其它未加入的群会静默
+      // 被排除。用户勾第一个群时明确提示一次，避免"我什么都没改，别的群不回话了"。
+      try {
+        var _c = cfgNow();
+        var _kind2 = splitKey(setupChat).kind;
+        var _arr = ((_c.allow || {})[_kind2 === 'group' ? 'groups' : 'private'] || []);
+        if (on && _c.allowAllWhenEmpty === true && _arr.length === 0) {
+          suAlert('注意：一旦有会话进入白名单，"允许所有会话"就不再对其它会话生效 —— 其它未加入的会话将不再自动参与。');
+        }
+      } catch { /* 提示失败不影响保存 */ }
+      // 2026-11-25 修复 #26：记下在途目标值（带会话 key），期间 SSE 重画不再闪回旧值
+      var pendingKey = setupChat;
+      var mySeq = ++suAllowSeq;
+      suAllowPending.set(pendingKey, { value: on, seq: mySeq });
+      setAllowState(on, pendingKey).then(function () {
+        // 只清自己那一次请求：若期间同会话又点了新的一次（seq 更大），不能把它的保护删掉
+        var cur = suAllowPending.get(pendingKey);
+        if (cur && cur.seq === mySeq) suAllowPending.delete(pendingKey);
+        renderSetupNav(); renderSetupPane();
+      })
+        .catch(function (err) {
+          var cur2 = suAllowPending.get(pendingKey);
+          if (cur2 && cur2.seq === mySeq) suAllowPending.delete(pendingKey);
+          t.checked = !on;
+          suAlert('保存失败：' + (err && err.message ? err.message : err));
+          // 在途期间可能已被重画过（t 已脱离 DOM），按后端真实 config 再画一次回到旧值
+          renderSetupPane();
+        });
     }
     // r35：#su-tier 下拉框已移除 —— 档位编辑统一走「活跃设置」弹窗（su-active-config）
   });
@@ -1055,20 +1297,32 @@
   });
 
   /* ── 会话设置的三个写操作（都用 __replace__ 整体替换，否则 deepMerge 删不掉旧键）── */
-  function setAllowState(on) {
-    var c = cfgNow(), k = splitKey(setupChat);
-    var field = k.kind === 'private' ? 'private' : 'groups';
-    // r60：读出来归一化成裸号（顺带清历史遗留的带前缀键），写回也落裸号 ——
-    // 后端 allowed() 只认裸号，写入 group:xxx 等于没加白名单。
-    var seenA = {}, arr = [];
-    (((c.allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) {
-      if (!seenA[x]) { seenA[x] = 1; arr.push(x); }
+  function setAllowState(on, chatKeyAtClick) {
+    // 2026-11-25 修（P2 lost-update）：原实现在点击瞬间读 cfgNow() 算出整个
+    // allow 数组再 __replace__ 整体覆盖。两会话切换、A 未回包时 B 基于旧 config
+    // 提交 → 后到者覆盖前者：界面显示 A 已开、重进却变关。改为串行队列，每个
+    // 操作轮到执行时才读**最新** state.config 重算，后一个基于前一个的结果，
+    // 不再丢失。chatKey 用点击时的快照，不受执行时 setupChat 已变的影响。
+    var k = splitKey(chatKeyAtClick || setupChat);
+    // scan-ignore-next-line: unhandled-promise —— 这条链的 rejection 由下面同一 promise 的 job.catch 接住
+    var job = suAllowChain.then(function () {
+      var c = cfgNow();   // 执行时读最新配置（前一次 suSave 成功后已回写 state.config）
+      var field = k.kind === 'private' ? 'private' : 'groups';
+      // r60：读出来归一化成裸号（顺带清历史遗留的带前缀键），写回也落裸号 ——
+      // 后端 allowed() 只认裸号，写入 group:xxx 等于没加白名单。
+      var seenA = {}, arr = [];
+      (((c.allow || {})[field]) || []).map(bareIdOf).map(String).forEach(function (x) {
+        if (!seenA[x]) { seenA[x] = 1; arr.push(x); }
+      });
+      arr = arr.filter(function (x) { return x !== String(k.id); });
+      if (on) arr.push(String(k.id));
+      var patch = { allow: {} };
+      patch.allow[field] = { __replace__: arr };
+      return suSave(patch);
     });
-    arr = arr.filter(function (x) { return x !== String(k.id); });
-    if (on) arr.push(String(k.id));
-    var patch = { allow: {} };
-    patch.allow[field] = { __replace__: arr };
-    return suSave(patch);
+    // 失败不阻塞队列里后续请求
+    suAllowChain = job.catch(function () { /* 失败由 job 的调用方提示；队列必须继续 */ });
+    return job;
   }
   // r35：setGroupTier() 已随档位下拉框一并移除 —— 档位写入由「活跃设置」弹窗
   // 的保存逻辑负责（09-community.js openActiveConfigModal 的 #ac-save）。
@@ -1136,6 +1390,8 @@
     if (bpMode === 'chat') {
       $('#bp-title') && ($('#bp-title').textContent = '会话选择');
       $('#bp-crumb') && ($('#bp-crumb').textContent = '左栏选会话 · 右栏看完整过程');
+      // 15-chat-chrome 负责把标题改成当前子页（会话/存档/记忆）；14 先给一个兜底文案。
+      try { window.__ccSyncBigpageHead?.(); } catch { /* 15 未加载时忽略 */ }
     } else {
       $('#bp-title') && ($('#bp-title').textContent = '会话设置');
       setSetupCrumb('');
@@ -1202,6 +1458,26 @@
   bpWindowBtns();
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape' && bigpage && !bigpage.hidden) {
+      // ⚠️ 2026-11-20 修（P2）：Esc 在输入框里是"取消输入 / 清空搜索"，
+      //    旧实现不区分焦点位置 —— 在左栏搜索框里按 Esc 会直接把整个全屏页关掉，
+      //    输入的内容也一起丢了。搜索框里就地清空；其它可编辑控件里直接让路。
+      var t = e.target;
+      if (t && t.id === 'cc-q' && typeof t.value === 'string') {
+        t.value = '';
+        try { t.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) { /* 忽略 */ }
+        e.preventDefault();
+        return;
+      }
+      if (t && t.id === 'bp-q' && typeof t.value === 'string') {
+        t.value = '';
+        try { t.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) { /* 忽略 */ }
+        e.preventDefault();
+        return;
+      }
+      // 只有真正会抢 Esc 的才让路：下拉（SELECT）、输入法组字中、以及
+      // contenteditable。INPUT/TEXTAREA 里的 Esc 仍应关闭全屏页 —— 这两个页面的
+      // 文本字段都是即时保存的，旧版行为就是关页（2026-11-20 复审 P2）。
+      if (t && (t.tagName === 'SELECT' || e.isComposing || t.isContentEditable)) return;
       // 设置页里 Esc 有别的用途（收起下拉等），只在没有别的处理器消费时关页。
       if (e.defaultPrevented) return;
       closeBigPage();
@@ -1226,8 +1502,12 @@
   $('#launch-btn') && $('#launch-btn').addEventListener('click', async function () {
     var btn = this;
     if (btn.dataset.starting === '1') return;   // 启动中防重复点击
-    delete btn.dataset.launchMsg;               // 清掉上一轮的粘性提示
-
+    // 2026-11-19 修（第二轮 P2）：锁必须在任何 await 之前置位。原来到「确认要启动」
+    // 那步才上锁 —— 第一次点击停在 /api/status 的 await 上时锁还没挂上，快速双击的
+    // 第二次已通过检查 → 两条并行启动链（两次 launch + 两个 5 分钟等待循环互相
+    // 覆盖副标题，finally 被提前执行删掉 starting 标记）。现在进入函数即上锁，
+    // 所有早退分支（已连接进会话 / 没找到 QQ / 协议端未运行）都走 finally 解锁。
+    btn.dataset.starting = '1';
     var sub = $('#launch-sub');
     var setSub = function (t) { if (sub) sub.textContent = t; };
     var enterChat = function () {
@@ -1240,22 +1520,24 @@
       } catch (e) { /* 选择失败就让用户自己在左栏点 */ }
     };
 
-    // 先看机器人是否已在线：在线 → 这就是「开始对话」，保持旧行为
-    var st = null;
-    try { st = await api('/api/status'); } catch (e) { /* 探不到就当未连接走启动链 */ }
-    if (st && st.onebot && st.onebot.connected) { enterChat(); return; }
-
-    var qqReady = !!(st && st.qqPortable && st.qqPortable.ready);
-    var qqRunning = !!(st && st.qqPortable && st.qqPortable.running);
-    var protoUp = !!(st && st.protocol && st.protocol.portOpen);
-    // r90：ready=false = 便携副本没装且本机也没检测到 QQ —— 旧的"去点一键安装"
-    //   指引在这时候必然失败（没源可复制）。改成让人去装 QQ / 重新检测。
-    // 2026-10-23：「连接与启动」分区已改名「连接 QQ」，指路文案跟着改口。
-    if (!qqReady) { setSub('没找到可用的 QQ：先装一个新版 QQ（QQNT），然后到 设置 → 连接 QQ 重试'); return; }
-
-    btn.dataset.starting = '1';
-    btn.classList.add('is-starting');
     try {
+      delete btn.dataset.launchMsg;             // 清掉上一轮的粘性提示
+
+      // 先看机器人是否已在线：在线 → 这就是「开始对话」，保持旧行为
+      var st = null;
+      try { st = await api('/api/status'); } catch (e) { /* 探不到就当未连接走启动链 */ }
+      if (st && st.onebot && st.onebot.connected) { enterChat(); return; }
+
+      var qqReady = !!(st && st.qqPortable && st.qqPortable.ready);
+      var qqRunning = !!(st && st.qqPortable && st.qqPortable.running);
+      var protoUp = !!(st && st.protocol && st.protocol.portOpen);
+      // r90：ready=false = 便携副本没装且本机也没检测到 QQ —— 旧的"去点一键安装"
+      //   指引在这时候必然失败（没源可复制）。改成让人去装 QQ / 重新检测。
+      // 2026-10-23：「连接与启动」分区已改名「连接 QQ」，指路文案跟着改口。
+      if (!qqReady) { setSub('没找到可用的 QQ：先装一个新版 QQ（QQNT），然后到 设置 → 连接 QQ 重试'); return; }
+
+      btn.classList.add('is-starting');
+
       if (!qqRunning) {
         setSub('启动 QQ 中…（不会自动弹窗，稍候需登录）');
         var r1 = await api('/api/qq-portable/launch', { method: 'POST', body: '{}' });
@@ -1560,11 +1842,309 @@
        市场三态 / 批量结果常驻 / 阻断态独立布局），外加闸门阻断数的算法。
        两条都是用户能直接看见的，所以必须进报告 —— 前几轮那些内部健壮性
        （时钟回拨、契约测试、缓存预热实测）仍然不写。
-       一条以「优化」开头（classifyItem 里非"新增/修复"一律落优化组，
+       一条以「优化」开头（stageReportClassify 里非"新增/修复/安全"一律落优化组，
        这一组之前是空的），一条「修复」。
        12 条 → 14 条；date 依旧不动，避免点过 × 的人被重复弹
-       （本版刚推、CDN 还在缓存期，多数人本来没看过这一条）。 */
+       （本版刚推、CDN 还在缓存期，多数人本来没看过这一条）。
+
+     2026-11-19 发版前收口：0.4.9.5 尚未打包装箱，把第十二～十六轮审查 /
+       缓存 / 静态层修复全部并入本版（不升版本号）。新增 10 条修复
+       （准入闸多轮绕过、市场下载链接伪协议、多 API 图片能力判断、数据/权限边界、
+       连接与引导、导入/迁移与媒体边角、消息标记/聊天逻辑、发布包、启动失败定位；其中准入闸含注释绕过与 re-export/裸包名/
+       无空格两类）+ 3 条优化（缓存命中率、默认人设长度、不确定时的说法）；窗口标题 / 市场超时 / SRI 并入市场
+       那条。date 仍用 11-18：首包尚未分发，不需要靠改 date 触发重看。
+
+     2026-11-23（0.4.9.6）：全面代码审查 + 修复 + 二次审查的结果归类到本版。
+       本轮 32 项修复与二次审查抓出的 8 条"修复引入的回归"已提炼成上面的面向用户
+       话术（只写用户能感知的现象，不写内部实现）。version 顶到 0.4.9.6 —— 按
+       1420-1432 的约定，换版本号是"重新推给已关掉报告的用户"的唯一开关。
+
+     2026-11-27：把 11-24 之后九轮审查里**此前漏写进首页**的修复补到 0.4.9.6，
+       仍不升版本号（package.json 还是 0.4.9.6，发版节奏不归这里管）。
+       ⚠️ 关闭标记从 2026-11-05 起是 version|date —— 所以这里把 date 推到 11-27，
+       点过 × 的人会重新看到一次；只加 items 不动 date 是没用的。
+       口径仍按用户能感知的现象写，不写内部术语。 */
   var STAGE_CHANGELOG = [
+    {
+      version: '0.4.9.6',
+      date: '2026-11-29',
+      items: [
+        '新增 技能 / 插件页搜索框：按名称、id、说明、目录、工具名和加载错误搜索，和「生效 / 已关 / 加载失败」「内置 / 第三方」筛选同时生效',
+        '优化 首页更新报告改为默认全部展开，不用再点一下才看到本版改了什么',
+        '修复 系统时间往回跳（自动校时 / 手动改表）后，部分功能会安静地停住：群友印象一直写不进去、前缀缓存不再落盘、表情档位和清单不再更新、壁纸导入轮询空转；现在时间异常时也会继续正常工作',
+        '修复 壁纸页点「刷新」或返回设置后，上一份壁纸列表偶尔又闪回来，把刚看的页面盖掉',
+        '修复 在设置页拨「前缀缓存保活」后，左侧快捷开关还停在旧状态，要等重开设置才跟手',
+        '修复 开发工单页遇到一次超慢请求后，旧状态可能盖掉新进度、界面停在旧内容；现在超时会自动重开轮询',
+        '修复 配了多个模型账号时，轮换偶尔会连续两次用同一个账号、另一个闲着；现在会严格轮流',
+        '修复 搜索词或网页正文正好在截断位置是 emoji 时，会出现半个乱码字符',
+        '修复 新版刚推送、安装包还在上传时点「一键更新」只提示「已是最新」，让人以为更新坏了；现在会明确说「新版本正在发布中」并给出「去下载」手动安装入口',
+        '修复 应用内更新失败后重启回旧版却什么都不提示；现在会弹窗说明失败原因，部分文件没还原时会提示保留 .update-old 备份',
+        '修复 聊天存档被写成一片空白后，机器人从此再也存不进新消息、重启就丢历史；现在会隔离坏存档并自动新建一份继续记录',
+        '修复 图片缓存索引损坏后整个图片缓存永久停用、每次看图都报错；现在会隔离坏索引并自动重建',
+        '修复 记忆整理遇到限流或模型故障时，每条新消息都重跑一整轮整理，把请求额度打满、主对话也跟着卡；现在失败后 30 分钟再试，遇到限流立即收手',
+        '安全 插件自带面板不再继承控制台权限，无法读取主模型 Key、改配置或重置数据；第三方插件也不能再调用内置的自动修复 / 开发工单等内部能力',
+        '修复 手动重试失败的会话时，恢复出来的那批消息可能又被挤掉、永远不再回复',
+        '修复 整理聊天记录编号后，会话的重试快照没跟着更新，可能回复错对象或重复回复',
+        '修复 机器人判断"是不是在回复我"时只看触发消息的前 400 字，被回复的那条常被漏掉',
+        '修复 你 @ 机器人时如果那段话太长被截断，机器人看不到 @ 的内容；现在会直接带上那条摘要',
+        '修复 群发消息中途窗口被关掉后，"发送中"状态卡死，关闭按钮和 Esc 都失效',
+        '修复 导出数据包时个别文件读不出来会生成一个空文件，看起来导出成功实际数据丢失',
+        '优化 自动识别协议端时只检查前 6 个端口，账号多时可能选错端点',
+        '优化 一次取图超过 20 张时不再静默丢弃，会告知实际取了几张',
+        '修复 长回复某段发送失败后重试，已发出的前几段又会重发一遍（这个上一轮的修复其实没生效，这次真的修好了）',
+        '修复 磁盘写不进去时界面照样提示「已保存」，重启才发现设置全还原；现在会明确告诉你没写进磁盘',
+        '修复 提醒内容与刚发过的话相同时，那条提醒被悄悄跳过却标记成「已提醒」，从此再也不响',
+        '修复 人设市场加载出错后，页面卡在「正在连接」、刷新按钮也点了没反应，只能重启',
+        '修复 会话正在运行时点「唤醒」毫无反应，现在会告诉你在忙',
+        '修复 人设「使用」连点第二次没有任何提示',
+        '修复 发布到市场失败（被网关拦截等）却提示「上传完成，待审核」',
+        '修复 关掉技能/换人设后重启又变回去，现在写入失败会提示',
+        '修复 删除群友印象失败仍然报「已删除」，重启后印象又全部回来',
+        '修复 机器人明明发过言却对你说「我最近没发过言」',
+        '修复 被屏蔽的群友的历史消息仍会被塞进上下文',
+        '优化 群友印象较多时，提示词里注明「以上为节选 / 另有 N 条未列出」，机器人不会误以为只知道这些',
+        '优化 会话列表超出条数时给出真实总数；附件超过上限时告知有几个没接收',
+        '修复 暂停机器人、提交连接密码时，若服务端返回异常页面会被误判为成功（以为暂停了其实还在回复）',
+        '修复 清空聊天记录、标记已读、撤回消息、删除消息在极端情况下没落盘，重启后状态回退',
+'修复 主模型偶尔失败后，机器人可能从第 4 轮起彻底不说话（每轮都白试主模型、把请求预算烧光）；现在会记住刚才是哪个模型不通，直接用能用的那个',
+        '修复 未读消息积压很多时，明确 @ 机器人也可能被永远忽略；现在判定范围和取消息范围一致了',
+        '修复 记忆整理只保留最早的一段，下午和晚上的对话记不进去；现在优先保留最近的',
+        '修复 记忆整理超时后仍能继续编辑，手写内容会被随后的整理整份覆盖；现在会拦住并提示先刷新',
+        '修复 群里重名时印象可能记到另一个人头上；现在同名多人不再自动合并',
+        '修复 群友印象没带 QQ 号时名字被替换成数字；现在保持原名',
+        '修复 长回复某段发送失败后重试，已发出的前几段会再发一遍（刷屏）；现在不会重复',
+        '修复 撤回一条消息后原样重发会被当成重复静默丢掉；现在撤回后可正常重发',
+        '修复 引用或 @ 信息异常时整条回复发不出、还会锁住发送配额一分钟；现在不再连累后续消息',
+        '修复 上下文太长时明明有更大窗口的备用模型却一次都不试；现在会试，裁剪也能多救一轮',
+        '修复 单条特别长的工具结果无法裁剪导致整轮失败；现在能截短',
+        '修复 长消息按字节切分会把组合表情、国旗切成两半；现在不切碎',
+        '修复 会话设置的「参与」开关显示的状态和实际是否回话对不上；现在直接显示当前实际状态，并提示加入白名单会影响其它会话',
+        '修复 会话卡片把 token 总量标成「输入」与详情页对不上；存档底部「已显示全部」容易误读为总数',
+        '安全 自动修复生成的新扩展里用 node:https、process["exit"] 这类写法能绕过危险检查：现在两道安全闸用同一套规则，危险补丁一律拦下',
+        '修复 自动修复工单批准后基文件被改动，补丁会套错行还显示验证通过：现在基文件一变就退回重新提案',
+        '修复 多文件扩展的自动修复一直验证失败、工单反复重来也过不去：现在会把未改动的配套文件一起带上验证',
+        '修复 扩展升级备份落到错误目录、回滚时找不到上次版本：现在备份与回滚用同一处已校验的目录名',
+        '优化 开发工单新一轮对话不再受上一轮「工具快用完、请收尾」提醒影响，也不再把跨轮截图覆盖掉；读超长单行会明确提示没读完',
+        '修复 升级扩展时目录里带符号链接或 con/nul 这类名字会让程序卡住或报怪错：现在链接会跳过、非法目录名直接拒绝',
+        '优化 体检报告在数据目录被重定向时不再写错位置、扫不到会话却报「全绿」；自动修复落地改成先写临时文件再替换，断电不会留下半截源码',
+        '修复 桌宠在宿主拿不到空闲时长时会静默停止自动陪伴，道具交接在缩放为 0 时也可能停在旧位置；开发模型弹窗文案多一个右括号的问题一并修好',
+        '修复 改备注后机器人最长半小时仍用旧名称呼，同一人在上下文里冒出新旧两个名字。现在改完立即刷新记忆里的显示名',
+        '修复 测试版更新判断反了会把更旧的预发布版当成新版本装回来，造成版本降级。现在按正确的版本先后判断',
+        '修复 机器人照着存档把整条「[图片]」「[引用 张三：你好]」剥成裸字发进群。现在自己的归档标记原样保留',
+        '修复 拍一拍超时重试会让对方被拍两下。现在超时不重发，只有明确失败时才换一种方式补发',
+        '修复 添加会话时可能把已有白名单整份清空：配置没加载好就点添加、或同时改白名单，原来会删掉服务器上的旧名单。现在轮到执行时才读最新配置',
+        '修复 连点「+」会叠出两个「添加会话」弹窗，关掉一个另一个还压着；手动填的号已经在白名单里时按钮计数也会多算。现在不会重复打开，计数也按实际新增算',
+        '优化 添加会话与「选择群 / 好友」改成可滚动头像卡片行：长群名不再被截断，可多选，重新拉取不会清掉已勾选项',
+        '修复 用「选择群 / 好友」改白名单时会悄悄删掉机器人退过的群、预加群等存量项，或提示「已保存」但实际没存上；协议端给的空号 / 非数字号也会写进白名单，弹窗打开失败会留下关不掉的遮罩，清空确认连点还会叠框。现在存量项保留、非法号过滤、立即落盘，失败也能重试',
+        '修复 会话筛选分类错乱：一条很久以前失败、后来正常的会话会一直挂在「出错」，同一聊天还会算进多个分类、数字加起来超过「全部」。现在按最新一次状态互斥分类',
+        '修复 设重复提醒时「每周 20:00」被当成周二、「每两周 / 每隔一周」变成已过期的一次性提醒而永不触发。现在都能按正确时间重复提醒',
+        '修复 不同群的消息可能编号相同，以前会让另一条消息几分钟内被当成重复吞掉，引用或转发时还会串出别的群内容。现在按会话区分，不再误判',
+        '修复 群名片特别长（60 字以上）的用户 @ 机器人时，机器人假装没看见、不回复。现在长名片也能正确识别',
+        '修复 把同一个人的两条记忆合并后，原来的印象会被旧快照覆盖、整份丢失。现在按最新内容整理，合并后记忆仍在',
+        '修复 主动开话题或手动喊机器人时若正忙，3 秒后的重试会把唤醒方式丢掉，那句话再也说不出来。现在重试仍记得原来的唤醒方式',
+        '修复 网络根本连不上时发图片或表情，会被误当成「已发出」，重试又被去重拦下，看起来像丢图。现在连接超时会正常走补发',
+        '修复 长提醒分片中途失败重试时，已发出的部分会再发一遍。现在重试不会重复已发的内容',
+        '修复 热重载插件后机器人工具大批消失、要重启才恢复。现在热重载不再误删新注册的工具',
+        '修复 导入插件时选中超大或层级很深的目录会让程序卡死甚至内存耗尽。现在遍历到上限就立即拒绝',
+        '修复 改了模型价格后用量成本可能三小时都不变：远程价表同一批模型改价、或改了全局单价/官方表开关，成本缓存都识别不到变化。现在一改价就按新价格重算',
+        '修复 群里发「2 * 3 * 4」这类带空格的乘法会被吞成「2  4」：现在空格写法和 2*3*4 一样完整保留，真正的动作神态标记仍会清理',
+        '修复 搜索结果页里出现一个异常的数字编码就会让整次搜索失败：现在坏编码原样跳过，正常结果照常显示',
+        '修复 机器人整理群友记忆时，如果模型只回了一串空白，会把原有印象整份清空：现在这种异常结果直接保留原印象',
+        '修复 超长消息或长印象截断到一半的 emoji 会变成乱码：现在按完整字符截断，长文本和记忆段都不再出现半个表情',
+        '修复 配置里留空或写成 null 的延迟/概率/优先级被当成 0：可能导致消息立刻触发、主动开话题永久关闭、插件顺序突然提前。现在留空按默认值，填 0 才按 0 生效',
+        '修复 体检工单自动刷新卡死后重启会叠出第二路轮询：旧请求迟到时不再打断新链，避免页面越刷越卡',
+        '修复 计算器遇到「1,2」这类输入会算出莫名其妙的结果，随机图插件也没把图片位置告诉调用方；现在两者都按正常结果返回',
+        '优化 后台统计与日志的几处边角：日志过大时截断不再写坏文件、用量先复制再落盘、同步等待改成不卡界面的退避、缓存不再每条消息都写盘、视频探测缺工具时不会每次重试',
+        '修复 控制台和桌宠窗口重载时偶发把新窗口当成旧窗口处理导致界面卡死，壁纸场景窗口导入失败不再拖垮整个程序，桌宠页面资源改动后能真正生效',
+        '修复 会话详情偶尔加载失败、时间显示空白、会话列表越用越卡等前端边角',
+        '修复 发进群的内容被静默改写丢字：消息里出现数学乘法（2*3*4）或加粗标记（**真的**）时，以前会被当成「动作神态词」整段吞掉。现在只清真正的神态标记，正常内容原样发出',
+        '修复 GIF/动态 WebP 图片的压缩完全失效：以前对动图压缩必然失败且悄无声息，最大能把 20MB 原图塞进请求体。现在会压成一张正常大小的图',
+        '修复 多窗口同时开控制台时设置互相回滚：A 页保存的设置会被 B 页用旧配置悄悄改回去。现在 B 页会拉到最新配置',
+        '修复 体检里的「模型逐个审」一直返回「审完 0 条」：这个功能在上一轮加固后悄悄失效了，一次模型都没调过。现在恢复正常',
+        '修复 搜图 0 条时乱猜原因，还会建议用户「关掉内容安全过滤」——而真实原因可能只是标签没收录或被质量标签滤掉。现在如实说「大概率是内容分级过滤」，并明确提示不要关闭内容安全保护',
+        '修复 被屏蔽的群友没真正消失：翻历史消息、打包转发聊天记录这两个入口以前能绕过屏蔽名单，把屏蔽者的发言读出来、转发出去。现在与其它入口同样过滤',
+        '修复 看图工具把网页当图片喂给模型：图床返回 200 但内容是防盗链页时，以前会拼成 data:text/html 发给视觉模型，轻则模型看乱码、重则整轮请求报错。现在按文件内容识别，不是真图片就拒收',
+        '修复 整包安装扩展会和「锻造适配」打架：草稿正在跑几分钟的适配时同时安装整包，会装进去适配到一半的半成品，甚至把正在写的草稿整个删掉。现在与锻造页同一把锁，忙的项明确提示稍后',
+        '修复 「主动开话题」概率填 0 不生效：以前填 0 会被当成 25%，机器人照样时不时搭话。现在填 0 就是彻底关闭',
+        '修复 桌宠出错后永久打不开：窗口创建阶段一旦报错，桌宠再也无法启动，控制台点「重新打开」还会假装成功（实际什么都没发生）。现在报错如实收尾，重试能真正拉起来',
+        '安全 签发「自动修复」票据、删除扩展模块这两步现在要求控制台凭据，与其它敏感操作同一口径',
+        '修复 一批模型名（如 xxx:free 结尾的免费变体）被误拆导致成本算成 0 的问题',
+        '修复 提醒可以设到几年后永远不触发、一直占着列表：现在最远只能设到一年内',
+        '修复 一条超长的粘贴/转发消息能撑爆上下文导致整轮报错：现在单条过长会自动截断并注明',
+        '修复 随包的图片压缩工具损坏时静默失败且无任何日志：现在会明确告警',
+        '修复 非中文系统的电脑上「关闭便携 QQ」会误报失败：现在会复核进程是否真的退出',
+        '修复 更新下载到一半被中断后，残留的临时文件不会被清理：现在启动时会自动回收',
+        '修复 更新包缺少校验和时要等用户退出应用之后才被拒绝（回滚重启、全程无解释）：现在下载阶段就直接拒绝',
+        '修复 体检页工单轮询的「自动复活」保险从来没生效过：链路真停摆时只能靠手动刷新页面。现在看门狗能真正拉起，请求挂死超过 90 秒也会自愈',
+        '修复 配置文件被写坏（数组字段变成字符串）时设置页直接白屏：现在坏掉的覆盖会被忽略，保住默认结构',
+        '修复 插件能力徽章不刷新：改了工具开关、出了新警告后进入模块页，页面显示的还是旧徽章',
+        '修复 搜索结果里中文标题显示 &#20013; 这类乱码、同一链接重复出现、「真的搜不到」被误报成「引擎改版」',
+        '修复 局域网共享路径（UNC）的表情包发送兜底失效、OneBot 规范的 async 应答被误判失败、记忆印象里的换行被用来伪造别人的印象行等几处边角',
+        '修复 会话页的「等待中」倒计时在列表不可见时仍每秒空转，长开控制台白白耗电',
+        '优化 打包与发版脚本的三处边角：补丁复制文件状态解析、通配符转义、压缩失败时的临时目录清理',
+        '修复 清除 HTTP 令牌后请求仍带着旧令牌：现在清空就是真的清空，不再偷偷回落到另一个令牌',
+        '修复 跨服务商使用专用模型时，可能把主服务商的密钥发到第三方服务器；现在绝不混用密钥',
+        '修复 社区屏蔽名单在服务器只回部分结果时会被整份替换，已屏蔽的骚扰号被悄悄解除；现在只增不减',
+        '修复 反馈和金句上传遇到网络返回异常页面时会提示「已上传」并删掉草稿，实际什么都没传上去；现在只在确认成功后才提示',
+        '修复 金句上传会把本机图片的完整路径发出去，现在只传文件名或图片内容',
+        '修复 工具返回内容超出上限时只加了句提示、内容照原样发给模型，现在会真正截断',
+        '修复 扩展修好后重新启用仍被熔断停用几分钟、找不到自救入口；现在重新启用即恢复',
+        '修复 扩展重新加载失败时后台任务被启动两次的问题',
+        '修复 远程价格表返回空内容时把本地已有价格清空、且不再重试的问题',
+        '修复 远程价格覆盖后丢掉峰谷时段与图片计费规则、成本算少的问题',
+        '修复 模型名大小写不同时自定义价格不生效、两处成本显示不一致的问题',
+        '修复 远程价格表里出现特殊键名时被当成有效价格条目的问题',
+        '修复 屏幕捕捉在显示编号匹配失败时按序号猜屏幕，多屏热插拔后可能给模型看错屏幕',
+        '修复 解压更新包时遇到指向自身的符号链接会无限递归，导致安全检查拿到不完整的清单',
+        '修复 设提醒时「一个半小时后」被排到半小时后、「两周后」被排到今天：中文数量词识别漏了几种写法，现在都能算对',
+        '修复 重复的日程在暂停、禁言或离线期间每天堆积一条提醒，恢复后一次性连发；现在推进日程时会先撤掉旧提醒',
+        '修复 群里问「你是QQ群机器人吗」或写「apiKey: 填你的密钥」这类正常内容时，回复被误判成泄密而静默不发。现在只拦真正的密钥',
+        '修复 机器人追问「确认要发言吗」之后，接下来的正常回复还可能被当成补发内容反复审查，最坏被拦下不说话。现在审查范围限定在该轮',
+        '修复 安装标识写盘失败时每次启动都算一个新实例，导致用量和版本统计虚高。现在写不进去就跳过这次上报',
+        '修复 打开外部链接失败时会在日志里记成致命错误、污染崩溃排查现场；现在如实记一条普通失败',
+        '修复 内嵌网页里的框架能绕过外链白名单加载任意站点，现在一律拦住',
+        '修复 窗口状态文件里写了字符串 false 时每次启动都被最大化，现在按真假值正确识别',
+        '修复 合并转发里的图片看不到了：协议端用常见的字符串格式回传转发消息时，里面的图片、表情会被整段丢掉，机器人完全看不到。现在两种格式都能正确识别，图片和表情都保留',
+        '修复 转发消息可能一次塞进几百张图：以前只限制文字条数、不限制图片数，一条转发就能让机器人排队下载几百张图、占满缓存。现在图片数量也设了上限',
+        '修复 图片链接返回的其实是网页时被当成图片：有些图床会返回 200 但内容是一张网页，之前会被缓存下来发给视觉模型。现在按文件内容识别，不是真图片就拒收',
+        '修复 图片缓存读一次失败就全废：文件被杀毒软件短暂占用一次后，程序会认定索引损坏、之后所有缓存图都读不出来，只能退回已过期的直链。现在会自动重试恢复',
+        '修复 导入或回滚聊天记录后，机器人最长半小时还在用旧记忆回答问题。现在导入完成立即生效',
+        '修复 改了模型、关了某些工具后，启动时预热的内容还是旧的，预热白做、第一次对话变慢。现在预热前会重新核对当前设置；半分钟内换模型也会重新预热',
+        '修复 插件显示「生效中」实际却没生效：只声明了能力却没实现的插件会被当成依赖满足。现在如实判定，缺能力会在插件页显示清楚',
+        '修复 热更新插件后默认实现被偷偷换掉：重新加载会让另一个插件顶到第一位，行为突然变化。现在保持原来的顺序',
+        '修复 更新程序时可能误判「程序已退出」，在程序还开着的时候替换文件导致损坏。现在会正确区分「没权限查看」和「真的退出了」',
+        '修复 停止协议端时谎报成功：结束命令返回成功就当作停掉了，其实进程可能还活着。现在会再确认一次进程是否真的退出',
+        '修复 关闭便携 QQ 时界面卡住最长 15 秒：等待结束命令时把整个界面堵住了。现在改成不阻塞的等待方式',
+        '修复 更新解压时卡在「正在解压」不动：解压工具挂起后一直等不到结果、也无法取消。现在加了超时，并且可以取消',
+        '修复 打开目录失败会让程序崩溃：资源管理器启动出错时没人接住错误，还会告诉界面「打开成功」。现在会如实报错',
+        '修复 主人 @机器人时专属人设不生效：插件读错了记号的字段，导致叫机器人时没切换到对主人的说话方式。现在恢复正常',
+        '修复 群名片里伪造主人标记能混进权威身份：有人把名字改成带主人 QQ 号的样子，就会被当成主人。现在名字里的假身份标记一律清除，只认系统判定',
+        '修复 全部响应模式下被「拍一拍」打断后历史记录少一半：一条拍一拍会让机器人只带 20 条历史，而同批被 @ 却带 40 条，前后矛盾。现在统一按全部响应处理',
+        '修复 系统提示超长裁剪后仍然超预算、自定义提示词里的名字被错误替换成整段角色设定、以及带下划线的密钥标记没清干净被写进配置等几处边角',
+        '优化 让前缀缓存保活的说明和实际设置一致：界面以前写「默认关闭、不确定别开」，实际却是开启且会后台联网，现在如实说明，可随时关闭',
+        '修复 电脑时间被校准、或系统恢复到旧时间后，一批功能会永久卡住的问题：按钮点了没反应、桌宠和悬浮小窗失灵、登录向导停在"密码错误"、被禁言的群机器人一直装聋、程序甚至打不开。现在这些地方遇到异常时间都会自动恢复，不再静默停摆',
+        '修复 用量与缓存命中率报表不再误报：上游偶尔不返回缓存数据时不再被算成"完全没命中"；命中率归因也不再拿无关记录编造数字，体检结果更可信',
+        '优化 缓存命中率更稳：控制"群友印象"刷新频率，减少记忆内容变化导致的重复计算；聊天断线后第 2 次请求仍能稳定复用缓存',
+        '修复 一次唤醒里"轮次快用完"的提醒连弹 3 次、挤占正文的问题，现在只提醒一次',
+        '修复 设置里的几类令牌不再明文发给页面：模型、机器人、Webhook 等独立令牌字段只保留「是否已设置」标记，控制台令牌仍照常显示',
+        '修复 中文输入法选完候选词后那一下回车被当成确认：对话框不会误提交，桌宠和开发工单的聊天也不会误发送',
+        '修复 两个标签页接连改设置时，旧页面拿着过期配置把新改动整份回滚的问题',
+        '修复 壁纸目录名带方括号、花括号、#、@ 等字符时预览打不开、动态壁纸导入失败',
+        '修复 电脑时间被自动校准后工具开关可能长期不生效；扩展反复热更新后旧能力残留的问题一并修好',
+        '修复 扩展连续失败被暂时停用后，早先发起的旧调用成功又把停用状态悄悄解除',
+        '修复 部分设置接口收到异常格式的数据时报服务器错误、把内部错误详情显示出来，或把奇怪字段写进配置文件',
+        '修复 用中转站调用 DeepSeek 模型时思考参数没发对，以及价格表把布尔值当成价格显示',
+        '修复 OneBot 连接短暂断开重连后在线时长被重新计时的问题',
+        '修复 特殊写法的本机地址可能绕过安全拦截、访问到内部服务',
+        '修复 恶意压缩包里中文或 GBK 编码的文件名解析错误导致安装失败；会话索引也不再可能读到会话目录以外的文件',
+        '修复 市场服务返回非标准错误内容时不再反复重试；退出登录的账号不再留在列表里',
+        '修复 桌宠在电脑时间回拨后不再自动说话；长驻运行的用量统计跨天与缓存累积口径一并校正',
+        '修复 记忆搜索在未指定会话时不再跨群翻找；记忆片段缓存遇到时钟回拨也不会长期停在旧内容',
+        '优化 自检工具遇到恶意的灾难性正则不再把界面卡死；发版选基线和重命名文件漏删旧文件的问题一并修好',
+        '修复 连接页连续快速点白名单开关会丢掉最后一次设置；保存中按 Esc 不再把弹窗卡死',
+        '修复 界面卡死后会自动退出的问题：界面无响应时弹出的提示框以前超时会直接把程序关掉，正在进行的群聊记录可能来不及保存。现在提示会自动消失、程序继续运行，并真正尝试恢复界面',
+        '修复 后端短暂重启后界面不再实时更新：服务临时返回错误时，会话、记忆、日志、壁纸的实时推送会永久停住，只能手动刷新页面。现在会自动退避重连',
+        '优化 隐私更干净：更新说明、预览数据和开发文档里残留的真实号码与昵称已全部换成示例值，一个不留',
+        '修复 杀毒软件占用文件时群友印象被清空：记忆文件读失败（文件被占用/无权限）以前会被当成空内容回写，把之前的印象整份抹掉。现在读失败就只读保护，原内容原样保留',
+        '修复 取消收藏的表情又自己回来：表情同步的清理开关以前会被随后的磁盘合并整份撤销，删掉的表情仍在列表里、还在往群里发。现在清理会真正生效',
+        '修复 跨域跳转时贷款凭据可能外泄：从短链接跳到第三方站点时，登录 Cookie 因为是首字母大写写法没被剥掉，会随跳转带出去。现在按大小写不敏感处理',
+        '修复 小屏幕上窗口关不掉：换了小分辨率或高缩放的屏幕后，窗口被撑得比屏幕还大，右上角的关闭按钮够不着。现在窗口尺寸会按屏幕夹住',
+        '修复 手动换壁纸被旧结果覆盖：拉取壁纸和用户点选恰好发生在同一瞬间时，过期的远端结果会把刚选好的壁纸改回去。现在用序号守卫，不再看毫秒',
+        '修复 令牌换一把后插件面板失效：在浏览器里重新生成控制台令牌后，已经打开的插件面板还带着旧令牌，里面所有请求都报未授权。现在面板会实时读取新令牌',
+        '修复 emoji 开头的昵称头像显示成方块：会话设置里头像首字会把 emoji 劈成两半，现在按完整字符取',
+        '修复 重置数据后旧群列表可能复活：重置进行中若还有会话在收尾，退出时可能把刚清掉的群列表写回来。现在重置后不再注册新会话',
+        '修复 解除群屏蔽过几分钟又被挡回来：不用管理密钥解除屏蔽时，刚写下的豁免会被随后的同步立刻抵消。现在只有真正重新拉黑的号码才清豁免',
+        '修复 扩展改写中途刷新页面把草稿锁死：长任务期间刷新页面，草稿会被锁到程序重启，再操作一直提示"正在处理"。现在锁有超时兜底，异常占用会自动释放',
+        '修复 用量统计的部分边角：小额度分类调用开思考时不再把额度抬得过高而触发报错；24 小时滚动窗口的统计口径也更严谨',
+        '修复 桌宠状态写盘失败界面看不见：配置文件被占用导致保存失败时，界面一直显示"无错误"。现在会把落盘失败明确显示出来，且只在真正保存成功后才记时间',
+        '优化 发版门禁补上内容检查：打包前的安全检查以前只查文件名、不查文件内容，含真实号码的包也能通过。现在会扫描包内文字，手机号、邮箱、真实群号一律拦截；同时修正了几处检查规则，减少误报',
+        '修复 补丁包不再夹带测试文件：测试样例里可能有示例号码，以前改动过的测试文件会被打进补丁一起发布。现在补丁只含真正要分发的代码，并补齐了中文文件名的编码设置',
+        '优化 看门狗自愈更连贯：放弃自愈后不再每十分钟重复弹同一个框，静默期结束会真正重试；托盘、双击等在窗口重建间隙唤出主界面也不会再意外退出',
+        '修复 界面有时候会莫名其妙变大变宽：误按缩放快捷键或触控板捏合会把整个页面放大，会话卡片跟着变大、看着像布局坏了，而且会一直保持。现在页面缩放锁定为 100%，不会再被误触改变',
+        '修复 整包导入后点「回滚」会抹掉真实消息：导入之后群里继续收发的新消息，以前会被回滚一起清掉，或连整个会话文件都删掉。现在回滚只撤销导入的内容，导入后真实产生的消息完整保留',
+        '修复 用量统计几处算错：常驻软件跨零点后最长 3 小时显示昨天的数字；老会话的调用次数少算；自定义价格写对了却不生效；同一会话跨天重试被重复计费。现在都按正确口径统计',
+        '修复 设置保存偶尔丢最后一笔输入：打字还没落盘就切走分页时，补存失败会让那一下改动消失。现在补存成功才切换分页；清空密钥后点「显示」也不会把旧 Key 悄悄填回来',
+        '修复 群友印象与存档的几处数据问题：文件被占用时不再用空内容覆盖；换模型/改配置后工具开关不再最长 90 秒才生效；记忆不会因为同轮重复注入同一条旧事而白烧 token',
+        '修复 开发工单与扩展锻台的几处卡壳：请求失败后「继续修改」的闸门清单不再凭空消失；双击「放弃升级」不再报错盖掉成功状态；状态连不上时不再误报「插件未启用」；导出报告期间不能再误删工单',
+        '修复 勾选模型弹窗切厂商或搜索时勾选被清空、拖入文件后关窗不提示未保存、选新提供商后仍按旧提供商拉模型等界面问题',
+        '优化 存档大群不再周期性卡顿：群详情每 15 秒全量重建上万个节点的毛病改掉了，消息没变时跳过重建；断网加载失败后恢复也不再永久停在错误提示',
+        '优化 发版与安装包更可靠：整包导出文件名不再同分钟互相覆盖；打包超限会明确声明缺了什么；发版检查补上内容级隐私扫描；内置模块与设置页的几处边角一并加固',
+        '修复 扩展安全检查的一处绕过：在模板字符串里用特殊写法藏起注释，能让危险模块导入躲过审查。现在这类写法一律拦住，装扩展前的安全检查更可靠',
+        '修复 恶意壁纸可能偷看本机文件：创意工坊壁纸的预览图路径做了严格限制，不能再指向壁纸目录以外的地方',
+        '修复 开发工单能翻到审批票据的问题：搜索、查找、列目录三条路径都挡住了内部审批数据，模型不会再读到不该看的票',
+        '修复 群里发链接的几个小毛病：中文分号分隔的两条链接现在都能识别；链接后面跟中文注释或括号不会再拼进网址、导致同一个视频转发两遍',
+        '修复 拖入文件后打不开附件的问题：桌宠对话窗与控制台的拖放取路径改在正确的一侧处理，不再误报"版本不支持"',
+        '修复 换 Key、清 Key 与负号 QQ 号记忆的几处边角：掩码不会被当成真 Key 保存；负号账号绑定的待办能正常提醒',
+        '优化 安装包可以正常打出来了：此前内部工作目录被误打进包、隐私检查误把第三方示例当作个人信息、以及压缩工具选错，都会让发版卡住；现在一键打包直接通过',
+        '修复 导入扩展包失败时会把已有草稿一起清空：现在导入被安全拦下（例如包里含可执行脚本）时，你之前写好的草稿内容原样保留',
+        '修复 打开会话详情时「系统提示」和「本次输入」两栏有时消失：现在详情慢慢加载时不会先用空内容占住位置，两栏都能正常显示',
+        '修复 系统时间被校准后的一批静默失灵：扩展连续失败后长时间不恢复、机器人迟迟不主动发言、批量检查提前停不下来、聊天存档短暂读不出来后一直不重试——现在时间往回调也不会卡住'
+      ]
+    },
+    {
+      version: '0.4.9.5',
+      date: '2026-11-20',
+      items: [
+        '修复 覆盖安装后双击没反应的问题有了兜底：启动自检判「版本不一致」时不再一律拒绝启动，只有更新源比本体还新才当成半覆盖拦截；本地版本信息与本体对齐',
+        '修复 一次杀毒软件占用文件就能让整群聊天记录消失：读取存档失败（文件被占用/无权限）以前会被当成「新会话」返回空内容，下一条消息到达时整份覆盖原文件。现在会先做一次短退避重读，仍失败就拒绝写入并明确告警，历史原样保留；会话归档写入失败会中止并换槽，不会留下半份归档',
+        '修复 今日用量被清零：用量文件读取失败时以前当成「新的一天」用空账覆盖，当天累计直接归零。现在读不出来就跳过本次结算，账本不受影响',
+        '修复 群友印象与图片缓存被空内容覆盖：记忆文件、图片索引读取失败时不再用空对象回写，原文件保持不动；损坏的索引改名留证而不是每次启动重扫；消息仓写失败会退避重入队，读失败锁定并隔离孤儿消息，绝不整份覆盖主文件',
+        '修复 账本两处会丢账：追加记录前先确认文件以换行结尾（崩溃留下的半行不再连带吞掉下一条）；同一会话重试后即使总 token 不变，调用次数与工具计数变多也会更新那行',
+        '修复 双开导致群里重复回复：启动较慢时（冷启动 + 安全软件扫描）以前会把「活着的锁」误判成残留并接管，两个核心同时连协议端。现在只有「进程比锁更新」才算残留；心跳也改成原子替换，另一个实例不会读到空锁就删掉',
+        '修复 暂停之后会话永久不可重试：点「暂停」中断的会话以前被记成「出错」，之后再点重试又会变成「已中止」，从此再也点不动。现在暂停按「已中止」收尾，重试链路正常',
+        '修复 桌宠「直接对话」在并发已满时假失败：提示「稍等一下再发」，但消息其实已经入库，几秒后还会被真实发送器跑一遍。现在没真正跑起来就把这条消息收回，不会再出现「重复回答」或「发到 QQ」',
+        '修复 手动重试会在群里发两遍：重试时按时间窗把消息翻回未读，会把「运行期间已经被回复过」的消息也算进去。现在只恢复该会话当初的触发批（按消息 id 精确恢复）',
+        '修复 同一条会话的消息可能倒序入库：引用、语音、合并转发需要等待协议端返回，期间后到的普通消息会先入库，历史顺序与「最近 N 条」都会失真。现在同一会话的事件按顺序串行处理',
+        '修复 桌宠透明窗口「只显示第一帧就冻结」：默认 100% 不透明度时不再反复调用系统层设置（那条调用会让透明窗口失去逐像素透明），启动与状态同步都不再触发',
+        '修复 关窗即退出被悬浮窗挡住：关掉主窗口后悬浮窗还开着，退出事件根本不触发，机器人继续在群里说话而用户以为已经关了。现在按设置显式退出',
+        '修复 自愈重启会丢一次消息：自动重启走的是硬退出，待写存档与窗口位置全被跳过。现在退出前先落盘',
+        '修复 工单详情会串台：快速点两条工单时，先点的详情后返回会覆盖后点的，面板显示 A 的改动、按钮实际操作 B（删除时还会删错快照）。现在按代际号丢弃过期响应，连点丢弃草稿也不会再发两次',
+        '修复 插件设置里的嵌套密钥明文外泄：账号池里每个账号的 Key 这类非顶层字段以前会原样出现在接口响应里。现在读侧统一打码，写侧把「六个星号」还原成原值，不会把 Key 覆盖成星号',
+        '修复 插件面板的数据通道补上令牌校验：@data 以前只校验来源、不带令牌的请求一律放行，本机其它进程可以直接下载开发工单对话、自动修复补丁与插件私有存储。面板 iframe 由主进程注入令牌，使用无感',
+        '修复 生成扩展的闸门被两种常见写法绕过：`const { env } = process` 与 `process[\'getBuiltinModule\']` 现在与点号写法同等拦截；自动修复侧的同一张规则表已同步',
+        '修复 扩展准入闸还能被注释绕过：在 `import` / `require` 的 token 之间插一段注释（例如 `import/*x*/{readFileSync}/*x*/from/*x*/…`）以前能装进来，现在先做字符串感知的注释剥离再判定；反引号说明符、`process[\'getBuiltinModule\']`、`module.require`、动态 `require`/`import`、`\\u`/`\\x` 转义说明符也一并拦住',
+        '修复 扩展准入闸的更多绕过：re-export（`export * / {x} from`）、裸包名依赖、无空格 `import`/`require` 现在都会追到实际被引入的文件再判定拦截；此前只按点号/空白写法匹配，等价写法可以把危险模块带进来',
+        '修复 技能市场下载链接可能被 `javascript:` 伪协议利用：市场返回的 `downloadUrl` 现在先断言只允许 http/https，再进 `href`；同时补上市场列表请求 15 秒超时、控制台窗口标题版本号、`curve-sim` 第三方脚本的完整性校验',
+        '修复 接多种 API 时的图片输入判断：探测图从 1×1 改成 64×64（避免被尺寸校验误拒）；鉴权/限流/内容审核/模型名错误不再被误判成「不支持图片」，明确 text-only 才判 no-vision；本地无 Key 端点也能扫描，Anthropic/Google 无 Key 时不再发空鉴权头、额外路由头全协议透传；识图模型挂在别的提供商下时按它自己的探测结果判定；模型配置弹窗恢复「检测图片输入」按钮',
+        '修复 诊断助手的只读工具能读出审批票据：自动修复与扩展工坊的票据目录不再允许读取，只读工具不能再把「人工确认」绕过去',
+        '修复 几处数据与权限边界：表情文件读取改为允许式白名单 + 真实魔数校验（私钥/凭据/非图片一律拒收）；记忆注入的昵称、活跃话题与梗库内容做控制字符/伪段头清洗并加不可信分隔；壁纸导入路径越界检查；`/api/composition` 不再回传本机模块目录；模型错误体里的内网地址/凭据/邮箱统一脱敏',
+        '修复 连接与引导的几处边角：协议端 401 时令牌轮换真正有人接；关闭/停止后被在途轮询复活连接的情况已堵住；接入向导输错密码后的 30 秒退避可被正确密码立即纠正',
+        '修复 导入/迁移与媒体边角：导入/迁移遇到空值或写失败不再报「成功」；记忆重置写失败会如实上报；日程写盘失败会回滚并报错、tick 写盘前按 id 合并（不再出现重启后消失/幽灵提醒/旧数据覆盖）；关键词回复发送失败不再吞掉冷却；桌宠对话标识写盘失败会告警；视频读取预算不再把 .part 半截文件算进去；表情隐藏名单坏文件会留证（不再让已删表情自己回来）；抖音下载清理与畸形 GIF 不再让整轮失败',
+        '修复 自定义更新源地址与 IPv6 判定：更新检查的地址走统一校验（不再能指向内网）；更新包解压的符号链接逃逸也纳入检查；`fe80::8.8.8.8` 以及 NAT64 内嵌 IPv4 的写法不再被当成公网放行',
+        '修复 导入的两处账目问题：同一个包重复导入会让遥测累计永久翻倍，现在按「来源 + 数据快照」去重；记忆重置原来操作的是已废弃的数据布局，等于空跑，导致导入后该群长期记忆停更',
+        '修复 用量页「调用明细」工具计数双算：被「保留会话文件数」裁掉的会话，其工具调用次数会经「对账补差」和「逐会话补回」两条渠道各加一次（实测 web_search 5 次被算成 8~9 次）。现在统一只走逐会话补回，每个被裁会话只算一次',
+        '修复 跨零点会话的搜索次数双算：会话文件按「开始日」归日、账本按「结束日」归日，跨越午夜且带搜索的会话会在逐日对账时两头各补一次，窗口总量凭空翻倍。现在按窗口级预算封顶：宁可少补、绝不双补',
+        '修复 「最近 24 小时」口径吞窗口外的量：窗口开始之前的账本记录会被整条补回，窗口起点所在的那一天还按整天对账，24 小时数字凭空多出大半天。现在逐条按记录时刻过滤、半天包含的日子跳过对账，且该范围不再走按日快照路径',
+        '修复 被 Skill 否决的工具调用虚增计数：before-tool 否决的调用没有真正执行，却仍计入搜索次数与调用明细、写进会话存档，把用量页的工具/搜索计数撑大。现在三处一致跳过，模型仍能从工具结果里看到否决原因',
+        '修复 自动修复与扩展升级的落地安全：重复点「通过并落地」不再把「改动前」的备份覆盖成「改动后」；升级备份改成临时目录完成后再落名，失败不会留下半份备份被回滚选中；回滚中途失败的恢复分支原来恒不执行，现在会真正复原',
+        '修复 补丁更新中途失败会弄丢文件：先备份改名、再复制新文件的顺序下，复制失败会让该文件既不在安装目录、也不在回滚账本里（下次启动直接报缺文件）。现在先在账本里登记再复制',
+        '优化 缓存不再无限长：图片缓存会清理「有文件、没索引」的孤儿，文件名加长避免万级缓存下撞名；头像缓存加 256MB 总量上限；视频缓存会清掉中断下载留下的 .part 残片，时长探测也不再因为随包只有 ffmpeg 而退化成「取前 7 秒」',
+        '优化 表情与触发判定更准：收藏表情支持带 # 的消息号（提示词里就是这么写的，以前必然找不到）；转发聊天记录里的「@机器人」不再算叫你；表情库同步默认不再物理删除本地条目（协议端「没给满」不等于「已经到底」）',
+        '优化 换了小屏幕之后窗口不再比桌面还大：恢复窗口尺寸时按最大屏可用区夹住，右上角的关闭按钮不会再够不着；多屏截图在系统不返回屏幕标识时也能按顺序兜底',
+        '优化 设置页跳转不再「左栏动了右栏没动」：搜索直达、健康卡「去设置」统一走同一条切换链路，不再被「自动保存在途」的守卫挡掉；开发工单的轮询在离开工具页后停止',
+        '优化 几处看得见的小毛病：昵称以 emoji 开头时头像首字不再显示成方块；壁纸底色不透明度可以调到 0，选完壁纸不会被改回 30%；会话列表不再因为「新来一条」被硬截到 400 条而整块消失；壁纸拉取不再覆盖刚选好的那张；草稿图只允许 http/https；身份卡、安装与试用并发时不再串台',
+        '优化 状态轮询与看门狗：状态轮询链在反复保存设置后不再越积越多；看门狗在「放弃自愈」后改为静默 10 分钟再继续探测，页面再次僵死仍有人管',
+        '优化 群聊缓存命中率：记忆段改成只增不减的粘性集合（固定 15 人上限，避免窗口缩小时踢掉老成员），并在 5 分钟窗口内冻结文本（可用 `memory.stickyTtlSec` 调整），只在窗口到点或记忆内容真正变化时刷新；两个群同时聊天时预热桶按群隔离、档位也按群记录。繁忙群此前约 19% 的调用会掉到 70–80%，现在这类翻转应大幅减少，且每轮提示词不会因为多留人而明显变长。极端情况下可在 `config.json` 里设 `memory.stickyPrompt=false` 退回旧行为',
+        '优化 新装默认人设就能聊得更像人：旧角色卡把回复长度写死成「默认一句话 1~10 字」「能一个字说清就不写整句」，模型稍弱就会执行成每条只回几个字、遇事只回「？」「干嘛」「咋了」，一个会话往往只发一条。现在改成按场景取长度（多数 1~15 字，接梗/解释/回应多人可到 20~40 字），明确「？」「干嘛」只在真的无语或被拍时用，想补一句可以在同一次 send_message 里连发 2~3 条，也不再鼓励为了演「漏接」故意不接。已经存过旧人设的配置会按句子自动升级，用户自己改过的句子不动',
+        '修复 纯文字消息被当成「带图」：系统为防伪造会剥掉消息开头的方括号标记，结果把平台自己的「[图片]」「[拍一拍]」也剥了，模型只能靠编号猜，出现过「本人吗→我是啊」「啥子→你发个图给我看看」这种接不上的回复。现在图片/语音/视频/拍一拍标记改为按真实消息类型重新生成，群友自己写的方括号仍然会被剥掉；过去状态里也写明「编号=消息id、[图片]=真有图」',
+        '优化 搜不到不再当成「对方在编」：模型以前会对没搜到的东西下结论（「这名字听着就假」「编都编圆了」），被反驳后又立刻改口、还补细节，看起来很没逻辑。现在只允许说「我这边没搜到，可能关键词不对」；查到相反证据就直接认，但只复述证据里有的，不补细节',
+        '修复 解压后双击没反应：之前的完整包用了 `--exclude=data-*` 这类通配打包，把 `src/data-dir.js` 和 undici 的 `data-url.js` 一起删了，主进程一启动就加载失败；而启动链最外层只写日志、不弹窗，所以看起来像双击没反应。现在改成白名单式打包（`scripts/make-zip.mjs`），打包后自动跑两遍完整性检查、不过就不产出；启动失败也会弹一个明确的错误框，告诉你用完整包重新解压并去看 data/logs。覆盖安装也会兜一层：启动时检测 `resources/app.asar` 残留（它会让 Electron 忽略新解压的代码），并核对两次事故里被误删的关键文件；最稳妥的做法仍是先彻底退出程序、别点旧文件夹里的快捷方式，再把新包解压到干净目录、只把旧的 data 拷过去',
+        '修复 启动失败不再两眼一抹黑：程序会在 data/boot.log 留一行启动记录（时间、exe 路径、架构、Electron 版本、自检结果）——没有这个文件，说明 exe 根本没被系统放起来（杀软/SmartScreen/32 位/Win7）；安装目录不可写（Program Files、只读盘、杀软受控文件夹）会直接弹窗让你换普通文件夹；旧版本还在托盘时会提示先退出旧版本，不会再看起来像「双击没反应」',
+        '说明 发版与自检加固：内置模块指纹基线重新对齐（改过代码没重算基线的模块会被信任闸拒绝加载）；发版前体检补上「测试目录被清空」的兜底，输出里重复的「门禁 C/门禁 D」前缀也修掉了；另有控制台注入并发、保活/图片生成定时器回收、记忆索引键归一化等纯内部加固，详见 CHANGELOG',
+        '修复 设置改完立刻切分页可能丢最后一笔输入：一次保存还没结束时又改了设置、随即切换分页，后一笔会被排到当前保存之后，等它落盘时表单已经换成新分页，旧值无处可读。现在在途保存期间会先把新改动记下来，当前保存一结束立刻补存，确认读完旧表单后才重建分页；保存失败时也不会切走，等重试成功再切',
+        '修复 清除 API Key 可能清错服务商：在「模型与密钥」里把模型目录切到另一家后，「清除」仍按打开弹窗时的旧服务商去删，新 Key 没清掉、旧服务商的 Key 反而被删（随后全部 401）。现在与显示/保存共用当前选中的服务商；「隐藏」也不再请求后端，后端不可用时明文不会留在屏幕上',
+        '修复 市场安装失败后按钮卡在「安装中…」：安装/校验要几十秒，期间搜索或换分类会把列表重建，失败时改的是已经被替换掉的旧按钮。现在会按最新列表把按钮恢复成可重试；回到市场页也会重新对齐暂存区草稿，不会一直显示「待确认」',
+        '修复 会话选择页里的跳转被「返回原页」顶回：在全屏会话页点「去设置 / 去连接 / 就绪圆点」时会先切页再关全屏页，关闭逻辑又把页签还原回会话。现在这次程序化跳转会跳过还原；删除会话也不会再清掉你在请求期间刚点开的另一条会话',
+        '修复 会话页的几处状态残留：关闭全屏页再进来时搜索框看着是空的、列表却还按上次关键词过滤；右栏在会话列表晚到时一直停在「还没有记录」；工具卡「查看原文」每轮刷新都会自己合上。现在搜索词随关闭清空、列表到达后右栏自动补建、展开态按「会话 + 序号」记住',
+        '修复 人设与预览串台：在会话设置右栏删除/编辑人设后列表不刷新，之后的使用开关还会画到后台隐藏的人设页上；关闭人设预览后，晚到的请求会把浮层重新弹到当前页面。现在操作后重画到当前可见的列表，关闭预览会作废在途请求',
+        '修复 取消人机验证后上传一直卡住：验证实例没有销毁，下一次验证只入队不弹窗，整场都停在「请完成人机验证…」。现在取消后会先销毁实例再服务下一个；上传弹窗在验证等待期间被关掉时，也不会再静默把模块传上去',
+        '修复 自检与自动修复的几处串台：对话审查在询问期间重新扫描或切页，发送按钮会永久停在「分析中…」、输入框草稿也会丢；「批准并应用」在换票据和写盘之间切到另一条工单时，会出现「票据是 A、写入按 B」；「让模型适配」后上一轮的「我已知悉」勾选仍然生效。现在按钮按最新节点恢复、草稿进页面状态、一次动作锁定一个工单且忙时不能切换，适配后需重新确认新增的闸门项',
+        '修复 壁纸与记忆的几处丢状态：重新录制动态壁纸失败会把当前壁纸永久降级成静态图；刷新壁纸页或机器人在别处换壁纸会冲掉手打了一半的目录/白名单；拉取群成员时切群，A 群的成员表会画进 B 群；编辑印象/备注连点会叠出两份弹窗，保存读到的是下层。现在失败会回滚、未保存输入会保留、成员请求按群校验、弹窗只读自己那份',
+        '修复 桌宠与用量页的显示竞态：开发工单窗的失败提示不到 2 秒就被轮询的「待命」盖掉；桌宠对话窗的旧快照会把刚发出去的消息冲掉；用量页插件统计的旧范围超时后会把新范围的表格替换成错误文案，百分比数字在连续渲染时会「先到终值又掉回中间值」。现在错误保留 8 秒、快照带代次号、失败分支同样校验范围、数字补间加代次',
+        '修复 Esc 一次关两层与输入法误提交：设置里展开下拉时按 Esc 会先关掉整个弹窗；白名单「选择群」上压着确认框时 Esc 会把选择器一起关掉；技能设置改了一半按 Esc 会直接丢弃。现在 Esc 只关最上面那一层，技能设置有未保存改动会先确认；各处「回车提交」也补了输入法组字判断，用回车选候选词不会误发',
+        '修复 运行中会话自动展开可能卡死界面：一条非选中的运行中会话触发自动展开时，会同步引发列表刷新并再次进入自动展开，形成递归（极端情况下上千个并发详情请求）。现在先把「已处理」记下来再触发选中；被「用户接管」的 60 秒窗口跳过时也不再反复重试抢走你正在读的会话'
+      ]
+    },
     {
       version: '0.4.9.4',
       date: '2026-11-15',
@@ -1994,7 +2574,39 @@
     }
   ];
 
-  (function renderStageReport() {
+  /* ── 更新报告的分组（纯函数，便于回归）──────────────────────────────
+     2026-11-29：最新一版攒到 200+ 条。分组只做扫读辅助；
+     **默认全部展开** —— 用户明确要求不要「点一下才看得全」。 */
+  /* STAGE_REPORT_HELPERS_BEGIN */
+  function stageReportClassify(text) {
+    if (/^新增/.test(text)) return 'add';
+    // 「安全 …」是安全加固条目，和修复同属「出过的问题已堵上」，别落到「优化」里
+    if (/^(修掉|修复|安全)/.test(text)) return 'fix';
+    return 'opt';
+  }
+  var STAGE_REPORT_GROUPS = [
+    { id: 'add', label: '新增' },
+    { id: 'opt', label: '优化' },
+    { id: 'fix', label: '修复' }
+  ];
+  function stageReportGroups(items) {
+    var buckets = { add: [], opt: [], fix: [] };
+    var all = items || [];
+    for (var i = 0; i < all.length; i++) {
+      if (!all[i]) continue;
+      buckets[stageReportClassify(all[i])].push(all[i]);
+    }
+    var groups = [];
+    for (var g = 0; g < STAGE_REPORT_GROUPS.length; g++) {
+      var list = buckets[STAGE_REPORT_GROUPS[g].id];
+      if (!list.length) continue;
+      groups.push({ id: STAGE_REPORT_GROUPS[g].id, label: STAGE_REPORT_GROUPS[g].label, items: list });
+    }
+    return groups;
+  }
+  /* STAGE_REPORT_HELPERS_END */
+
+  function renderStageReport() {
     var host = document.querySelector('#view-sessions .stage-empty');
     if (!host || !STAGE_CHANGELOG || !STAGE_CHANGELOG.length) return;
     var escHtml = (typeof esc === 'function') ? esc : function (s) { return String(s == null ? '' : s); };
@@ -2012,16 +2624,6 @@
          读法照 18-onboarding.js 的 onboardingNeedsShow），**最新一版**也默认折成
          一行「本版改了 N 项改进，点击展开」—— 萌新的首页不该一上来就被十几条
          改进砸脸；已完成引导的老用户仍默认展开（与 r134 行为一致）。 */
-    function classifyItem(text) {
-      if (/^新增/.test(text)) return 'add';
-      if (/^(修掉|修复)/.test(text)) return 'fix';
-      return 'opt';
-    }
-    var GROUPS = [
-      { id: 'add', label: '新增' },
-      { id: 'opt', label: '优化' },
-      { id: 'fix', label: '修复' }
-    ];
     function emHtml(text) {
       return escHtml(text).replace(/「([^「」]{1,24})」/g, '「<strong>$1</strong>」');
     }
@@ -2056,30 +2658,40 @@
             '<svg viewBox="0 0 20 20" aria-hidden="true">' +
             '<path d="M2,0 L0,2 8,10 0,18 2,20 10,12 18,20 20,18 12,10 20,2 18,0 10,8 2,0Z"' +
             ' fill="currentColor" stroke="none" /></svg></button></div>';
+    var latestHtml = '';
+    var historyHtml = '';
+    var historyCount = 0;
     for (var k = 0; k < rows.length; k++) {
       var r = rows[k];
       var foldable = k > 0;
-      h += '<section class="sr-ver' + (foldable ? ' sr-ver--old' : '') + '">' +
+      var sec = '<section class="sr-ver' + (foldable ? ' sr-ver--old' : '') + '">' +
            '<div class="sr-vh' + (foldable ? ' sr-vh--toggle" role="button" tabindex="0" aria-expanded="false' : '') + '">';
-      if (foldable) h += '<svg class="sr-caret" viewBox="0 0 10 10" aria-hidden="true"><path d="M3,1 L8,5 3,9Z" fill="currentColor" stroke="none"/></svg>';
-      h += '<span class="sr-vn">' + escHtml(r.version ? ('v' + r.version) : '') + '</span>' +
+      if (foldable) sec += '<svg class="sr-caret" viewBox="0 0 10 10" aria-hidden="true"><path d="M3,1 L8,5 3,9Z" fill="currentColor" stroke="none"/></svg>';
+      sec += '<span class="sr-vn">' + escHtml(r.version ? ('v' + r.version) : '') + '</span>' +
            '<span class="sr-vd">' + escHtml(r.date || '') + '</span>';
-      if (foldable) h += '<span class="sr-count" data-n="' + r.items.length + '">' + r.items.length + ' 条改动 · 点击展开</span>';
-      h += (k === 0 ? '<span class="sr-badge">最新</span>' : '') + '</div>';
+      if (foldable) sec += '<span class="sr-count" data-n="' + r.items.length + '">' + r.items.length + ' 条改动 · 点击展开</span>';
+      sec += (k === 0 ? '<span class="sr-badge">最新</span>' : '') + '</div>';
       if (r.items.length) {
-        var buckets = { add: [], opt: [], fix: [] };
-        for (var m = 0; m < r.items.length; m++) buckets[classifyItem(r.items[m])].push(r.items[m]);
-        h += '<div class="sr-body"' + (foldable ? ' hidden' : '') + '>';
-        for (var g = 0; g < GROUPS.length; g++) {
-          var list = buckets[GROUPS[g].id];
-          if (!list.length) continue;
-          h += '<div class="sr-group"><span class="sr-tag sr-tag--' + GROUPS[g].id + '">' + GROUPS[g].label + '</span><ul class="sr-list">';
-          for (var n = 0; n < list.length; n++) h += '<li>' + emHtml(list[n]) + '</li>';
-          h += '</ul></div>';
+        var grouped = stageReportGroups(r.items);
+        sec += '<div class="sr-body"' + (foldable ? ' hidden' : '') + '>';
+        for (var g = 0; g < grouped.length; g++) {
+          var grp = grouped[g];
+          sec += '<div class="sr-group"><span class="sr-tag sr-tag--' + grp.id + '">' + grp.label + '</span><ul class="sr-list">';
+          for (var n = 0; n < grp.items.length; n++) sec += '<li>' + emHtml(grp.items[n]) + '</li>';
+          sec += '</ul></div>';
         }
-        h += '</div>';
+        sec += '</div>';
       }
-      h += '</section>';
+      sec += '</section>';
+      if (k === 0) latestHtml += sec;
+      else { historyHtml += sec; historyCount += 1; }
+    }
+    // 2026-11-26：更新报告默认只展开最新版；旧版本收进一个折叠区，
+    // 空舞台不再被十几个版本标题占满（需要时仍可展开查看）。
+    h += latestHtml;
+    if (historyCount) {
+      h += '<details class="sr-history"><summary>历史版本（' + historyCount + ' 个）</summary>'
+        + historyHtml + '</details>';
     }
 
     var box = document.createElement('div');
@@ -2129,7 +2741,8 @@
       host.classList.remove('has-report');
       if (stamp) { try { localStorage.setItem(REPORT_KEY, stamp); } catch (e) { /* ignore */ } }
     });
-  })();
+  }
+  renderStageReport();
 
   /* ══════════ 身份区同步 ══════════
      真机的连接状态由 01-boot.js 的 refreshStatus() 写进 #onebot-dot / #onebot-label，
@@ -2170,8 +2783,14 @@
     // 不再出现「未登录 / 已连接 OneBot」这种自相矛盾的两行。
     var nameText = name || (on ? '已连接' : '未登录');
     var elSub = $('#ident-sub');
-    var subHtml = '<span class="dot ' + (on ? 'dot-on' : 'dot-off') + '"></span>' +
-      (on ? '在线 · 已连接 OneBot' : '未连接 OneBot');
+    // 2026-11-19 修（第二轮 P2）：stale 变量原来声明后全程无引用 —— 后端失联时
+    // state.status.onebot.connected 仍停留在上次读到的 true，身份卡继续亮绿点写
+    // 「在线 · 已连接 OneBot」，与失联提示自相矛盾（正是 2192-2200 注释声称
+    // 已修的老 bug 重现）。现在 stale 优先：圆点转橙（dot-wait，与 01-boot 的
+    // 「等连接」同色）、副标题写「状态未知 · 后端失联」，名字保留旧值。
+    var shownOn = on && !stale;
+    var subHtml = '<span class="dot ' + (stale ? 'dot-wait' : (shownOn ? 'dot-on' : 'dot-off')) + '"></span>' +
+      (stale ? '状态未知 · 后端失联' : (shownOn ? '在线 · 已连接 OneBot' : '未连接 OneBot'));
 
     // 头像：优先用后端给的地址；没有就按 QQ 号走本地缓存端点（2026-11-05 起，
     // 与记忆 / 存档 / 会话页统一，不再每次重绘都直连 q1.qlogo.cn）；
@@ -2195,7 +2814,7 @@
       });
     }
     var url = String(ob.avatar || ob.avatarUrl || ob.face || '').trim();
-    if (!url && /^\d{5,12}$/.test(String(uin || ''))) url = '/api/avatar/' + uin + '?s=640';
+    if (!url && /^\d{5,12}$/.test(String(uin || ''))) url = withConsoleToken('/api/avatar/' + uin + '?s=640');
     var avatarUsable = /^(https?:|data:|\/)/.test(url);
 
     // 「开始对话」副标题：有会话就显示第一个会话名，否则提示还没会话。
@@ -2278,7 +2897,14 @@
       else b.removeAttribute('aria-current');
     });
     // 离开「会话」一级就别把全屏页留在屏幕上（用户点了别的页签 = 明确要去别处）
-    if (bigpage && !bigpage.hidden && g.key !== 'sessions') closeBigPage();
+    if (bigpage && !bigpage.hidden && g.key !== 'sessions') {
+      // ⚠️ 2026-11-20 修（P1）：15-chat-chrome 的 sync() 挂在全屏页的 hidden 上，
+      //    它会在微任务里用 bpPrevSub 把 tab "还原"回打开全屏页之前那页 ——
+      //    于是这里刚切到设置/连接，转头又被顶回会话页（用户看到"闪一下"）。
+      //    打一个短时标记，让 15 跳过这一次还原（见 15 的同名判断）。
+      try { window.__ccSuppressBpRestore = Date.now(); } catch (e2) { /* 忽略 */ }
+      closeBigPage();
+    }
 
     var isLaunch = name === 'sessions';
     sideLaunch && (sideLaunch.hidden = !isLaunch);

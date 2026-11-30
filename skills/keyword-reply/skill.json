@@ -1,7 +1,7 @@
 {
   "id": "keyword-reply",
   "name": "关键词自动回复",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "utility",
   "description": "命中关键词时自动发出预设回复。关键词与回复内容可在设置里自由增删，一行一条。",

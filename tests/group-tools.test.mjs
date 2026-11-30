@@ -28,7 +28,8 @@ function makeCtx({ kind = 'group', notices = [], sysMsgs = [], reactions = [], h
     onebot: {
       getGroupNotice: async () => notices,
       getGroupSystemMsg: async () => sysMsgs,
-      getMsgEmojiLikes: async () => reactions
+      getMsgEmojiLikes: async () => reactions,
+      getMsg: async () => ({ group_id: 100, message: [] })
     },
     sender: {
       sendForward: async (chatKey, nodes, opts) => { calls.forward.push({ chatKey, nodes, opts }); return { message_id: 'fw1' }; }

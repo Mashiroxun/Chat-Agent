@@ -35,7 +35,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR, ROOT, CONFIG_FILE, updateConfig } from './config.js';
+import { DATA_DIR, ROOT, CONFIG_FILE, updateConfig, getLastConfigPersist } from './config.js';
 
 /** 迁移状态文件（放在 DATA_DIR：它是"这台机器的本次安装"的状态，不是出厂内容）。 */
 export function upgradeStatePath(dataDir = DATA_DIR) {
@@ -224,6 +224,7 @@ export const UPGRADES = [
  * @param {Function}[opts.saveConfig] 改配置的方式：(mutator) => void。
  *                                    默认走 config.js 的 updateConfig（原子读-改-写 + 落盘）；
  *                                    测试可注入内存实现，避免碰真实 config.json。
+ *                                    默认实现会在**落盘失败时抛错** —— 见下方 P1 注释。
  * @returns {{ran:Array, skipped:string[], failed:Array, stateFile:string}}
  */
 export function runUpgrades({
@@ -232,7 +233,16 @@ export function runUpgrades({
   version = readAppVersion(appRoot),
   log = console.log,
   now = Date.now(),
-  saveConfig = (mutator) => { updateConfig(mutator); }
+  saveConfig = (mutator) => {
+    updateConfig(mutator);
+    // ⚠️ 2026-11-22 修（P1）：updateConfig 写盘失败时只改内存、不抛错，旧实现会把
+    //   state.applied[id] 写进账本 → 下次启动 skip → 迁移永远不再重试。这里把
+    //   "没写进磁盘"显式转成异常，让 runUpgrades 的 catch 分支不记 applied。
+    const persist = getLastConfigPersist();
+    if (persist && persist.ok === false) {
+      throw new Error(`配置未能写入磁盘：${persist.reason || '未知原因'}`);
+    }
+  }
 } = {}) {
   const stateFile = upgradeStatePath(dataDir);
   const state = readUpgradeState(stateFile);

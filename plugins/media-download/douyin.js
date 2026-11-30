@@ -146,7 +146,7 @@ async function getTtwid(cookieOverride) {
   if (ttwidMemory && withinWindow(ttwidMemory.at, TTWID_TTL_MS)) return ttwidMemory.value;
 
   const cached = readCookieCache();
-  if (cached && Date.now() - (Number(cached.at) || 0) < TTWID_TTL_MS) {
+  if (cached && withinWindow(Number(cached.at) || 0, TTWID_TTL_MS)) {
     ttwidMemory = { value: cached.value, at: Date.now() };
     return cached.value;
   }
@@ -183,7 +183,9 @@ async function getTtwid(cookieOverride) {
 
 // ── aweme id 解析 ─────────────────────────────────────────────────────────
 
-const ID_RE = /\d{10,25}/;
+// 2026-11-25 修（P3）：旧正则无锚点，`abc1234567890def` 这类带字母的文本
+// 只要含 10~25 位连续数字就通过，随后被塞进 aweme_id 发出无效请求、报错误导。
+const ID_RE = /^\d{10,25}$/;
 
 /** 从任意文本/URL 里提取 aweme id（长链、分享落地页） */
 export function extractAwemeId(text) {
@@ -413,22 +415,38 @@ async function downloadImagePost(detail, awemeId, { onebot, sender = null, kind,
   let result = null;
   try {
     let cursor = 0;   // 简单工作池：3 个 worker 共享任务游标（单线程 JS，游标自增安全）
+    // 2026-11-19 修（第七轮 P3）：原来 Promise.all 首个拒绝立刻返回，另外两个
+    // worker 继续下载写盘，finally 只清**当时快照** —— 之后写出的文件不进清理
+    // 名单，留在缓存目录等一小时后的清扫。现在：① aborted 标志（worker 在取任务
+    // 前与写盘前都检查），任何一张失败即通知其余收工；② Promise.all 改
+    // allSettled，等全部 worker 退出后再统一清理（firstError 保住原始错误语义）。
+    let aborted = false;
+    let firstError = null;
     const workers = Array.from({ length: Math.min(3, urls.length) }, async () => {
-      while (cursor < urls.length) {
+      while (!aborted && cursor < urls.length) {
         const i = cursor++;
-        const { buffer, contentType } = await safeFetchBinary(urls[i], maxBytes, {
-          timeoutMs: 120000,
-          headers: { 'User-Agent': DY_UA, 'Referer': 'https://www.douyin.com/' },
-        });
-        if (!buffer || buffer.length < 1024) throw new Error(`第 ${i + 1} 张图下载为空`);
-        const ext = imageMagicType(buffer);
-        if (!ext) throw new Error(`第 ${i + 1} 张图不是图片（CDN 返回 ${contentType || '未知类型'}）`);
-        const outPath = path.join(CACHE_DIR, `${baseName}_${i + 1}.${ext}`);
-        fs.writeFileSync(outPath, buffer);
-        files[i] = outPath;
+        try {
+          const { buffer, contentType } = await safeFetchBinary(urls[i], maxBytes, {
+            timeoutMs: 120000,
+            headers: { 'User-Agent': DY_UA, 'Referer': 'https://www.douyin.com/' },
+          });
+          if (aborted) return;
+          if (!buffer || buffer.length < 1024) throw new Error(`第 ${i + 1} 张图下载为空`);
+          const ext = imageMagicType(buffer);
+          if (!ext) throw new Error(`第 ${i + 1} 张图不是图片（CDN 返回 ${contentType || '未知类型'}）`);
+          const outPath = path.join(CACHE_DIR, `${baseName}_${i + 1}.${ext}`);
+          if (aborted) return;
+          fs.writeFileSync(outPath, buffer);
+          files[i] = outPath;
+        } catch (e) {
+          if (firstError === null) firstError = e;
+          aborted = true;
+          return;   // 本 worker 收工（不 rethrow：交给下方统一抛）
+        }
       }
     });
-    await Promise.all(workers);
+    await Promise.allSettled(workers);
+    if (firstError) throw firstError;
     const ordered = files.filter(Boolean);
 
     // 图文帖：一次发多条 image 段（一图一气泡会把 9 张图炸成 9 条消息）
@@ -439,9 +457,21 @@ async function downloadImagePost(detail, awemeId, { onebot, sender = null, kind,
 
     // 与视频同策略：keepFile=true 时保留供排查，否则 2 分钟后清
     if (resolveParam(params, 'keepFile', false) !== true) {
-      const doomed = [...ordered];
+      // 2026-11-19 修（第十三轮 P3）：与 bili.js 同款 mtime 门卫——outPath 固定，
+      //   同帖 2 分钟内被第二次请求时，第一次的定时器若无条件删会删掉第二次刚写好的文件。
+      //   记录各文件写入时的 mtime，删除前比对，被重写则跳过。
+      const armed = ordered.map((f) => {
+        try { return { f, mtime: fs.statSync(f).mtimeMs }; } catch { return { f, mtime: 0 }; }
+      });
       // L 级（2026-10-14）：unref（见上，清理定时器不该拖退出）
-      const dyCleanupTimer1 = setTimeout(() => { for (const f of doomed) { try { fs.unlinkSync(f); } catch { /* 两分钟后清理；文件已不在也算正常 */ } } }, 120000);
+      const dyCleanupTimer1 = setTimeout(() => {
+        for (const { f, mtime } of armed) {
+          try {
+            if (mtime && fs.statSync(f).mtimeMs !== mtime) continue;  // 被后续请求重写
+            fs.unlinkSync(f);
+          } catch { /* 两分钟后清理；文件已不在也算正常 */ }
+        }
+      }, 120000);
       dyCleanupTimer1.unref?.();
     }
   } finally {
@@ -511,10 +541,14 @@ export async function downloadAndSend(awemeId, { onebot, sender = null, kind, ch
     const outPath = path.join(CACHE_DIR, `${baseName}.mp4`);
 
     // ③ 下载（抖音直接给 MP4，无需 ffmpeg）——流式落盘，内存占用与视频大小无关
-    const { bytes, contentType } = await safeFetchToFile(playUrl, outPath, maxBytes, {
+    const res = await safeFetchToFile(playUrl, outPath, maxBytes, {
       timeoutMs: 240000,
       headers: { 'User-Agent': DY_UA, 'Referer': 'https://www.douyin.com/' },
     });
+    // 与 bili 同理：底层异常被吞成 {ok:false,error}，不检查就会拿 undefined 去比大小
+    // （undefined < 1024 为 false）→ 直接 readHead 已删的空文件 → 抛 ENOENT 误导用户。
+    if (!res.ok) throw new Error(res.error || '视频下载失败');
+    const { bytes, contentType } = res;
     if (bytes < 1024) {
       try { fs.unlinkSync(outPath); } catch { /* 空文件清理失败不掩盖"下载为空"这个真实错误 */ }
       throw new Error('下载到的视频为空');
@@ -533,7 +567,14 @@ export async function downloadAndSend(awemeId, { onebot, sender = null, kind, ch
 
     // ⑤ 清理（keepFile=true 时保留，供排查）
     if (resolveParam(params, 'keepFile', false) !== true) {
-      const dyCleanupTimer2 = setTimeout(() => { try { fs.unlinkSync(outPath); } catch { /* 两分钟后清理；文件已不在也算正常 */ } }, 120000);
+      // 2026-11-19 修（第十三轮 P3）：同 bili.js 的 mtime 门卫（同帖重复请求防误删）。
+      const armedAt = (() => { try { return fs.statSync(outPath).mtimeMs; } catch { return 0; } })();
+      const dyCleanupTimer2 = setTimeout(() => {
+        try {
+          if (armedAt && fs.statSync(outPath).mtimeMs !== armedAt) return;  // 已被重写
+          fs.unlinkSync(outPath);
+        } catch { /* 两分钟后清理；文件已不在也算正常 */ }
+      }, 120000);
       dyCleanupTimer2.unref?.();
     }
 

@@ -53,3 +53,25 @@ export function attachReasoning(entry, msg, fallback = '') {
   if (reasoning && reasoning.trim()) entry._reasoning = reasoning;
   return entry;
 }
+
+/** 会话存档里单条思考原文的上限（字符）。太长会把 sessions/*.json 撑爆。 */
+export const MAX_SESSION_REASONING = 20000;
+
+/**
+ * 生成会话存档用的思考文本（UI 展示）。
+ *
+ * 与 `_reasoning` 的职责分开：
+ *   · `_reasoning` 只服务协议回传（thinking-adapters 按方言落成 reasoning_content）；
+ *   · 会话存档写 `reasoning`，供「会话详情 → 推理过程」展示，不参与上游请求。
+ * 超长时截断并标注原长度，避免单条思考拖垮会话文件。
+ *
+ * @param {object} entry 已调用 attachReasoning 的 assistant 条目
+ * @param {number} max   上限字符数
+ * @returns {string}     空字符串表示没有可展示的思考
+ */
+export function sessionReasoning(entry, max = MAX_SESSION_REASONING) {
+  const raw = typeof entry?._reasoning === 'string' ? entry._reasoning : '';
+  if (!raw.trim()) return '';
+  if (raw.length <= max) return raw;
+  return `${raw.slice(0, max)}\n…（思考过长，已截断；原文 ${raw.length} 字）`;
+}

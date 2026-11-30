@@ -9,6 +9,8 @@
 .chat-item-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .chat-item.unread-row { background: color-mix(in srgb, var(--orange) 7.000000000000001%, transparent); }
 .unread-pill { background: var(--red); color: var(--on-accent); font-size: 11px; border-radius: 999px; padding: 1px 8px; box-shadow: var(--lift-sm), var(--paper-edge); }
+/* 2026-11-29：存档页撤回消息标记（低调灰，避免抢未读红徽标） */
+.recalled-pill { background: var(--hover); color: var(--fg-mute); font-size: 11px; border-radius: 999px; padding: 1px 8px; }
 .chat-item-sub { color: var(--muted); font-size: 12px; margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ═══ 存档列表去框（2026-10-17，用户反馈"截图里边的边框什么的给我去掉"）═══
@@ -55,6 +57,14 @@
 .member-table th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--layer-1); }
 
 .chat-toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+/* 2026-11-26：存档页消息很长时，工具栏跟着滚动走 —— 否则滚到历史中段
+   “标记已读 / 测试发送 / 选择删除”全部消失，只能滚回顶部再操作。
+   只在 #chat-detail 内生效，其它页面（设置/用量）的 .chat-toolbar 不受影响。 */
+#chat-detail > .chat-toolbar:not(.chat-del-bar) {
+  position: sticky; top: 0; z-index: 6;
+  background: var(--we-sticky-1, var(--bg));
+  padding: 6px 0;
+}
 .chat-del-bar { padding: 6px 10px; background: color-mix(in srgb, var(--red) 8%, transparent); border: 1px solid color-mix(in srgb, var(--red) 30%, transparent); border-radius: 6px; }
 tr.chat-del-selected td { background: color-mix(in srgb, var(--red) 10%, transparent); box-shadow: inset 2px 0 0 var(--red); }
 #test-send-text {
@@ -83,6 +93,20 @@ tr.chat-del-selected td { background: color-mix(in srgb, var(--red) 10%, transpa
 .archive-table .w.self { color: var(--accent); }
 .archive-table .unread td { background: color-mix(in srgb, var(--orange) 5%, transparent); }
 .archive-table .text { word-break: break-word; white-space: pre-wrap; }
+/* 2026-11-26：跨天日期分隔 + 底部“加载更早”按钮 */
+.archive-table tr.chat-day-sep td {
+  padding: 13px 10px 5px; border-bottom: 0; text-align: center;
+  color: var(--muted); font-size: 11px; font-family: var(--mono);
+  background: transparent;
+}
+.archive-table tr.chat-day-sep:first-child td { padding-top: 6px; }
+.archive-table tr[data-midrow]:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent);
+  outline-offset: -2px;
+}
+.list-more.can-load { cursor: pointer; color: var(--accent); }
+.list-more.can-load:hover { text-decoration: underline; }
+.list-more.can-load:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 55%, transparent); outline-offset: 2px; border-radius: 4px; }
 
 /* ── R89 阶梯入场（PCL2 右栏每卡 +25ms）──────────────────────────
    PCL2 的 MyPageRight 给每张卡片 animation-delay +25ms，整页元素像被
@@ -220,13 +244,17 @@ tr.chat-del-selected td { background: color-mix(in srgb, var(--red) 10%, transpa
 }
 /* 2026-10-23：侧栏常驻的「配置就绪」三枚小标（模型 / QQ / 白名单）。
    体检卡只在未就绪时出现在页头（r84 的约定：就绪后不打扰老用户）；
-   这三枚在**任何分区**都看得见，新人不至于"不知道还差什么、去哪填"。 */
-.rs-ready { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 5px; }
+   这三枚在**任何分区**都看得见，新人不至于"不知道还差什么、去哪填"。
+   2026-11-24：改强制单排。原先 flex-wrap:wrap 在 172px 窄侧栏里把第三枚
+   「白名单」挤到第二行（截图里 2+1 参差）；现收紧胶囊内间距并 nowrap，
+   三枚稳定同排，点击行为（data-rs-goto 跳分区）不变。 */
+.rs-ready { display: flex; gap: 2px; flex-wrap: nowrap; margin-top: 5px; }
 .rs-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 1px 4px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 1px 3px; border-radius: 999px;
   border: 1px solid var(--line); background: transparent;
-  color: var(--fg-mute); font-size: 11px; line-height: 1.55; cursor: pointer;
+  color: var(--fg-mute); font-size: 10.5px; line-height: 1.55; cursor: pointer;
+  white-space: nowrap;
 }
 .rs-chip:hover { border-color: var(--line-str); color: var(--fg); }
 .rs-chip .rs-dot { width: 4px; height: 4px; border-radius: 50%; background: var(--fg-mute); flex: none; }
@@ -964,6 +992,16 @@ tr.chat-del-selected td { background: color-mix(in srgb, var(--red) 10%, transpa
 }
 .pick-item:hover { background: var(--hover); box-shadow: var(--inset-edge); }
 .pick-item span:first-of-type { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 2026-11-28：白名单「选择群/选择好友」改成和添加会话同款的卡片行（头像 + 名称 + 群号/QQ）。
+   真正的勾选值仍是隐藏 checkbox，确定逻辑不变。 */
+.pick-modal { width: 560px; max-width: 94vw; }
+.pick-tools { display: flex; gap: 8px; margin: 0 0 6px; }
+.pick-card-list { padding: 2px 0; }
+.pick-card { position: relative; }
+.pick-card .pick-ck {
+  position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none;
+}
+.pick-card:focus-within { outline: 2px solid var(--accent); outline-offset: -2px; }
 .modal-foot { display: flex; gap: 10px; justify-content: flex-end; margin-top: 12px; }
 
 /* ── 页头「?」帮助钮 + 工具/能力清单弹窗（2026-10-27）─────────────────────
@@ -1572,7 +1610,9 @@ input.sw[data-pending] { cursor: progress; }
 .conn-pick-item {
   display: flex; align-items: center; gap: 8px;
   padding: 7px 10px; border-radius: 10px;
-  border: 1px solid var(--line); background: var(--panel-bg);
+  /* 2026-11-25 修（P3）：--panel-bg 全项目无定义、也无 fallback，background 会
+     在 computed-value 阶段失效（透明）。相邻同类卡片用的是 --layer-2，统一口径。 */
+  border: 1px solid var(--line); background: var(--layer-2);
   cursor: pointer; font-size: 12px;
 }
 .conn-pick-item:hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }

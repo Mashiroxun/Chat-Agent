@@ -20,7 +20,8 @@ import { isSkillEnabledInConfig, getSkillConfig } from './config.js';
 // 运行时熔断状态（tool-guard）：工具连续失败 ≥5 次会熔断该扩展的全部工具。
 // 以前只写 console.error，UI 完全看不到 —— "启用后到底跑没跑正常"是市场
 // 下载插件的黑盒盲区之一，把它并进 status() 让模块卡片直接显示"已熔断"。
-import { breakerStateOf } from '../tool-guard.js';
+import { breakerStateOf, resetBreakerFor } from '../tool-guard.js';
+import { finiteOr } from '../util.js';
 
 /** hook 默认超时：单个 Skill 卡死不能拖垮整轮对话。 */
 const DEFAULT_HOOK_TIMEOUT_MS = 5000;
@@ -61,31 +62,56 @@ function isSubsequence(needle, hay) {
   return i === n;
 }
 
-/** 返回违规描述；null = 通过（无变化，或只是插入/追加新内容）。 */
+/** 返回违规描述；null = 通过（无变化，或只是插入/追加新内容）。
+ *  2026-11-19 修（第八轮 P3）：整条 splice 删除 / 改 role 原来不设防 ——
+ *  messages[1] 不存在或不再是 user 时，字段比对整体跳过（返回 null），还原也
+ *  失效（restoreStablePrefix 同样依赖 role 判断）。现在按"快照内容还找不找得到"
+ *  判定：合法的中部插入会让槽位右移（允许，窗口内仍能找到快照）；删除或改写
+ *  已有字节则窗口内再也找不到快照（拦截）。 */
 function stablePrefixViolation(snap, messages) {
   if (!snap || !Array.isArray(messages)) return null;
   try {
-    const sys = messages[0]?.role === 'system' ? String(messages[0].content ?? '') : null;
-    if (snap.sys !== null && sys !== snap.sys) {
-      return '改写了系统提示（messages[0]）';
+    const window = messages.slice(0, 64);
+    if (snap.sys !== null) {
+      const ok = window.some((m) => m?.role === 'system' && String(m.content ?? '') === snap.sys);
+      if (!ok) return '删除或改写了系统提示（messages[0] 快照全文已不在前缀窗口）';
     }
-    const firstUser = messages[1]?.role === 'user' ? String(messages[1].content ?? '') : null;
-    if (snap.firstUser !== null && firstUser !== null
-      && !(firstUser.includes(snap.firstUser) || isSubsequence(snap.firstUser, firstUser))) {
-      return '改写或删除了首条 user 消息的已有内容';
+    if (snap.firstUser !== null) {
+      const ok = window.some((m) => {
+        if (m?.role !== 'user') return false;
+        const c = String(m.content ?? '');
+        return c.includes(snap.firstUser) || isSubsequence(snap.firstUser, c);
+      });
+      if (!ok) return '删除或改写了首条 user 消息（快照内容已不在前缀窗口）';
     }
   } catch { return null; }
   return null;
 }
 
 /** 把稳定区还原到快照（撤销违规钩子对本轮已有字节的改写）。
- *  只动 messages[0]/[1].content，不碰钩子追加的新消息 —— 那些是合法形态，
- *  保留它们不会击穿缓存稳定区，也避免误伤同一轮里其它钩子的合法注入。 */
+ *  只动被判违规的槽位的 content；钩子追加/插入的新消息是合法形态，保留它们。
+ *  2026-11-19 修：槽位被 splice 掉时按快照内容重建插回原位（结构级兜底），
+ *  不再因为"槽位没了"而整段还原失效。 */
 function restoreStablePrefix(snap, messages) {
   if (!snap || !Array.isArray(messages)) return;
   try {
-    if (snap.sys !== null && messages[0]?.role === 'system') messages[0].content = snap.sys;
-    if (snap.firstUser !== null && messages[1]?.role === 'user') messages[1].content = snap.firstUser;
+    if (snap.sys !== null) {
+      let i = messages.findIndex((m) => m?.role === 'system');
+      if (i < 0) { messages.unshift({ role: 'system', content: snap.sys }); i = 0; }
+      messages[i].content = snap.sys;
+    }
+    if (snap.firstUser !== null) {
+      let i = messages.findIndex((m) => {
+        if (m?.role !== 'user') return false;
+        const c = String(m.content ?? '');
+        return c.includes(snap.firstUser) || isSubsequence(snap.firstUser, c);
+      });
+      if (i < 0) {
+        messages.splice(1, 0, { role: 'user', content: snap.firstUser });
+        i = 1;
+      }
+      messages[i].content = snap.firstUser;
+    }
   } catch { /* ignore */ }
 }
 
@@ -112,6 +138,69 @@ export const MULTI_PROVIDER_CAPABILITIES = new Set([
   'tool.guard',
   'media.download'
 ]);
+
+// ── 嵌套密文字段脱敏（2026-11-18 修，P1-10）────────────────────────────
+// configSchema 的 secret:true 只覆盖**顶层**字段。像 account-pool 那种
+// `accounts: [{ id, key, ... }]`（type:'internal'，由插件自带面板渲染）里的真实
+// API Key 不在顶层，于是 GET /api/skills 原来会把它们原样返回 —— 而 /api/api-key
+// 那种"明文密钥专用闸"是刻意挡住的，换个 URL 就能拿到，闸门等于没有。
+// 读侧：递归把命中字段名且值是字符串的条目打码。
+// 写侧：preserveMaskedSecrets 把 '******' 还原成旧值（按 id 对齐数组项）。
+const NESTED_SECRET_FIELD_RE = /^(api_?key|key|token|access_?token|refresh_?token|secret|password|passwd|cookie|authorization)$/i;
+
+export function redactNestedSecrets(value) {
+  if (Array.isArray(value)) return value.map(redactNestedSecrets);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = (typeof v === 'string' && NESTED_SECRET_FIELD_RE.test(k))
+        ? (v.trim() ? '******' : '')
+        : redactNestedSecrets(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * 写回设置时把脱敏占位符还原成旧值。
+ * @param {*} next 前端提交的新值
+ * @param {*} prev 服务端当前的旧值
+ */
+export function preserveMaskedSecrets(next, prev) {
+  if (next === '******') return prev;
+  if (Array.isArray(next)) {
+    const prevArr = Array.isArray(prev) ? prev : [];
+    // 2026-11-19 修（第八轮 P3）：无 id 数组项原来恒按索引对齐 —— 重排/删项后
+    // '******' 占位会串位还原成**别的条目**的旧密文（密钥写串）。现在：长度一致
+    // （纯编辑）才允许索引对齐；长度不一致（增删/重排）且存在无 id 的掩码占位时，
+    // 放弃本数组的还原、整体沿用旧值 —— 宁可让这次编辑不生效，也不把密文写串。
+    const lenSame = next.length === prevArr.length;
+    if (!lenSame) {
+      const hasMaskedNoId = next.some((item) => item && typeof item === 'object'
+        && item.id == null && JSON.stringify(item).includes('"******"'));
+      if (hasMaskedNoId) {
+        // 2026-11-19 复核补充：丢弃整份编辑必须有迹可循 —— 否则用户改了设置却
+        // "没生效"，连一条日志都没有。
+        console.warn('[skills] 本次数组设置被丢弃：数组长度变化且含无 id 的掩码占位'
+          + '（无法安全还原密钥，按索引对齐会把密钥写串）。请给数组项带上稳定 id 后再编辑。');
+        return prevArr;
+      }
+    }
+    return next.map((item, i) => {
+      const match = (item && typeof item === 'object' && item.id != null)
+        ? (prevArr.find((p) => p && p.id != null && String(p.id) === String(item.id)) || prevArr[i])
+        : prevArr[i];
+      return preserveMaskedSecrets(item, match);
+    });
+  }
+  if (next && typeof next === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(next)) out[k] = preserveMaskedSecrets(v, prev?.[k]);
+    return out;
+  }
+  return next;
+}
 
 export class SkillManager {
   constructor({ log = () => {} } = {}) {
@@ -205,11 +294,16 @@ export class SkillManager {
         try { prev.dispose(); } catch (error) { this.#warn(id, 'dispose 失败', error); }
       }
     }
-    // 覆盖注册时先清掉旧能力，避免旧实现的能力残留
-    this.capabilities.removeOwner(id);
+    // 覆盖注册时先清掉旧能力，避免旧实现的能力残留；keepOrder 保持同能力
+    // 的提供者顺序稳定（BUGUNT-V3 BUG-2：否则热重载会把第一提供者换成别人）
+    this.capabilities.removeOwner(id, { keepOrder: true });
 
     const r = this.registry.register(skill);
     if (!r.ok) return { ok: false, id, error: r.error };
+    // 2026-11-19 修（第八轮 P3-7）：覆盖注册成功即清旧错误文案。errors 的键是 id，
+    // 旧实例的"上次出错"会一直挂到新实例的卡片上 —— plugin-loader 路径手动补过
+    // errors.delete，但 harness/registerHarness 等直接 register 的调用方没有。
+    if (r.replaced) this.errors.delete(id);
 
     // 注册能力提供者
     for (const [cap, fn] of Object.entries(skill.providers || {})) {
@@ -307,7 +401,12 @@ export class SkillManager {
 
     // 依赖能力：必须存在**已启用且可用**的提供者
     for (const cap of skill.manifest.requires || []) {
-      const providers = this.capabilities.providersOf(cap);
+      // 2026-11-27 BUGHUNT-V3 BUG-1：providersOf 会返回"声明了但没实现"的
+      // null 占位（给 explainCapability 用的），消费侧必须自己过滤。此前只判
+      // providers.length，占位也算"依赖已满足"，技能被误判 active、UI 显示
+      // "生效中"但能力根本调不到。与 getCapabilityProviders 同口径过滤。
+      const providers = this.capabilities.providersOf(cap)
+        .filter((p) => p.provider !== null && p.provider !== undefined);
       if (!providers.length) {
         return {
           ok: false,
@@ -318,7 +417,13 @@ export class SkillManager {
       }
       const usable = providers.some((p) => {
         if (p.ownerId === id) return false;   // 自己提供的不算（已从 requires 过滤，防御）
-        return this.isActive(p.ownerId, context, visited).active;
+        // 2026-11-25 修（P1）：visited 的语义是"当前递归链上正在检查的节点"（防环），
+        // 不是"已判定可用的节点"。旧实现把 visited 直接传下去，某个 provider 检查
+        // 失败后仍留在集合里 —— 后续另一个 requires 若只由它提供，第 397 行的
+        // `if (visited.has(id)) return ok:true` 会短路误判为可用。每个候选 provider
+        // 用独立的 visited 副本，失败结果不污染其它依赖的判定；环检测（本节点已在
+        // 链上）仍由副本中继承的 id 保证。
+        return this.isActive(p.ownerId, context, new Set(visited)).active;
       });
       if (!usable) {
         return {
@@ -334,6 +439,12 @@ export class SkillManager {
     if (typeof skill.available === 'function') {
       try {
         const r = skill.available(context);
+        // 2026-11-27 BUGHUNT-V3 BUG-5：能力系统契约是同步的。async available()
+        // 返回 Promise 时，下面两个判断都不成立 → 被误判为可用，可用性闸形同虚设。
+        // 与 prompt.js 已有的同类守卫同口径：thenable 一律判不可用。
+        if (r && typeof r.then === 'function') {
+          return { ok: false, code: SKILL_ERROR.UNAVAILABLE, reason: 'available() 必须同步返回，不能用 async' };
+        }
         if (r === false) {
           return { ok: false, code: SKILL_ERROR.UNAVAILABLE, reason: skill.availableReason || '依赖不满足' };
         }
@@ -380,7 +491,9 @@ export class SkillManager {
     const m = skill.manifest;
     const enabled = this.isEnabled(id);
     const a = this.isActive(id, context);
-    const missing = (m.requires || []).filter((cap) => !this.capabilities.has(cap));
+    // BUG-1 同口径：占位 provider 不算"能力存在"，否则 UI 显示依赖已满足。
+    const missing = (m.requires || []).filter((cap) =>
+      !this.capabilities.providersOf(cap).some((p) => p.provider !== null && p.provider !== undefined));
     return {
       id: m.id,
       name: m.name,
@@ -455,6 +568,9 @@ export class SkillManager {
   activate(id, context = {}) {
     const skill = this.registry.get(id);
     if (!skill) throw new SkillError(SKILL_ERROR.NOT_FOUND, `Skill 不存在：${id}`);
+    // 2026-11-27 BUGHUNT-Y1 BUG-1：热重载/停用再启用是"修复后再试"的自然信号，
+    // 必须清掉旧版本的熔断状态，否则修好的插件最长仍被停 5 分钟、且没有自救入口。
+    resetBreakerFor(id);
     this.#safeCall(skill, 'activate', context);
     return true;
   }
@@ -474,6 +590,7 @@ export class SkillManager {
   }
 
   // ── 能力 ────────────────────────────────────────────────────────────────
+
   /**
    * 技能的对外设置视图（给 UI 渲染表单用）。
    *
@@ -489,7 +606,7 @@ export class SkillManager {
     const schema = skill.manifest.configSchema || {};
     const out = {};
     for (const [k, v] of Object.entries(values)) {
-      out[k] = schema[k]?.secret ? (String(v ?? '').trim() ? '******' : '') : v;
+      out[k] = schema[k]?.secret ? (String(v ?? '').trim() ? '******' : '') : redactNestedSecrets(v);
     }
     return out;
   }
@@ -561,15 +678,21 @@ export class SkillManager {
   async runHook(name, context = {}) {
     const results = [];
     const guardActive = name === 'before-llm-messages' && Array.isArray(context?.messages);
-    for (const skill of this.registry.list()) {
+    for (const staleSkill of this.registry.list()) {
+      const id = staleSkill.manifest.id;
+      // 2026-11-19 修（第八轮 P3）：先查当前注册表的活跃态，再取**当前实例**的
+      // 钩子函数。原来从迭代快照（旧条目）取 fn、isActive 查新条目 —— await
+      // 期间热重载交织时，已 dispose 的旧实例会多跑一次钩子（fn 与 active
+      // 两侧各看各的）。isActive 与 registry.get 都查当前表，两侧一致。
+      const st = this.isActive(id, context);
+      if (!st.active) continue;
+      const skill = this.registry.get(id) || staleSkill;
       const fn = skill.hooks?.[name];
       if (typeof fn !== 'function') continue;
-      const st = this.isActive(skill.manifest.id, context);
-      if (!st.active) continue;
       // 每个钩子前单独取快照：只撤销**本钩子**的违规改写，保留此前钩子的合法注入。
       const before = guardActive ? stablePrefixSnapshot(context.messages) : null;
       try {
-        const out = await this.#withTimeout(fn(context, { skillId: skill.manifest.id }), skill.manifest.id);
+        const out = await this.#withTimeout(fn(context, { skillId: id }), id);
         if (before) {
           const v = stablePrefixViolation(before, context.messages);
           if (v) {
@@ -577,13 +700,31 @@ export class SkillManager {
             const reason = `钩子${v}：改写/删除了前缀缓存稳定区，已拒绝其注入并停用该 Skill`
               + `（合法注入应追加到消息末尾，不要改写开头）`;
             skill.loadError = reason;   // 立即失效：isLoaded=false / isActive=false
-            this.#warn(skill.manifest.id, reason, null);
+            this.#warn(id, reason, null);
             continue;                   // 不采纳该钩子的返回值
           }
         }
-        if (out !== undefined) results.push({ skillId: skill.manifest.id, value: out });
+        if (out !== undefined) results.push({ skillId: id, value: out });
       } catch (error) {
-        this.#warn(skill.manifest.id, `hook ${name} 失败`, error);
+        this.#warn(id, `hook ${name} 失败`, error);
+        // 2026-11-19 修（第八轮 P3）：超时/抛错的钩子，僵尸 promise 仍可能在
+        // 之后才完成对 messages 的改写 —— 上面的比对在 await 返回时就已经结束，
+        // 延迟改写落在请求前无人检查。给 guard 场景补一个延迟复核：超时窗口
+        // 过后重验稳定区，被改了就还原并停用（僵尸不可取消，只能事后撤销）。
+        if (before) {
+          const delay = (Number.isFinite(this.hookTimeoutMs) && this.hookTimeoutMs > 0)
+            ? this.hookTimeoutMs + 1000 : 6000;
+          setTimeout(() => {
+            try {
+              const v = stablePrefixViolation(before, context.messages);
+              if (v) {
+                restoreStablePrefix(before, context.messages);
+                skill.loadError = `钩子${v}（超时后延迟复核检出）：已还原其改写并停用该 Skill`;
+                this.#warn(id, skill.loadError, null);
+              }
+            } catch { /* ignore */ }
+          }, delay).unref?.();
+        }
       }
     }
     return results;
@@ -608,12 +749,12 @@ export class SkillManager {
             if (!s?.content) continue;
             // priority 的显式 0 是合法值（排最末，缓存热区用）——不能用 `|| 40` 兜底，
             // 否则 0 被 falsy 吞掉变回 40，"排到最末"的意图静默失效。
-            const p = Number(s.priority);
+            const p = finiteOr(s?.priority, 40);
             out.push({
               id: String(s.id || `${skill.manifest.id}-dynamic`),
               title: String(s.title || ''),
               content: String(s.content),
-              priority: Math.min(99, Number.isFinite(p) ? p : 40),
+              priority: Math.min(99, p),
               // ⚠️ volatile 必须显式透传（2026-10-23）：本分支是**逐字段重建**对象，
               //    不写在这里的字段会被静默丢掉。插件即使返回 `volatile: true`，
               //    到了 buildSystemPrompt 也会变回普通段、继续留在系统提示里，
@@ -701,7 +842,15 @@ export class SkillManager {
   #safeCall(skill, method, arg) {
     const fn = skill?.[method];
     if (typeof fn !== 'function') return;
-    try { fn(arg); } catch (error) { this.#warn(skill.manifest.id, `${method} 失败`, error); }
+    try {
+      const r = fn(arg);
+      // 2026-11-27 BUGHUNT-Y1 BUG-3：async 的 activate/deactivate 返回的
+      // rejected Promise 此前无人处理 → unhandledRejection，而调用方同步拿到
+      // true 误报"已生效"。接住它并记同一个错误通道。
+      if (r && typeof r.then === 'function') {
+        Promise.resolve(r).catch((error) => this.#warn(skill.manifest.id, `${method} 失败`, error));
+      }
+    } catch (error) { this.#warn(skill.manifest.id, `${method} 失败`, error); }
   }
 
   #withTimeout(promise, id) {

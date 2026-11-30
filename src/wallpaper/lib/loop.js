@@ -24,13 +24,18 @@ export async function makeSeamless(input, output, fadeSec, ffmpegPath, options =
   if (!ffmpeg) throw new LoopError('ffmpeg 不可用');
 
   const fullDuration = await probeDuration(input, ffmpeg);
-  if (!Number.isFinite(fullDuration) || fullDuration <= fadeSec + 1) {
+  // 2026-11-25 修（P3）：真正要保的是 mainLen = duration - 2*fadeSec > 0，
+  // 旧守卫 `duration <= fadeSec + 1` 在 fadeSec>1 时会放过 duration<=2*fadeSec
+  // 的区间（如 fade=2,duration=3.5 → mainLen=-0.5），ffmpeg 收到非法负时长。
+  // 守卫收紧为 duration > 2*fadeSec，与原条件取更严者。
+  const minDuration = Math.max(fadeSec + 1, 2 * fadeSec);
+  if (!Number.isFinite(fullDuration) || fullDuration <= minDuration) {
     throw new LoopError(`输入太短，做不了 ${fadeSec}s 交叉淡化（时长 ${fullDuration}s）`);
   }
   // 长视频先截中段再循环：整段处理会让缓存膨胀到分钟级
   const duration = Math.min(fullDuration, options.seconds ?? fullDuration);
   const startAt = Math.min(options.startAt ?? 0, fullDuration - duration);
-  if (duration <= fadeSec + 1) {
+  if (duration <= minDuration) {
     throw new LoopError(`截段太短，做不了 ${fadeSec}s 交叉淡化（时长 ${duration}s）`);
   }
 
@@ -92,12 +97,17 @@ export async function probeDuration(file, ffmpegPath) {
   const ffprobe = ffmpegPath.replace(/ffmpeg(\.exe)?$/i, 'ffprobe$1');
   try {
     const { stdout } = await exec(ffprobe, ['-v', 'error', '-show_entries', 'format=duration', '-of', 'csv=p=0', file], { timeout: 30_000 });
-    return Number(stdout.trim());
-  } catch {
+    const n = Number(stdout.trim());
+    // 2026-11-25 修（P2）：ffprobe 对 MKV/WebM 常返回 "N/A" —— Number 得 NaN，
+    // 旧实现直接返回，注释承诺的 ffmpeg -i 兜底永远走不到（try 没抛异常）。
+    // 只有拿到有效正数才算成功，否则继续走下面的兜底路径。
+    if (Number.isFinite(n) && n > 0) return n;
+  } catch { /* 落到 ffmpeg 兜底 */ }
+  try {
     const { stderr } = await exec(ffmpegPath, ['-hide_banner', '-i', file, '-f', 'null', '-'], { timeout: 30_000, maxBuffer: 4 * 1024 * 1024 });
     const m = /Duration: (\d+):(\d+):([\d.]+)/.exec(stderr);
     return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : Number.NaN;
-  }
+  } catch { return Number.NaN; }
 }
 
 /** 抓一帧代表性画面当 poster（跳过开头 1s：交叉淡化最暗的时刻）。 */

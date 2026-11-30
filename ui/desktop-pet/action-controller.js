@@ -1,3 +1,6 @@
+// 2026-11-27：时钟回拨安全的窗口判据（内联版，等价于 src/elapsed.js 的 withinWindow）。
+// 时间戳在未来 = 不可信 = 不在窗口内（宁可多执行一次，也不要静默卡死）。
+const __within = (at, ms, t) => { const d = (t === undefined ? Date.now() : t) - Number(at); return Number.isFinite(d) && d >= 0 && d < ms; };
 // The scheduler owns timing and priority; character-specific poses/effects stay
 // in the renderer callbacks and the optional model profile.
 export function createPetActionController({ play, playExpression = null, setPosture: applyPosture = null, isPlaying = () => false, now = Date.now, random = Math.random, setTimer = setTimeout, clearTimer = clearTimeout }) {
@@ -34,7 +37,7 @@ export function createPetActionController({ play, playExpression = null, setPost
   function mapped(name, pool = null) { return enabled(pool).find((motion) => motion.id === config.stateMap?.[name]); }
   function manualAllowed() {
     if (!visible) return reject('桌宠已隐藏，显示后才能预览');
-    const remaining = cooldown() - (now() - lastClick);
+    const remaining = cooldown() - Math.max(0, now() - lastClick);   // 2026-11-27：钳制回拨负值
     if (remaining > 0) return reject('点击互动冷却中，请等待 ' + (remaining / 1000).toFixed(1) + ' 秒再预览');
     if (pending !== null) return reject('动作仍在加载，请稍后重试');
     return true;
@@ -83,7 +86,7 @@ export function createPetActionController({ play, playExpression = null, setPost
   function run(motion, nextPriority, { force = false, replaceEqual = false, trigger = 'idle' } = {}) {
     if (!motion) return Promise.resolve(reject('当前姿态没有可用动作，请检查禁用、权重和姿态设置'));
     const time = now();
-    if (!force && time - (lastAt.get(motion.id) ?? -Infinity) < 1000) return Promise.resolve(reject('这个动作刚刚播放过，请稍后重试'));
+    if (!force && __within(lastAt.get(motion.id) ?? -Infinity, 1000, time)) return Promise.resolve(reject('这个动作刚刚播放过，请稍后重试'));
     return perform((sdkPriority) => play(motion, sdkPriority, { trigger }), nextPriority, { force, replaceEqual, onStarted: () => { lastPlayed = motion.id; lastAt.set(motion.id, time); } });
   }
   function playState(value, { replaceEqual = false, skipCurrent = false } = {}) {
@@ -154,7 +157,7 @@ export function createPetActionController({ play, playExpression = null, setPost
     },
     async click() {
       if (!visible) return reject('桌宠已隐藏，无法互动');
-      if (now() - lastClick < cooldown()) return reject('点击互动正在冷却，请稍后重试');
+      if (__within(lastClick, cooldown(), now())) return reject('点击互动正在冷却，请稍后重试');
       const motion = mapped('click', profile.clickMotions) || choose(enabled(profile.clickMotions));
       if (!motion) return reject('当前姿态没有可用的点击动作');
       if (pending !== null) return reject('动作仍在加载，请稍后重试');

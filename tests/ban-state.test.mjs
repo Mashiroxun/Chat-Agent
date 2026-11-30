@@ -19,7 +19,7 @@ const {
 } = plugin;
 
 const BAN = providers['chat.ban-state'];
-const KEY = 'group:918273645';
+const KEY = 'group:100000001';
 
 /** 每个用例前后清空状态 + 退订监听，避免互相污染。 */
 function clean() {

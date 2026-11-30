@@ -228,7 +228,13 @@ function parseInlineIgnores(src) {
     if (!m) continue;
     // 该行里 `scan-ignore-next-line` 之前的部分（去掉注释符后）若还有代码，
     // 说明是"行尾注释" → 豁免**本行**；否则是独占一行的注释 → 豁免**下一行**。
-    const before = l.slice(0, m.index).replace(/\/\/.*$/, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+    // 2026-11-18 修（P2）：JSDoc / 块注释续行（` * scan-ignore-next-line`）前面只有一个
+    // `*`，原来被判成"有代码"→ 豁免了本行而不是下一行，JSDoc 风格全部失效。
+    const before = l.slice(0, m.index)
+      .replace(/\/\/.*$/, '')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/^[\s*/!]+/, '')
+      .trim();
     const target = before ? i + 1 : i + 2;
     const ids = (m[1] || '').split(',').map((s) => s.trim()).filter(Boolean);
     const prev = out.get(target);
@@ -360,7 +366,10 @@ rule({
     // 文件级前置判断：没引入 child_process 就不可能调用它。
     // ⚠️ 必须查**原文** src —— import 说明里的 'child_process' 是字符串字面量，
     //    在 clean 里已被抹成空白（曾经的 bug：前置判断永远为假 → 整条规则失效）。
-    if (!/child_process/.test(src)) return hits;
+    // 2026-11-18 修（P2）：但"原文里出现这个词"太宽 —— 注释里写一句
+    //   `// 不用 child_process` 就会开启规则，随后把自定义的 exec(...) 误报成 shell 执行。
+    //   改成只认真正的 import / require 形态。
+    if (!/(?:from\s*|require\s*\(\s*|import\s*\(\s*|import\s+)['"](?:node:)?child_process['"]/.test(src)) return hits;
     // require('child_process').exec / import { exec } / exec( 直接调用
     // 用 (?<![.\w]) 排除 `.exec(`（正则实例方法）与 `obj.exec(` 这类成员调用
     const re = /(?<![.\w])(execSync|exec)\s*\(/g;
@@ -521,10 +530,13 @@ rule({
       if (hasCatch) continue;
 
       // ── 该 .then 所在的"整行"若含 await / return，交给调用方，不算
+      // 2026-11-18 修：用**净化后**的行文本判断 —— 原来用原文，注释/字符串里出现
+      // "return" 就会漏报（`.then(f) // return value`）。
       const lineNo = clean.slice(0, m.index).split('\n').length;   // 1-based
+      const cleanLine = (clean.split('\n')[lineNo - 1] || '');
       const lineTxt = srcLines[lineNo - 1] || '';
-      if (/\bawait\s/.test(lineTxt)) continue;
-      if (/\breturn\b/.test(lineTxt)) continue;
+      if (/\bawait\s/.test(cleanLine)) continue;
+      if (/\breturn\b/.test(cleanLine)) continue;
 
       hits.push({ index: m.index, detail: lineTxt.trim().slice(0, 160) });
     }
@@ -564,7 +576,8 @@ rule({
   hint: '会跳过 finally 与未落盘写入。确认这里是真正的终止点、且数据已保存。',
   scan(clean, src) {
     const hits = [];
-    const re = /process\s*\.\s*exit\s*\(/g;
+    // 2026-11-18 修（P2）：gate.js 的同源表把 process.abort 也算作粗暴退出，这里补齐。
+    const re = /process\s*\.\s*(?:exit|abort)\s*\(/g;
     let m;
     while ((m = re.exec(clean))) hits.push({ index: m.index, detail: lineText(src, m.index) });
     return hits;

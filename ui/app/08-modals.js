@@ -273,6 +273,9 @@ function installModalFocusTrap() {
 // ── 模型选择/添加/删除 模态框 ──
 function closeModelModal(overlay) {
   if (!overlay) return;
+  // 2026-11-25 修（P2）：保存/上传期间的"暂不允许关闭"闸。调用方在破坏性
+  //   请求在途时置 __blockClose=true，避免弹窗关了、错误提示再也看不到。
+  if (overlay.__blockClose === true) return;
   // 幂等守卫（2026-11-16 修 P2）：同一张弹窗可能被多条路径重复关闭 ——
   //   底层编辑弹窗点 × → requestClose → closeModelModal，它派发的 qa-close
   //   又会触发 09-dialogs.js qaConfirm 的 done() → 再调一次 closeModelModal。
@@ -281,6 +284,9 @@ function closeModelModal(overlay) {
   //   可复用重开的弹窗在 modelModalShell 打开时把标记重置（见 _closingDone 赋值处）。
   if (overlay._closingDone) return;
   overlay._closingDone = true;
+  // 2026-11-25：给上传/长请求一个统一的取消钩子（AbortController 等）。
+  //   必须在 _closingDone 之后调用，钩子里能读到"已经关了"。
+  try { overlay.__onClose?.(); } catch { /* 钩子失败不影响关闭 */ }
   // R73：所有关闭路径（点遮罩 / 右上角 × / Esc / 自己的按钮）都在这里汇合 ——
   //   统一派发 qa-close，让 09-dialogs.js 的 Promise 型对话框知道"我被关掉了"。
   //   此前 Esc / × / 点遮罩三条路径只移除 DOM、不通知调用方 ——
@@ -425,7 +431,11 @@ function modelModalShell({ head, body, foot = '', danger = false, closeOnBackdro
       if (e.isTrusted) __userEdited = true;
     }, { capture: true, passive: true });
   }
-  const __isDirty = () => (typeof overlay.__dirtyGuard === 'function') ? overlay.__dirtyGuard() : __userEdited;
+  // 2026-11-25（bug #22）：兜底再认 overlay.__userEdited —— 供程序化改值却无法
+  // 产生 isTrusted 事件的路径（如人设弹窗拖入 .txt 读文件）显式打脏标记。
+  const __isDirty = () => (typeof overlay.__dirtyGuard === 'function')
+    ? overlay.__dirtyGuard()
+    : (__userEdited || overlay.__userEdited === true);
   const requestClose = async (force = false) => {
     if (__closing || !overlay.isConnected) return false;
     // 确认框的开合会把焦点带走：点遮罩触发时 activeElement 已是 body（遮罩不可
@@ -452,6 +462,15 @@ function modelModalShell({ head, body, foot = '', danger = false, closeOnBackdro
         return false;   // 用户选「继续编辑」→ 未关闭，调用方（如跳转模型管理）据此放弃后续动作
       }
     }
+    // 2026-11-25 修（P2）：保存/上传在途时 __blockClose=true 会挡住关闭。
+    // 旧实现先置 __closing=true 再调 closeModelModal，被挡住后弹窗没关、但
+    // __closing 已置真 —— 之后点 × / Esc 全被开头那道 `if (__closing) return`
+    // 拒绝，弹窗永久关不掉。这里被挡时不置 __closing，改记 __closeRequested，
+    // 由保存流程在收尾时兑现（见 10-feedback.js）。
+    if (overlay.__blockClose === true) {
+      overlay.__closeRequested = true;
+      return false;
+    }
     __closing = true;
     closeModelModal(overlay);
     return true;        // 已关闭
@@ -472,6 +491,10 @@ function modelModalShell({ head, body, foot = '', danger = false, closeOnBackdro
   const prevFocus = document.activeElement;
   const onKey = (e) => {
     if (e.key === 'Escape') {
+      // ⚠️ 2026-11-20 复审（P1）：自绘下拉在 00-core 的捕获监听里已经消费了
+      //    这次 Esc（preventDefault）。这里必须让路，否则展开着下拉时按 Esc
+      //    会先关掉整个弹窗（还弹未保存确认），用户只是想把下拉收起来。
+      if (e.defaultPrevented) return;
       // ⚠️ 必须在**捕获阶段**（见下方 addEventListener 第三参 true）拦下 Esc。
       //    （2026-10-10 r86 修 P0）此前挂冒泡阶段 → 与 14-chrome.js:727 的
       //    document 级 keydown（启动时注册，**先注册先执行**）打架：
@@ -488,8 +511,11 @@ function modelModalShell({ head, body, foot = '', danger = false, closeOnBackdro
   // 只让"最上层"的弹窗响应 Esc：弹窗可以叠（模型选择 → 添加模型）
   overlay._onKey = onKey;
   overlay._prevFocus = prevFocus;
+  // 2026-11-25（bug #24）：与 __topModalOverlay / __overlayAlive 同口径排除 .closing ——
+  // 关上层后淡出的 400ms 内它仍留在 DOM 里，旧写法取"最后一个"会一直算它最上层，
+  // 导致下层弹窗的 Esc 完全无响应。只过滤 .closing，不改判活口径（getClientRects）。
   const isTopmost = () => {
-    const all = $$('.model-modal-overlay');
+    const all = $$('.model-modal-overlay:not(.closing)');
     return all[all.length - 1] === overlay;
   };
   const keyHandler = (e) => { if (isTopmost()) onKey(e); };
@@ -628,7 +654,7 @@ function openToolBreakdown() {
         </div>
         ${items.map((it) => `
           <div class="tb-row">
-            <span class="tb-icon">${it.icon}</span>
+            <span class="tb-icon">${esc(it.icon)}</span>
             <span class="tb-name">${esc(it.name)}</span>
             <span class="tb-code" title="${esc(it.key)}">${esc(it.key)}</span>
             <span class="tb-bar"><i style="width:${(it.n / max * 100).toFixed(1)}%"></i></span>
@@ -890,6 +916,10 @@ function openPersonaCreateModal(target = {}) {
       // 程序化赋值不触发事件——这里不需要自动保存（弹窗还没确认），但名称留空时顺手用文件名
       if (!nameEl.value.trim()) nameEl.value = file.name.replace(/\.(txt|md|markdown)$/i, '');
       textEl.dispatchEvent(new Event('input', { bubbles: true }));
+      // 2026-11-25（bug #22）：拖入读文件是程序化赋值 + 合成 input（isTrusted=false），
+      // 通用脏守卫不认 —— 点 × / Esc 会把拖入内容静默丢弃（手输同内容却会确认）。
+      // 显式打脏标记，与手输同口径走 requestClose 的「未保存」确认。
+      overlay.__userEdited = true;
       setHint(`已读取「${file.name}」（${content.length} 字），确认添加后生效。`);
     } catch (e) {
       setHint(`读取文件失败：${e.message}`);
@@ -1018,7 +1048,8 @@ function openModelConfigModal() {
         <div class="hint" style="margin-top:4px">填本机代理地址后，对话 / 拉取模型 / 连通性测试都会走它。仅支持 http:// 代理；网页阅读与 QQ 协议端不走此项。</div></div>
       <div class="checkbox-row"><input type="checkbox" class="sw" id="mc-vision" ${c.api?.vision !== false ? 'checked' : ''} />
         <label for="mc-vision">图片输入（关闭则移除看图工具）</label>
-        <span id="mc-vision-hint" class="muted" style="font-size:12px;align-self:center"></span></div>
+        <span id="mc-vision-hint" class="muted" style="font-size:12px;align-self:center"></span>
+        <button class="btn btn-small" id="mc-vision-scan" type="button" title="真实请求当前提供商的每个模型，判断能不能接收图片；结果会写入模型目录徽标">检测图片输入</button></div>
       <div class="checkbox-row"><input type="checkbox" class="sw" id="mc-video" ${c.api?.video === true ? 'checked' : ''} />
         <label for="mc-video">视频输入（GIF 转视频发给模型）</label></div>
       <div class="field-row">
@@ -1116,7 +1147,11 @@ function openModelConfigModal() {
   // ⚠️ Key 口径与模型管理一致：用后端**已保存**的 Key —— 弹窗里新输入、还没保存的不参与。
   overlay.querySelector('#mc-fetch-models').addEventListener('click', async () => {
     const btn = overlay.querySelector('#mc-fetch-models');
-    const provider = (state.providers || []).find((p) => p.id === state.config?.api?.provider)
+    // 2026-11-25（bug #23）：与 mcKeyPid 同口径优先读 #mc-picked 当前值 ——
+    // 弹窗里选了别家提供商的模型后只读 Base URL 已切换，旧代码却按打开时已保存的
+    // provider 解析端点，实际拉的是旧提供商的模型。
+    const pid = mcKeyPid();
+    const provider = (state.providers || []).find((p) => p.id === pid)
       || (state.providers || [])[0];
     if (!provider) {
       if (await qaConfirm('还没有提供商，无法拉取模型。\n\n现在去「模型管理」添加提供商吗？')) scheduleOpenModelManage();
@@ -1127,6 +1162,7 @@ function openModelConfigModal() {
     qaBtnBusy(btn, true);
     try {
       const r = await api('/api/providers/fetch-models', {
+        timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
         body: JSON.stringify({ baseUrl: provider.baseURL, providerId: provider.id })
       });
@@ -1187,6 +1223,27 @@ function openModelConfigModal() {
     const el = overlay.querySelector('#mc-vision-model-pick');
     el.value = ''; delete el.dataset.model;
   });
+  // 视觉能力检测：后端 /api/vision/scan 是异步的（202 立即返回），进度通过
+  // SSE `vision-scan` 回到 #mc-vision-hint；这里只负责发起并防重入。
+  overlay.querySelector('#mc-vision-scan').addEventListener('click', async () => {
+    const btn = overlay.querySelector('#mc-vision-scan');
+    const hint = overlay.querySelector('#mc-vision-hint');
+    if (!btn || btn.disabled) return;
+    const pid = String(state.config?.api?.provider || c.api?.provider || '').trim();
+    btn.disabled = true;
+    btn.textContent = '检测中…';
+    if (hint) hint.textContent = '扫描中…（会真实请求每个模型，请稍候）';
+    try {
+      await api('/api/vision/scan', {
+        method: 'POST',
+        body: JSON.stringify(pid ? { providerIds: [pid] } : {})
+      });
+    } catch (error) {
+      btn.disabled = false;
+      btn.textContent = '检测图片输入';
+      if (hint) hint.textContent = `失败：${error?.message ?? error}`;
+    }
+  });
   overlay.querySelector('#mc-video-model-clear').addEventListener('click', () => {
     const el = overlay.querySelector('#mc-video-model-pick');
     el.value = ''; delete el.dataset.model;
@@ -1211,6 +1268,14 @@ function openModelConfigModal() {
     const btn = overlay.querySelector('#mc-apikey-toggle');
     const show = input.type === 'password';
     if (show) {
+      // 用户已经粘贴了新 Key：只切明文，绝不回填服务端旧值。
+      // 旧实现无条件 input.value = r.apiKey，直接把新 Key 静默吞掉。
+      const typed = String(input.value || '');
+      if (typed && typed !== '******') {
+        input.type = 'text';
+        btn.textContent = '隐藏';
+        return;
+      }
       try {
         const pid = mcKeyPid();
         const r = pid ? await api(`/api/providers/key?providerId=${encodeURIComponent(pid)}`) : await api('/api/api-key');
@@ -1250,7 +1315,12 @@ function openModelConfigModal() {
       message: '确定清除已保存的 API Key？'
     })) return;
     try {
-      const pid = c.api?.provider;
+      // ⚠️ 2026-11-20 修（P0）：这里原来读打开弹窗时的快照 c.api?.provider ——
+      //    用户在弹窗里把「模型目录」切到另一家提供商后，显示的 Key、保存的 Key
+      //    都已跟着新提供商走，只有「清除」还在删**旧**提供商的那把 Key。
+      //    结果：新提供商的 Key 没被清掉，旧提供商随后全部 401。
+      //    与「显示」「保存」共用同一个 pid 来源（mcKeyPid，优先读 #mc-picked）。
+      const pid = mcKeyPid();
       if (pid) {
         await api('/api/providers/set-key', { method: 'POST', body: JSON.stringify({ providerId: pid, apiKey: '' }) });
       } else {
@@ -1259,6 +1329,9 @@ function openModelConfigModal() {
       const input = overlay.querySelector('#mc-apikey');
       input.value = '';
       input.placeholder = '输入新 Key 可替换';
+      // 已存 Key 的明文缓存一并作废：留着会让后续「保存」把旧值当成"未修改"
+      delete input.dataset.revealedValue;
+      delete input.dataset.revealedPid;
       // ⚠️ 2026-10-20（与模型管理右列同一坑）：loadSettings() 里的 providers 在慢路径、
       //    没有被 await —— 不清这一次的话 state.providers 还认为 hasKey=true，
       //    紧接着打开的「模型管理 / 模型配置」会显示"已保存密钥"的旧状态。
@@ -1291,6 +1364,7 @@ function openModelConfigModal() {
       const revealed = (keyInput.dataset.revealedValue || '').trim();
       const apiKey = (raw && raw !== '******' && raw !== revealed) ? raw : '';
       const r = await api('/api/providers/test-chat', {
+        timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
         body: JSON.stringify({
           baseUrl: overlay.querySelector('#mc-baseurl').value.trim(),
@@ -1787,14 +1861,24 @@ function openModelAddModal(baseUrl, apiKey, remoteModels, knownProviderId) {
 
   let activeVendor = dual ? vendorList[0] : '';
   let keyword = '';
+  // 2026-11-25（bug #7）：用户勾选单独存 Set —— renderRight 会整块 innerHTML 重绘
+  // （搜索词变化 / 双列模式切厂商），仅靠 DOM 的 :checked 会在重绘时静默清空，
+  // 跨厂商勾选必然丢失。change 委托挂在容器 right 上，重绘不影响它。
+  const checked = new Set();
+  right.addEventListener('change', (e) => {
+    const el = e.target;
+    if (!el || typeof el.matches !== 'function' || !el.classList.contains('ma-check')) return;
+    if (el.checked) checked.add(el.value); else checked.delete(el.value);
+  });
 
   // 渲染成 checkbox 行
   const rowHtml = (m) => {
     const added = existingIds.has(m);
+    const picked = checked.has(m);
     const modelPart = dual && String(m).includes('/') ? String(m).slice(String(m).indexOf('/') + 1) : String(m);
     return `
       <label class="mm-model">
-        <input type="checkbox" class="ma-check" value="${esc(m)}" ${added ? 'checked disabled' : ''} />
+        <input type="checkbox" class="ma-check" value="${esc(m)}" ${added ? 'checked disabled' : (picked ? 'checked' : '')} />
         <span class="mm-model-text">${esc(modelPart)}</span>
         ${added ? '<span class="muted" style="font-size:11px">已添加</span>' : ''}
       </label>`;
@@ -1853,7 +1937,12 @@ function openModelAddModal(baseUrl, apiKey, remoteModels, knownProviderId) {
 
   overlay.querySelector('#ma-cancel').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#ma-apply').addEventListener('click', async () => {
-    const picked = [...overlay.querySelectorAll('.ma-check:checked')].map((el) => el.value);
+    // 2026-11-25（bug #7）：勾选来源改为 Set ∪ 当前 DOM（DOM 兼容直接置 .checked
+    // 的老调用方/测试），不再只认当前可见的 DOM —— 否则重绘后跨厂商勾选全丢。
+    const picked = [...new Set([
+      ...checked,
+      ...[...overlay.querySelectorAll('.ma-check:checked')].map((el) => el.value)
+    ])];
     const newModels = picked.filter((m) => !existingIds.has(m));
     if (!newModels.length) {
       closeModelModal(overlay);
@@ -1868,6 +1957,7 @@ function openModelAddModal(baseUrl, apiKey, remoteModels, knownProviderId) {
       // 同 openProviderAddModal：先显式刷新 providers，再渲染/自动选模型
       await refreshProvidersState();
       closeModelModal(overlay);
+      checked.clear();   // 2026-11-25（bug #7）：加入成功后清掉勾选记录
       // 2026-09-19（M9 清理）：旧 #provider-action-hint 元素已随改版消失；写不存在的
       // 元素会在 catch 里二次抛错（未处理 rejection）。改写存活的 #provider-hint。
       setHintText('#provider-hint', `已加入 ${newModels.length} 个模型。`);
@@ -2118,6 +2208,7 @@ function openModelManageModal() {
       qaBtnBusy(btn, true);
       try {
         const r = await api('/api/providers/fetch-models', {
+          timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
           method: 'POST',
           body: JSON.stringify({ baseUrl: p.baseURL, providerId: p.id, apiProtocol: right.querySelector('#mg-protocol').value })
         });
@@ -2211,6 +2302,7 @@ async function runFirstTimeGuide() {
   try {
     say('① 正在向服务商拉取可用模型列表…');
     const fr = await api('/api/providers/fetch-models', {
+      timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
       method: 'POST',
       body: JSON.stringify({ baseUrl, apiKey, apiProtocol: 'openai' })
     });
@@ -2238,6 +2330,7 @@ async function runFirstTimeGuide() {
     say(`③ 已保存，正在试聊一次（${chosen.name || chosen.id}）…`);
     try {
       const tr = await api('/api/providers/test-chat', {
+        timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
         body: JSON.stringify({ baseUrl, apiKey, model: chosen.id, apiProtocol: 'openai' })
       });
@@ -2327,6 +2420,7 @@ function openProviderAddModal(onDone) {
       // Key 口径：本弹窗是"新建"场景、提供商还不存在 → 显式带明文 Key
       // （后端 fetch-models 的 Key 解析顺序就是 显式明文 > providerId 已存 > 顶层）。
       const r = await api('/api/providers/fetch-models', {
+        timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
         body: JSON.stringify({ baseUrl, apiKey, apiProtocol })
       });
@@ -2422,7 +2516,29 @@ function openProviderAddModal(onDone) {
 }
 
 // ── 白名单可视化选择器 ──
+// 防止「选择群 / 选择好友」连点：重入时直接返回，避免一次点击叠出两个选择器。
+let whitelistPickerBusy = false;
 async function openWhitelistPicker(kind) {
+  if (whitelistPickerBusy || document.querySelector('.pick-modal')) return;
+  whitelistPickerBusy = true;
+  try {
+    return await openWhitelistPickerInner(kind);
+  } catch (e) {
+    // 2026-11-28 修（P3）：弹窗已 append 后抛错会留下一个关不掉的遮罩，
+    //   而下一行 `document.querySelector('.pick-modal')` 会永久挡住再次打开。
+    //   兜底把半成品选择器移除，至少用户还能重试。
+    try {
+      document.querySelectorAll('.modal-overlay').forEach((ov) => {
+        if (ov.querySelector('.pick-modal')) ov.remove();
+      });
+    } catch { /* ignore */ }
+    qaAlert(`选择器打开失败：${e?.message || e}`);
+  } finally {
+    whitelistPickerBusy = false;
+  }
+}
+
+async function openWhitelistPickerInner(kind) {
   const isGroups = kind === 'groups';
   // ⚠️ 2026-10-21（修用户报的 `Cannot set properties of null (setting 'textContent')`
   //    @ 08-modals.js:2027:35，栈顶是 HTMLButtonElement 的点击回调）：
@@ -2456,26 +2572,84 @@ async function openWhitelistPicker(kind) {
     qaAlert(`设置页已切走，「${isGroups ? '允许的群号' : '允许的 QQ'}」输入框不在当前页面。\n请回到「白名单」页签后再点一次。`);
     return;
   }
+  setResult('');   // 拉取成功、弹窗已打开：别让按钮旁边的“拉取中…”一直挂着
   const selected = new Set(parseList(inputEl.value));
   const overlay = document.createElement('div');
   overlay.className = 'modal-overlay';
+  const unit = isGroups ? '群' : '好友';
+  const subPrefix = isGroups ? '群号 ' : 'QQ ';
+  // 2026-11-28 修（P3）：协议端偶尔给出空 id / 非数字 id，写进白名单永远匹配不上。
+  //   与「添加会话」列表保持同一套数字过滤。
+  const shown = list.filter((g) => /^\d+$/.test(String(g?.id ?? '')));
+  const shownIds = new Set(shown.map((g) => String(g.id)));
+  // 2026-11-28 修（P1）：列表里没有的存量白名单项不能被“确定”抹掉。
+  //   机器人退过的群、还没收到过消息的预加群都不在 OneBot 列表里，旧实现
+  //   target.value = picked 会把它们静默删除。这里先保留，再拼上新勾选的。
+  const keep = [...selected].filter((id) => !shownIds.has(id));
+  const rows = shown.map((g) => {
+    const id = String(g.id);
+    const name = String(g.name || id);
+    const checked = selected.has(id);
+    const avKey = (isGroups ? 'group:' : 'private:') + id;
+    let avUrl = '';
+    try {
+      // 预览模式没有 /api/avatar 后端；私聊头像别去请求，免得 404 触发全局错误提示。
+      const isPreview = (typeof state !== 'undefined' && state && state.preview);
+      if (typeof qqAvatarUrl === 'function' && !(!isGroups && isPreview)) avUrl = qqAvatarUrl(avKey, 100);
+    } catch { /* 头像只是装饰 */ }
+    const fb = (typeof firstGrapheme === 'function') ? firstGrapheme(name, '?') : String(name || '?').slice(0, 1);
+    const av = avUrl
+      ? `<span class="bp-av"><img class="av-img" src="${esc(avUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-fb" hidden>${esc(fb)}</span></span>`
+      : `<span class="bp-av"><span class="av-l">${esc(fb)}</span></span>`;
+    return `
+      <label class="bp-row bp-add-item pick-card${checked ? ' on' : ''}">
+        <input type="checkbox" class="pick-ck" value="${esc(id)}" ${checked ? 'checked' : ''} />
+        ${av}
+        <span class="bp-rl">
+          <span class="bp-rt">${esc(name)}</span>
+          <span class="bp-ri">${subPrefix}${esc(id)}</span>
+        </span>
+        <span class="bp-add-mark" aria-hidden="true">✓</span>
+      </label>`;
+  }).join('');
   overlay.innerHTML = `
-    <div class="modal">
-      <div class="modal-head">选择${isGroups ? '群' : '好友'}（已选 ${selected.size} 个）</div>
-      <div class="modal-list">
-        ${list.map((g) => `
-          <label class="pick-item">
-            <input type="checkbox" value="${esc(g.id)}" ${selected.has(g.id) ? 'checked' : ''} />
-            <span>${esc(g.name)}</span>
-            <span class="muted">${esc(g.id)}</span>
-          </label>`).join('')}
+    <div class="modal pick-modal" role="dialog" aria-modal="true" aria-labelledby="pick-title">
+      <div class="modal-head" id="pick-title">选择${unit}<span id="pick-count" class="muted"></span></div>
+      <div class="pick-tools">
+        <button class="btn btn-small" id="pick-all" type="button">全选</button>
+        <button class="btn btn-small" id="pick-none" type="button">清空</button>
       </div>
+      <div class="modal-list bp-add-pick-list pick-card-list">${rows}</div>
       <div class="modal-foot">
         <button class="btn btn-primary" id="pick-apply">确定</button>
         <button class="btn" id="pick-cancel">取消</button>
       </div>
     </div>`;
   document.body.appendChild(overlay);
+  // 卡片行的勾选态 / 计数同步（真正的值仍在隐藏 checkbox 上，apply 逻辑不用改）
+  const pickList = overlay.querySelector('.pick-card-list');
+  const pickCount = overlay.querySelector('#pick-count');
+  const syncPick = () => {
+    overlay.querySelectorAll('.pick-card').forEach((row) => {
+      const ck = row.querySelector('.pick-ck');
+      row.classList.toggle('on', !!(ck && ck.checked));
+    });
+    const n = overlay.querySelectorAll('.pick-ck:checked').length;
+    if (pickCount) pickCount.textContent = `（已选 ${n} 个）`;
+  };
+  if (pickList) pickList.addEventListener('change', syncPick);
+  overlay.querySelector('#pick-all')?.addEventListener('click', () => {
+    overlay.querySelectorAll('.pick-ck').forEach((ck) => { ck.checked = true; });
+    syncPick();
+  });
+  overlay.querySelector('#pick-none')?.addEventListener('click', () => {
+    overlay.querySelectorAll('.pick-ck').forEach((ck) => { ck.checked = false; });
+    syncPick();
+  });
+  syncPick();
+  if (typeof bindArchiveAvatarFallback === 'function') {
+    try { bindArchiveAvatarFallback(pickList); } catch { /* 装饰失败不影响选择 */ }
+  }
   // 2026-10-23 修复：手搓遮罩也要纳入焦点陷阱 —— 自动登记只认 .model-modal-overlay，
   // 这个弹窗用的是 .modal-overlay，此前 Tab 能跑出弹窗到背后的设置页。
   // 同时补 Esc 关闭（此前键盘用户打开后只能鼠标点「取消」）。
@@ -2499,22 +2673,40 @@ async function openWhitelistPicker(kind) {
   };
   const onPickerEsc = (e) => {
     if (e.key !== 'Escape') return;
+    // ⚠️ 2026-11-20 修（P1）：上面还压着「清空白名单」确认框时让路。
+    //    两个处理器都挂在 document 捕获阶段，stopPropagation 挡不住**同一节点
+    //    同阶段**后面注册的监听器 —— 旧实现里一次 Esc 会把确认框和选择器一起关掉，
+    //    用户勾了半天的选择直接作废（确认框按取消返回，选择器 DOM 已移除）。
+    //    只处理"自己是最上层遮罩"的情况，其余交给上面那层。
+    if (__topModalOverlay() !== overlay) return;
     e.preventDefault(); e.stopPropagation(); closePicker();
   };
   document.addEventListener('keydown', onPickerEsc, true);
   $('#pick-cancel', overlay).addEventListener('click', () => closePicker());
-  $('#pick-apply', overlay).addEventListener('click', async () => {
-    const picked = $$('input[type=checkbox]:checked', overlay).map((el) => el.value);
+  const applyBtn = $('#pick-apply', overlay);
+  applyBtn.addEventListener('click', async () => {
+    // 2026-11-28 修（P2）：清空确认是 await 的，按钮不禁用会叠出第二层确认框，
+    //   两次都走到写入/关闭。这里在确认期间锁住，取消后恢复。
+    if (applyBtn.disabled) return;
+    const picked = [...new Set($$('input[type=checkbox]:checked', overlay).map((el) => el.value))];
+    const next = [...new Set([...keep, ...picked])];
     // 2026-10-23 修复：全不选 + 确定 = 把白名单清空。配合「白名单留空时允许所有会话」
     // 默认关闭的语义（isChatAllowed：allow 空且不开 allowAllWhenEmpty → 一律不放行），
     // 这会让机器人对所有会话停止响应 —— 此前没有任何确认，结果提示还是中性的"已选 0 个"。
-    if (!picked.length && selected.size > 0) {
-      const ok = await qaConfirm({
-        danger: true,
-        confirmText: '清空白名单',
-        message: `你取消了全部勾选 —— 确定要清空「${isGroups ? '允许的群号' : '允许的 QQ'}」吗？\n\n`
-          + '清空后：若「白名单留空时允许所有会话」未开启（默认关闭），机器人将不再响应任何会话。'
-      });
+    // 2026-11-28：只有“列表外的存量项也没有”时才算真正清空。
+    if (!next.length && selected.size > 0) {
+      applyBtn.disabled = true;
+      let ok = false;
+      try {
+        ok = await qaConfirm({
+          danger: true,
+          confirmText: '清空白名单',
+          message: `你取消了全部勾选 —— 确定要清空「${isGroups ? '允许的群号' : '允许的 QQ'}」吗？\n\n`
+            + '清空后：若「白名单留空时允许所有会话」未开启（默认关闭），机器人将不再响应任何会话。'
+        });
+      } finally {
+        if (!ok) applyBtn.disabled = false;
+      }
       if (!ok) return;
     }
     // 目标输入框判活：整页重建后 inputEl 是**离线节点**，往里写值等于什么都没发生
@@ -2525,14 +2717,19 @@ async function openWhitelistPicker(kind) {
       qaAlert(`设置页已切走，「${isGroups ? '允许的群号' : '允许的 QQ'}」输入框不在当前页面。\n请回到「白名单」页签后再点一次「选择群 / 选择好友」。`);
       return;
     }
-    target.value = picked.join(',');
+    target.value = next.join(',');
     // ⚠️ 2026-10-18：程序化赋值**不会**触发 input 事件 —— 表单自动保存靠
     // #settings-form 的 input 委托（07-settings-events.js:340）启动，不派发的话
     // 用户点完「确定」其实什么都没保存。旧文案还让人去找一个根本不存在的
     // "保存设置"按钮（设置页是 600ms 防抖自动保存，早就没有保存按钮了）。
     // 这里主动派发一次 + 文案改成"已自动保存"，与真实行为一致。
     target.dispatchEvent(new Event('input', { bubbles: true }));
-    setResult(`已选 ${picked.length} 个${isGroups ? '群' : '好友'}（已自动保存）`);
+    // 2026-11-28 修（P2）：只写 DOM 的话，600ms 防抖窗口内任何一次 renderSettings
+    //   都会用旧 state.config 重建输入框，随后保存的仍是旧列表（界面却已提示“已保存”）。
+    //   派发后立即 flush，把值落盘，别给重渲染留窗口。
+    try { if (typeof flushSettingsSaves === 'function') flushSettingsSaves(); } catch { /* 保存有独立错误提示 */ }
+    const keptNote = keep.length ? `，保留 ${keep.length} 个不在列表里的` : '';
+    setResult(`已选 ${next.length} 个${isGroups ? '群' : '好友'}${keptNote}（已自动保存）`);
     closePicker();
   });
 }
@@ -2594,8 +2791,11 @@ async function saveConfig({ quiet = false } = {}) {
   //    旧 id」，否则合并页里另一半表单不会被保存（静默丢配置）。
   //    val()/chk() 都是 null 安全的，多跑一个分支不会误写 —— 元素不在 DOM 就返回 fallback。
   if (sec === 'persona' || sec === 'memory') {
+    // memory.enabled 只由侧栏快捷开关写（独立 POST）。这里如果跟着表单回传，
+    // 一次慢速自动保存会在快捷开关之后把旧值写回去（开关显示关、实际仍开）。
+    const { enabled: _memEnabled, ...memRest } = c.memory || {};
     patch.memory = {
-      ...(c.memory || {}),
+      ...memRest,
       consolidateEnabled: chk('#cfg-mem-consolidate', c.memory?.consolidateEnabled !== false),
       useChatModel: chk('#cfg-mem-usechat', c.memory?.useChatModel !== false),
       provider: val('#cfg-mem-provider', c.memory?.provider || '').trim(),
@@ -2606,6 +2806,11 @@ async function saveConfig({ quiet = false } = {}) {
   }
 
   if (sec === 'api' || sec === 'search') {
+    // 2026-11-23 修（P2）：官方价开启时三个单价框是**禁用的展示值**（渲染时被写成
+    //   官方价）。旧代码无条件把它读进 api.priceInputPerM/...，等于把官方价持久化
+    //   成“用户手填的全局兜底价”；之后关掉官方价或切到无价模型时，成本页会拿这份
+    //   错误兜底价计费。开启时保留配置里的旧值，不读 DOM。
+    const officialOnForSave = chk('#cfg-useofficialprice', c.api.useOfficialPrice !== false);
     patch.api = {
       ...(c.api || {}),
       // 思考强度/温度/最大工具轮数已移入「信息发送配置」模态框（openSendConfigModal，
@@ -2621,9 +2826,9 @@ async function saveConfig({ quiet = false } = {}) {
       useOfficialPrice: chk('#cfg-useofficialprice', c.api.useOfficialPrice !== false),
       // 远程价格表 URL：留空 = 只用内置表
       // 全局兜底单价：仅当没有模型级价格时生效
-      priceInputPerM: Number(val('#cfg-price-in', c.api.priceInputPerM ?? 0)) || 0,
-      priceOutputPerM: Number(val('#cfg-price-out', c.api.priceOutputPerM ?? 0)) || 0,
-      priceCachedPerM: Number(val('#cfg-price-cached', c.api.priceCachedPerM ?? 0)) || 0,
+      priceInputPerM: officialOnForSave ? (Number(c.api.priceInputPerM) || 0) : (Number(val('#cfg-price-in', c.api.priceInputPerM ?? 0)) || 0),
+      priceOutputPerM: officialOnForSave ? (Number(c.api.priceOutputPerM) || 0) : (Number(val('#cfg-price-out', c.api.priceOutputPerM ?? 0)) || 0),
+      priceCachedPerM: officialOnForSave ? (Number(c.api.priceCachedPerM) || 0) : (Number(val('#cfg-price-cached', c.api.priceCachedPerM ?? 0)) || 0),
       // 模型身份三件套：正常路径由模型目录选择器直接 POST（openModelPicker），
       // 这里把隐藏字段 / 只读框的当前值一并带上 —— 保证"选完模型又在
       // 本区块改了单价"的合并保存不会把 model/provider/baseUrl 丢掉。
@@ -2650,7 +2855,12 @@ async function saveConfig({ quiet = false } = {}) {
     // 用户可能改了模型/开关但还没保存过，用旧值会把价格存到错误的模型名下。
     const curModel = String(($('#cfg-model')?.value ?? c.api?.model) || '').trim();
     const officialOn = ($('#cfg-useofficialprice')?.checked) ?? (c.api?.useOfficialPrice !== false);
-    if (curModel) {
+    // 2026-11-29（静默失败专项）：设置页每次只渲染**当前区块**，切到"聊天/人设"等
+    //   区块保存时价格输入框根本不在 DOM —— 旧逻辑照样往下走，val() 回落成 0，
+    //   i/o/ca 全为空 → delete nextMap[curModel] → 用户设的自定义单价被静默删除，
+    //   成本统计回落到官方价（不在官方表则成本变成 0）。价格框存在才同步。
+    const priceInEl = $('#cfg-price-in');
+    if (curModel && priceInEl) {
       const isLocked = officialOn;   // 锁定只跟开关绑定
       if (!isLocked) {
         const nextMap = { ...(c.api?.modelPrices || {}) };
@@ -2809,7 +3019,7 @@ async function saveConfig({ quiet = false } = {}) {
       // CSS 声明失效）；背景图不在页面上（由原生对话框选好后即时落盘），这里只原样保留。
       accent: isHexColor(val('#cfg-accent-hex', c.ui?.accent ?? '')) ? val('#cfg-accent-hex', '').trim() : '',
       bgColor: isHexColor(val('#cfg-bgcolor-hex', c.ui?.bgColor ?? '')) ? val('#cfg-bgcolor-hex', '').trim() : '',
-      frameAlpha: clampInt(val('#cfg-framealpha', c.ui?.frameAlpha ?? 100), 30, 100, 100),
+      frameAlpha: clampInt(val('#cfg-framealpha', c.ui?.frameAlpha ?? 100), 0, 100, 100),
       bgImage: String(c.ui?.bgImage || ''),
       bgFit: val('#cfg-bgfit', c.ui?.bgFit || 'cover'),
       bgDim: clampInt(val('#cfg-bgdim', c.ui?.bgDim ?? 0), 0, 85, 0),

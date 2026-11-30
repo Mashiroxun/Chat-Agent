@@ -94,7 +94,9 @@ export function createRoutes(deps) {
           components[key] = { owner: owner ? `layer:${owner}` : 'default' };
         }
         const errors = Array.isArray(compositionReport?.errors)
-          ? compositionReport.errors.map((item) => ({ dir: item.dir, key: item.key ?? null, error: item.error }))
+          // 2026-11-19 修（第十二轮 P3）：原样回传 item.dir（本机层目录路径），与 64 行
+          //   「不暴露模块路径」口径冲突。剔除 dir，只保留组件键与错误信息。
+          ? compositionReport.errors.map((item) => ({ key: item.key ?? null, error: item.error }))
           : [];
         return json(res, 200, {
           ok: true,

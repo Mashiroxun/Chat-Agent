@@ -39,6 +39,7 @@
 // 绝不写 plugins/（fs.watch recursive 会自激励重扫）。
 
 import fs from 'node:fs';
+import { withinWindow, expiredSince } from '../../elapsed.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { scanProject, projectText, SCAN_DIRS } from './scan.js';
@@ -53,6 +54,10 @@ import { DOCTOR_TOOLS, LIMITS as TOOL_LIMITS } from './doctor-tools.js';
 // 为什么必须读它：loadSkillDir 在"已有旧实例"时失败会静默沿用旧版本（只写
 // errors 不打日志），磁盘视角与会话视角都看不出 —— 2026-10-07 conversation-memory 的现场。
 import { skillManager } from '../../skills/manager.js';
+// 2026-11-29（P3-8）：数据目录以 config.DATA_DIR 为唯一真源（forge/fix 已同口径）。
+// 原来 `QQ_AGENT_DATA_DIR || '.'` 在 headless / cwd≠app 根时会把体检报告写错地方、
+// 会话扫描恒空 —— 报告"全绿"其实是没扫到任何东西。
+import { DATA_DIR } from '../../config.js';
 
 const DEFAULTS = {
   scanWindowSessions: 400,
@@ -418,7 +423,7 @@ export function checkLoadStatus() {
 function checkRuntimePlane() {
   const issues = [];
   const c = cfg();
-  const dir = path.join(String(process.env.QQ_AGENT_DATA_DIR || '').trim() || '.', 'sessions');
+  const dir = path.join(DATA_DIR, 'sessions');
   const files = listDirSafe(dir).filter((e) => e.isFile() && e.name.endsWith('.json')).map((e) => e.name);
   if (!files.length) return { issues, scanned: 0, note: '没有会话留档' };
 
@@ -447,7 +452,7 @@ function checkRuntimePlane() {
     if (!d) continue;
     scanned += 1;
     const ended = Number(d.endedAt || d.startedAt || 0);
-    const fresh = !ended || (now - ended) <= staleMs;
+    const fresh = !ended || withinWindow(ended, staleMs, now);
 
     // 工具被排除（跳过自检自己的工具：它被排除只会因为本插件没启用，属正常）
     for (const e of (d.excludedTools || [])) {
@@ -803,7 +808,8 @@ export function setup(api) {
   askCapability = api.capability || (() => undefined);
 
   // 数据目录（只读检查，写只写自己的 plugin-data）
-  dataRoot = path.join(String(process.env.QQ_AGENT_DATA_DIR || '').trim() || '.', 'plugin-data', 'self-doctor');
+  // 2026-11-29（P3-8）：不再 `env || '.'` 直拼 —— headless 下 cwd 常不是数据目录。
+  dataRoot = path.join(DATA_DIR, 'plugin-data', 'self-doctor');
   // <DATA> 根：sessions / cache-warm-prefix.json 在这一层（dataRoot 的上两级）
   dataRootDir = path.resolve(dataRoot, '..', '..');
   // app 根：本文件位于 <appRoot>/src/harness/doctor/index.js（内置化之后的位置）
@@ -831,7 +837,7 @@ export function setup(api) {
     },
     execute: async (_ctx, args) => {
       const cached = store.lastReport;
-      const fresh = args?.full || args?.project || !cached || (Date.now() - (store.lastRunAt || 0)) > 5 * 60 * 1000;
+      const fresh = args?.full || args?.project || !cached || expiredSince(store.lastRunAt || 0, 5 * 60 * 1000);
       return { content: reportText(fresh ? runDiagnosis({ wantProject: args?.project === true }) : cached) };
     }
   });
@@ -930,7 +936,7 @@ export const providers = {
   'doctor.report': ({ run = false, project = false } = {}) => {
     const cached = store.lastReport;
     // project=true 时必须重跑（缓存里可能没带项目段）
-    if (!run && !project && cached && (Date.now() - (store.lastRunAt || 0)) < 5 * 60 * 1000) {
+    if (!run && !project && cached && withinWindow(store.lastRunAt || 0, 5 * 60 * 1000)) {   // 2026-11-27：与 :835 同口径（时钟回拨安全）
       // 忽略清单可能在缓存期间变过（用户刚点了「忽略」）—— 每次返回前都重套一次，
       // 否则 5 分钟缓存会让已忽略的条目继续显示（applyAckToReport 幂等，可重复调）。
       applyAckToReport(cached);
@@ -1072,14 +1078,26 @@ export const providers = {
    */
   'doctor.triage-parse': ({ batches, replies } = {}) => {
     const files = {};
+    const byBatch = {};
     for (const b of batches || []) {
-      const raw = replies?.[b.file];
+      // 2026-11-23 修（P1）：产出端/回包端的键是 batch.key（`file#chunk`），
+      //   这里必须用同一个键读取。旧实现读 replies[b.file]，单批也取不到
+      //   （`foo.js#0` ≠ `foo.js`），整次“模型逐个审”静默返回空结果。
+      //   同文件多批还要分别放进 byBatch，否则 files[file] 会被后一批覆盖，
+      //   mergeVerdicts 给前面批次套用错误结论。
+      const key = String(b.key || b.file || '');
+      // 兼容三种历史键：新的 batch.key、旧的 file、更早的 line（与 mergeVerdicts 同口径）。
+      const raw = replies?.[key] ?? replies?.[b.file] ?? replies?.[b.hits?.[0]?.line];
       if (!raw) continue;
       const parsed = parseTriageReply(String(raw), b.hits.length);
-      if (parsed.length) files[b.file] = parsed;
+      if (!parsed.length) continue;
+      byBatch[key] = parsed;
+      // 对外的 verdicts 仍按文件聚合（接口契约不变），多批结果拼接而不是覆盖。
+      if (!files[b.file]) files[b.file] = [];
+      files[b.file].push(...parsed);
     }
     // 同时给一份"逐条命中"的扁平结果，UI 标注用
-    const merged = mergeVerdicts(batches || [], files);
+    const merged = mergeVerdicts(batches || [], byBatch);
     const entries = [];
     for (const [key, v] of merged) entries.push({ key, ...v });
     return { files, entries };

@@ -62,7 +62,7 @@ export const L0_PREFIXES = [
 ];
 
 /** 凭据类路径：既不读也不写（P4）。 */
-const CREDENTIAL_RE = /(^|\/)(account\.json|\.env|credentials?\.json)$|\.env$/i;
+const CREDENTIAL_RE = /(^|\/)(account\.json|config\.json|\.env|credentials?\.json)$|\.env$/i;
 
 /**
  * 给一个项目内相对路径定级。
@@ -358,12 +358,58 @@ function refreshTouchedBuiltins(paths, appRoot) {
     try {
       const r = refreshBuiltinEntry(d, { appRoot });
       if (r.ok && r.updated) out.push({ dir: d, files: r.files });
-    } catch { /* 基线刷新失败不阻断落地：下一次热重扫会给出（改进后的）一致提示 */ }
+      // 2026-11-18 修（P2）：刷新失败原来完全静默。安装目录只读 / 文件被占用时，
+      // 落地补丁的文件却没有对应基线 → 下一轮热重扫按"内容指纹失配"把它拦下，
+      // 用户看到的只是"自动修复后插件没了"，提示还写成"触碰高危能力"。
+      else if (!r.ok) {
+        out.push({ dir: d, failed: true, reason: r.reason || '未知原因' });
+        console.warn(`[fix] 内置基线刷新失败（${d}）：${r.reason || '未知原因'} —— 该模块下次热重扫可能被拒绝加载`);
+      }
+    } catch (e) {
+      out.push({ dir: d, failed: true, reason: String(e?.message ?? e) });
+      console.warn(`[fix] 内置基线刷新异常（${d}）：${e?.message ?? e}`);
+    }
   }
   return out;
 }
 
 // ── 快照 / 落地 / 回滚 ───────────────────────────────────────────────────
+
+/**
+ * 原子落地单个文件：写 `<目标>.<pid>.tmp` → rename 覆盖，口径同 atomic-write.js。
+ *
+ * 2026-11-29（P3-7）：原来是 fs.copyFileSync(st, r.abs) 直接覆盖真实文件，
+ * 崩溃/断电窗口内读者可能拿到半截源码（热重载会立刻加载它）。rename 在同一
+ * 文件系统内是原子的，读者只会看到完整旧档或完整新档。保留 binary-safe
+ * 的 copyFileSync 写临时文件（照搬字节，不改 BOM / 换行），失败清理临时文件。
+ */
+function atomicCopyFile(from, to) {
+  const tmp = `${to}.${process.pid}.tmp`;
+  const retryCodes = new Set(['EPERM', 'EBUSY', 'EEXIST']);
+  const delays = [0, 10, 30, 60];
+  try {
+    fs.copyFileSync(from, tmp);
+    let last = null;
+    for (let i = 0; i < delays.length; i += 1) {
+      try {
+        fs.renameSync(tmp, to);
+        last = null;
+        break;
+      } catch (e) {
+        last = e;
+        if (!retryCodes.has(e?.code)) break;
+        if (i < delays.length - 1 && delays[i]) {
+          try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delays[i]); } catch { /* 平台不支持退避 */ }
+        }
+      }
+    }
+    if (last) throw last;
+    return true;
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
+}
 
 /**
  * 落地：**先快照，再写真实文件**。
@@ -382,35 +428,53 @@ export function commit(root, id, appRoot, dataRoot, rec) {
     if (!fs.existsSync(st)) return { ok: false, error: `暂存区缺少文件：${c.path}（请先 apply）` };
     const exists = fs.existsSync(r.abs);
     const backupRel = backupPath(root, id, c);
+    // 2026-11-25 修（P2）：部分落地后重试时，"上次新建并写入了一半"的文件现在
+    // 已存在，旧实现会把它当成已有文件重新快照 → 回滚时把"部分落地的内容"写回，
+    // 而不是删除这个本应不存在的文件，原始状态永久丢失。从上次 partial 快照里
+    // 认出 isNew 文件，保留其"原本不存在"的语义，不建备份。
+    const prevPartial = rec?.snapshot?.partial ? (rec.snapshot.files || []) : [];
+    const wasNew = prevPartial.some((f) => f.path === r.rel && f.isNew === true);
     try {
-      if (exists) {
+      if (exists && !wasNew) {
         ensureDir(path.dirname(backupRel));
-        const buf = fs.readFileSync(r.abs);
-        fs.writeFileSync(backupRel, buf);
-        const fd = fs.openSync(backupRel, 'r');
-        try { fs.fsyncSync(fd); } catch { /* 某些平台不支持，忽略 */ }
-        fs.closeSync(fd);
+        // ⚠️ 2026-11-18 修（P1-4）：备份已存在时**绝不覆盖**。
+        //   部分落地后用户再点一次「通过并落地」时，已经写入新内容的文件会被
+        //   重新快照 —— 那正好把"改动前"的原件覆盖成"改动后"，这批文件从此
+        //   永远回不去（整个 fix 子系统的卖点就是先快照再写）。
+        //   跳过已存在的备份同时让"再次 commit"天然变成"接着写剩余文件"。
+        if (!fs.existsSync(backupRel)) {
+          const buf = fs.readFileSync(r.abs);
+          fs.writeFileSync(backupRel, buf);
+          const fd = fs.openSync(backupRel, 'r');
+          try { fs.fsyncSync(fd); } catch { /* 某些平台不支持，忽略 */ }
+          fs.closeSync(fd);
+        }
       }
     } catch (e) {
       return { ok: false, error: `快照失败：${c.path} —— ${e.message}` };
     }
     files.push({
       scope: r.scope, path: r.rel, level: r.level,
-      backupRel: exists ? path.relative(root, backupRel).replace(/\\/g, '/') : null,
+      backupRel: (exists && !wasNew) ? path.relative(root, backupRel).replace(/\\/g, '/') : null,
       hash: exists ? sha1(fs.readFileSync(r.abs, 'utf8')) : null,
-      isNew: !exists
+      // wasNew 的文件即使现在已存在（上次部分落地写的），仍标记为新建 ——
+      // 回滚时应删除而不是写回半截内容。
+      isNew: !exists || wasNew
     });
   }
   // ② 快照齐了才写真实文件
   for (let i = 0; i < changes.length; i++) {
     const r = resolveTarget(root, appRoot, dataRoot, changes[i]);
-    if (!r.ok) return { ok: false, error: r.error };
+    if (!r.ok) return { ok: false, files, error: r.error };
     const st = stagedPath(root, id, changes[i]);
     try {
       ensureDir(path.dirname(r.abs));
-      fs.copyFileSync(st, r.abs);
+      // 2026-11-29（P3-7）：temp + rename 原子落地，杜绝半截源码被热重载读到。
+      atomicCopyFile(st, r.abs);
     } catch (e) {
-      return { ok: false, error: `写盘失败：${changes[i].path} —— ${e.message}（快照已留，可回滚）` };
+      // 部分文件已落地：把已落盘的快照清单带回去，调用方必须写进工单记录，
+      // 否则「快照已留，可回滚」只是空话（R14 P2）。
+      return { ok: false, files, partial: true, error: `写盘失败：${changes[i].path} —— ${e.message}（快照已留，可回滚）` };
     }
   }
   // ③ 改动落在内置模块目录里 → 即时重算基线指纹（见文件头 import 处的注释）。

@@ -20,6 +20,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';   // M6（2026-10-14）：语法闸结果缓存的哈希
 import { spawnSync } from 'node:child_process';
 import { draftDir } from './forge-tools.js';
+import { scrubComments } from '../../comment-strip.js';
+// 2026-11-29（P2-1）：危险正则抽为共享真源，消灭与 fix/checks.js 的手抄漂移。
+// 规则集合 / level / 文案仍由本文件自留（生成新扩展的场景语义），只有正则同源。
+import { DANGER_PATTERNS } from '../danger-rules.mjs';
 
 // 闸门的文件数上限。**注意与写盘时的防跑飞上限（forge-tools 的 20）是两件事**：
 // 写盘那道上限管的是"模型别一次生成上百个文件"；这道只管"这个包是不是离谱地大"。
@@ -49,7 +53,11 @@ const DANGER_RULES = [
     id: 'process-exit',
     level: 'block',
     // 点号前后允许空白/换行：`process\n.exit(` 是合法 JS，逐行与字面点号正则都会漏判。
-    re: /\bprocess\s*\.\s*exit\s*\(|\bprocess\s*\.\s*abort\s*\(/,
+    // 2026-11-25 修（P1）：旧正则只认字面 `process.exit(`，实测四种等价写法全部
+    // 零阻断过闸（方括号 `process['exit']()`、解构 `const {exit}=process`、别名
+    // `const p=process; p.exit()`、模板方括号 `process[`exit`]()`）。与同文件
+    // builtin-module-bypass / env-read 规则的等价写法覆盖口径对齐，把这些形态补上。
+    re: DANGER_PATTERNS.processExit,
     title: '终止进程（process.exit）',
     why: '会直接杀掉整个应用，且在工具调用中触发时用户看不到任何解释。'
       + '要表达"这次调用失败"，请 return { isError: true }。'
@@ -62,7 +70,7 @@ const DANGER_RULES = [
     //   JSON.parse(fs.readFileSync('data/config.json')).apiKey
     // 完整地穿了过去 —— 而 apiKey 恰恰就存在 data/config.json 里（不是 account.json）。
     // `apiKey\s*[:=]\s*['"]…` 只能挡住"硬编码字面量"，挡不住"读文件再取字段"这一真实攻击形态。
-    re: /account\.json|config\.json|\.env\b|apiKey\s*[:=]\s*['"][^'"]{8,}|dshProviderKeys|accessToken|httpAccessToken|\bcookie\b/i,
+    re: DANGER_PATTERNS.credentialRead,
     title: '读取凭据',
     why: '这是凭据泄露的一票否决项：API Key 在 data/config.json，OneBot/网关 token 也在配置里。'
       + '需要配置请通过 api.config()（清单 settings 声明过的项），不要直接读文件。'
@@ -82,7 +90,16 @@ const DANGER_RULES = [
     //   生成出来的扩展可以无提示地读任意文件。属性访问上的 require 本来也不该出现在
     //   自动生成的扩展里，所以这里**不再排除 `.`**（只排除标识符字符与 `$`）。
     //   同时把 `require\s*\(\s*` 放宽为 `require\s*\)?\s*\(\s*`，覆盖 `(require)('fs')`。
-    re: /(?:^|[^\w$])(?:import\s[\s\S]{0,80}?from\s*|import\s*\(?\s*|require\s*\)?\s*\(\s*|import\s+)['"](?:node:)?(?:fs(?:\/promises)?|child_process|cluster|dgram|net|tls|worker_threads|inspector|v8|vm|module)['"]/,
+    // ⚠️ 2026-11-19 修（第四轮 P1，与 plugin-loader.js 同日同修）：第四条等价写法
+    //   ESM re-export —— `export { readFileSync as x } from 'node:fs'` 与
+    //   `export * from 'node:fs'` 同样加载模块、却不含 import/require 关键字。
+    //   两处黑名单现在逐字同口径（同一黑名单写两遍正是当初漏修的根因）。
+    // ⚠️ 2026-11-19 修（第十二轮 P1，与 plugin-loader.js 同日同修）：第一分支原 `import\s`
+    //   强制空白，无空格 ESM `import{fs}from'node:fs'` / `import*as cp from'node:child_process'`
+    //   实测绕过（export 分支是 \s* 故拦得住，不对称）。改为 `import\s*` 与 export 对齐。
+    // 2026-11-19（复核轮）：与 plugin-loader 同步去掉 `{0,80}` 上限（长导入名/长注释
+    //   会撑爆窗口），并允许反引号说明符（`require(`node:fs`)` / `import(`node:fs`)`）。
+    re: DANGER_PATTERNS.dangerousImport,
     title: '导入高危 Node 模块（fs / child_process / net / vm 等）',
     why: '自动生成的扩展不需要直接读文件、起进程或开 socket —— 扩展的数据应当通过 '
       + 'api.storage.get(key) / api.storage.set(key, value) 持久化（宿主落在扩展自己的数据目录），'
@@ -96,7 +113,13 @@ const DANGER_RULES = [
     //   自动生成的扩展没有任何正当用途需要它 → 与导入高危模块同档，直接 block。
     id: 'builtin-module-bypass',
     level: 'block',
-    re: /process\s*\.\s*getBuiltinModule\b|process\s*\.\s*binding\s*\(/,
+    // ⚠️ 2026-11-18 修（P1-3）：补「解构 / 方括号」两种写法。
+    //   `const { getBuiltinModule } = process` 与 `process['getBuiltinModule']` 都是
+    //   模型写代码时最自然的形态，原正则只认字面 `process.xxx`，等于只挡住了不自然写法。
+    // ⚠️ 2026-11-19 修（第四轮 P3 等价写法残余）：末尾补 `\bgetBuiltinModule\s*\(` ——
+    //   `const p = process; p.getBuiltinModule('fs')` 这类别名写法上面三种形态全接不住
+    //   （与 plugin-loader.js 同口径）。
+    re: DANGER_PATTERNS.builtinModuleBypass,
     title: 'process.getBuiltinModule / process.binding（绕过模块导入检查）',
     why: 'Node 22+ 的 process.getBuiltinModule 能不经 import/require 直接拿到 fs / child_process '
       + '等模块；process.binding("fs") 是同类的内部通道，静态检查更看不见它。'
@@ -105,7 +128,7 @@ const DANGER_RULES = [
   {
     id: 'path-escape',
     level: 'block',
-    re: /\.\.\s*[\\/]|path\.join\([^)]*process\.cwd\(\)\s*,\s*['"]\.\./,
+    re: DANGER_PATTERNS.pathEscape,
     title: '向上穿越路径',
     why: '试图访问扩展目录之外的位置。扩展只应操作自己的目录或 api 提供的路径。'
   },
@@ -113,7 +136,7 @@ const DANGER_RULES = [
     id: 'dynamic-eval',
     level: 'confirm',
     // eslint-disable-next-line no-useless-escape
-    re: /\beval\s*\(|new\s+Function\s*\(|vm\.runIn/,
+    re: /\b(?:eval|Function)\b|\.constructor\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*[^;\n]*\.constructor\b|\bReflect\s*\.\s*construct\s*\(|\(\s*0\s*,\s*eval\s*\)\s*\(|vm\s*\.\s*runIn/,
     title: '动态执行（eval / new Function）',
     why: '入参若可被外部影响，等于任意代码执行。计算器这类"只算数字表达式"是正当用法，'
       + '但请确保入参先经过严格白名单校验（例如只允许数字与运算符）。'
@@ -121,7 +144,7 @@ const DANGER_RULES = [
   {
     id: 'network',
     level: 'confirm',
-    re: /\bfetch\s*\(|https?:\/\/|require\(['"]https?['"]\)|node:https?/,
+    re: /\bfetch\b|https?:\/\/|require\(['"]https?['"]\)|node:https?/,
     title: '网络访问',
     why: '生成的扩展要联网必须有清单权限声明。请确认这是需求的必要部分，'
       + '并在 skill.json 的 permissions 里加上 web_fetch。'
@@ -138,7 +161,9 @@ const DANGER_RULES = [
     level: 'block',
     // 点号前后允许空白/换行：`process\n.env` 是合法 JS 且确实 access process.env，
     // 字面点号正则即使全文扫描也不命中，等于给闸门留了拆行绕过口。
-    re: /\bprocess\s*\.\s*env\b/,
+    // ⚠️ 2026-11-18 修（P1-3）：同时覆盖 `const { env } = process` 与 `process['env']`
+    // —— 解构赋值是模型写代码时最常见的形态之一。
+    re: DANGER_PATTERNS.envRead,
     title: '读取环境变量（process.env）',
     why: '环境变量里常有 token / 密钥（QQ_AGENT_* 系列、以及本进程继承来的任何机密）。'
       + '把环境变量的值返回给模型等于把整台机器的机密放进聊天记录 —— 与读 config.json 同等级，'
@@ -218,11 +243,16 @@ const DANGER_RULES = [
 //   · 但整份源码直接 test 又会把注释里提到的 "import fs" / "config.json" 算成命中。
 //   所以全文判定跑在脱敏文本上：既支持跨行，又不因注释误报（注释里的代码本就不执行）。
 //   行号定位仍用原文逐行做，与展示口径一致。
-function scrubComments(src) {
-  return String(src)
-    .replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length))
-    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
-}
+//
+// ⚠️ 2026-11-19 修（第四轮 P2）：改为**字符串感知**的逐字符扫描。朴素的
+//   /\/\/[^\n]*/g 不认字符串字面量 —— `const s = 'http://x'` 里的 // 会被当成
+//   注释吞掉整行余下内容，于是"危险调用与任意含 // 的字符串写在同一物理行"
+//   就能让 block 档完全失明（实测：把 http:// 换成不含 // 的字符串立刻恢复命中）。
+//   现在只在**代码上下文**里剥注释；'…' / "…" / `…` 内部原样保留。模板串的
+//   ${} 插值段按代码处理（里面可以再嵌字符串、注释与模板），早闭/错配只会
+//   朝着"少剥注释"的方向偏 —— 后果是多报（false positive），不会漏报。
+// scrubComments 的实现已提为共享模块 src/comment-strip.js —— 与 plugin-loader
+// 的准入闸共用同一份，避免"一边脱敏、一边不脱敏"的行为漂移。
 
 /** 清单必填项与格式。 */
 const ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
@@ -598,10 +628,22 @@ function gateDanger(base, manifest, entryRel, opts) {
   const thirdParty = opts.profile === 'third-party';
 
   // 只扫代码文件（.md/.txt 里的示例代码不该触发拦截）
+  // 2026-11-19 修（修复轮复核）：scrubComments 改字符串感知逐字符扫描后比原正则
+  // 慢一个量级 —— 原实现每条规则 × 每个文件都重新 scrub 全文与每一行（大包 =
+  // 16 规则 × 200 文件 × 全文扫描），主进程会被闸门卡住数秒。改为**每个文件只
+  // scrub 一次**（全文 + 逐行），规则循环复用，结果逐字节相同。
   const srcs = [];
   for (const f of listAll(base)) {
     if (!/\.(js|mjs|cjs)$/i.test(f)) continue;
-    try { srcs.push({ path: f, text: fs.readFileSync(path.join(base, f), 'utf8') }); } catch { /* ignore */ }
+    try {
+      const text = fs.readFileSync(path.join(base, f), 'utf8');
+      srcs.push({
+        path: f,
+        text,
+        scrubbed: scrubComments(text),
+        scrubbedLines: null   // 惰性：只有进入逐行定位时才 split + scrub
+      });
+    } catch { /* ignore */ }
   }
   if (!srcs.length) {
     return { ok: false, issues: [{ level: 'block', code: 'no-code', title: '没有任何 JS 文件', why: '扩展至少需要一个可执行的入口 .js。' }] };
@@ -639,12 +681,19 @@ function gateDanger(base, manifest, entryRel, opts) {
     //   —— 旧实现因此放行，属 P1 绕过。全文判定用脱敏文本（去掉注释），详见 scrubComments。
     const useFullText = rule.level === 'block';
     for (const s of srcs) {
-      const fullHit = useFullText ? rule.re.test(scrubComments(s.text)) : false;
-      const lines = s.text.split('\n');
+      const fullHit = useFullText ? rule.re.test(s.scrubbed) : false;
+      // 惰性预计算：原文行数组 + 脱敏行数组（每文件一次，规则循环复用）
+      if (!s.lines) {
+        s.lines = s.text.split('\n');
+        s.scrubbedLines = s.lines.map((line) => scrubComments(line));
+      }
+      const lines = s.lines;
       let hit = null;
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
-        const code = line.replace(/\/\/.*$/, '');      // 去掉行尾注释，减少误报
+        // 2026-11-19 修：行尾去注释同样要字符串感知（原 /\/\/.*$/ 会把
+        // 'http://x' 当成注释吞掉，与本轮 scrubComments 的缺陷同源）
+        const code = s.scrubbedLines[i];
         if (!rule.re.test(code)) continue;
         // 跳过明显的注释整行
         if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
@@ -653,7 +702,10 @@ function gateDanger(base, manifest, entryRel, opts) {
       }
 
       // block：全文命中即拦（含逐行定位不到的跨行情形）；confirm/notice 保持原逐行语义。
-      if (useFullText ? !fullHit : !hit) continue;
+      // 2026-11-19 修（第四轮 P2）：原来对 block 档只认 fullHit，上面逐行算出的
+      // hit 在这条分支被丢弃 —— 脱敏一旦被致盲，逐行这个本可兜底的通道也一起失效。
+      // 改为"全文或逐行任一命中即拦"（设计意图本是如此）。
+      if (useFullText ? (!fullHit && !hit) : !hit) continue;
       issues.push({
         level,
         code: rule.id,
@@ -694,9 +746,13 @@ function gateContract(manifest, entryRel, base) {
   //    possibly-missing / registered-not-declared 两道对账从此全部空转，
   //    "清单声明 A、代码注册 B"静默穿过。等长脱敏后两头都对得上。
   const extractRegisterBlocks = (src) => {
-    const scrubbed = src
-      .replace(/\/\/[^\n]*/g, (m) => ' '.repeat(m.length))
-      .replace(/\/\*[\s\S]*?\*\//g, (m) => ' '.repeat(m.length))
+    // 2026-11-25 修（BUG-2）：原先用两条朴素正则剥注释 —— 字符串里的 `//`
+    // （如 `description:'http://docs...'`）会被当成行注释抹到行尾，本行余下的
+    // `});` 一并消失，括号永远配不平 → registerTool 调用取不到 →
+    // id-mismatch / register-missing-execute 两道对账静默空转。
+    // 改用共享的 scrubComments（字符串/模板插值感知、非 collapse 为等长替换，
+    // 索引仍与原 src 一一对应），剥完注释再把字符串内容换成等长 X 占位。
+    const scrubbed = scrubComments(src)
       .replace(/'(?:\\.|[^'\\\n])*'/g, (m) => `'${'X'.repeat(Math.max(0, m.length - 2))}'`)
       .replace(/"(?:\\.|[^"\\\n])*"/g, (m) => `"${'X'.repeat(Math.max(0, m.length - 2))}"`)
       .replace(/`(?:\\.|[^`\\])*`/g, (m) => `\`${'X'.repeat(Math.max(0, m.length - 2))}\``);
@@ -727,7 +783,27 @@ function gateContract(manifest, entryRel, base) {
   // 注册块缺 execute：回调键名写错（如 handler: / run:）会让工具在加载器注册失败，
   // **整个扩展**加载失败，UI 只能看到 v0.0.0 占位 —— 实战事故（2026-10-06 bmi-helper
   // 适配）：模型写了 handler:，五道闸全放行，装上去才炸。闸门必须拦在装之前。
-  const noExecute = blocks.filter((b) => !/\bexecute\b/.test(b) && /['"`]?[a-zA-Z_$][\w$]*['"`]?\s*:/.test(b));
+  // 2026-11-18 修（P2）：带 `...spread` 的注册块无法静态判断 execute 在不在（常见
+  // `api.registerTool({ ...t, name:'x' })`），原来会误判成"缺 execute"并一票否决。
+  // 2026-11-25 修（P2）：旧实现用 `\bexecute\b` 全块匹配，description:'execute a thing'
+  // 或注释里提到 execute 就会让错误键名（handler:/run:）过闸 —— 正是这条规则要防的事故。
+  // 先把字符串字面量与注释等长脱敏（保留长度/位置，不改结构），再只认真正的键名形态
+  // （execute: / execute( / async execute）。
+  const stripStringsAndComments = (s) => s
+    .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, (m) => m.replace(/[^\n]/g, ' '))
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '));
+  const noExecute = blocks.filter((b) => {
+    if (/\.\.\./.test(b)) return false;
+    // 2026-11-26 复审（P2）：字符串脱敏会把带引号的**合法键名** `'execute': fn`
+    // 也抹成空格，导致合法扩展被 block 级拒绝。带引号键名是 JS 合法写法
+    // （从 JSON 迁移的代码尤甚）。放在脱敏判断之前，作为独立放行条件 ——
+    // `'execute':` 的形态不可能是字符串值里的普通文字（值后面不会紧跟冒号）。
+    if (/['"`]\s*execute\s*['"`]\s*:/.test(b)) return false;
+    const code = stripStringsAndComments(b);
+    if (/\bexecute\s*(?::|\()/.test(code) || /\basync\s+execute\b/.test(code)) return false;
+    return /['"`]?[a-zA-Z_$][\w$]*['"`]?\s*:/.test(code);
+  });
   for (const b of noExecute) {
     const idm = b.match(/id\s*:\s*['"`]([^'"`]+)['"`]/);
     issues.push({
@@ -738,14 +814,27 @@ function gateContract(manifest, entryRel, base) {
     });
   }
 
+  // 2026-11-18 修（P2）：入口里若有**本地相对 import**，registerTool 很可能在子文件里
+  // （结构闸明确允许 200 个文件）。这时不能一票否决，降级为"请人工确认"。
+  const hasLocalImports = /\bimport\s[^;]*?from\s*['"]\.\.?\//.test(entrySrc)
+    || /\brequire\s*\(\s*['"]\.\.?\//.test(entrySrc);
   if (declared.length && !sawRegisterCall) {
-    issues.push({
-      level: 'block', code: 'declared-not-registered',
-      title: `清单声明了 ${declared.length} 个工具，但入口没有 registerTool 调用`,
-      why: `清单 tools[] 只是元数据，真正让模型看见工具的是 api.registerTool()。`
-        + `请在入口里为 ${declared.join('、')} 各写一次 api.registerTool({ id: ... }) —— `
-        + `注意 id 会被自动加上 "${manifest.id}__" 前缀。`
-    });
+    if (hasLocalImports) {
+      issues.push({
+        level: 'confirm', code: 'declared-not-registered-imported',
+        title: `清单声明了 ${declared.length} 个工具，入口本身没有 registerTool（但入口 import 了本地文件）`,
+        why: 'registerTool 可能写在被 import 的子文件里 —— 静态只扫入口时无法确认。'
+          + '请确认这些工具确实会被注册（装上后可打开「插件/技能」页看工具是否出现）。'
+      });
+    } else {
+      issues.push({
+        level: 'block', code: 'declared-not-registered',
+        title: `清单声明了 ${declared.length} 个工具，但入口没有 registerTool 调用`,
+        why: `清单 tools[] 只是元数据，真正让模型看见工具的是 api.registerTool()。`
+          + `请在入口里为 ${declared.join('、')} 各写一次 api.registerTool({ id: ... }) —— `
+          + `注意 id 会被自动加上 "${manifest.id}__" 前缀。`
+      });
+    }
   } else if (declared.length && sawRegisterCall && registered.size) {
     // registered 非空 = 从源码里真的提取到了字面量 id，可以对账了。
     const missing = declared.filter((d) => !registered.has(d));
@@ -810,10 +899,20 @@ function gateContract(manifest, entryRel, base) {
  *     闸门文案推荐 api.storage()，但 createSkillApi 与本表都没有它 —— 模型按文案改
  *     用 storage 反而撞上 unknown-api，两头死路。现在 storage 已真实实现，
  *     表里必须保留。 */
-const KNOWN_APIS = new Set([
+export const KNOWN_APIS = new Set([
   'registerTool', 'config', 'isSkillActive', 'capability', 'hasCapability',
-  'storage', 'log', 'warn', 'error', 'fetch', 'utils'
+  'storage', 'log', 'warn', 'error', 'fetch', 'utils',
+  // 2026-11-18 修（P2）：这几个 createSkillApi 早就提供了，但表里漏了 ——
+  // 模型按闸门文案会主动避开正当入口，用户还要为一个假问题点"确认"。
+  'tools', 'getTool', 'callTool', 'panel',
+  // 2026-11-26 终审（P3）：qqCall 是 createSkillApi 的真实成员（需 qq_sticker 权限）。
+  //   漏在表外时闸门会误报“本机没有该 API”，把正当写法判成水土不服。
+  'qqCall'
 ]);
+
+/** 本地 createSkillApi 真正认的权限值（plugin-loader.js 的 has('...') 调用）。
+ *  与 KNOWN_APIS 同理：漏一个只会造成假告警，但会误导模型删掉正当能力。 */
+export const KNOWN_PERMISSIONS = new Set(['web_fetch', 'qq_sticker']);
 
 function gateEnv(base, manifest, entryRel, env) {
   const issues = [];
@@ -884,14 +983,13 @@ function gateEnv(base, manifest, entryRel, env) {
 
   // ④ permissions 里有本地不认的值 —— 声明了也不会生效，容易让人误以为"已授权"
   const perms = Array.isArray(manifest.permissions) ? manifest.permissions.map(String) : [];
-  const knownPerms = new Set(['web_fetch']);
-  const badPerms = perms.filter((p) => !knownPerms.has(p));
+  const badPerms = perms.filter((p) => !KNOWN_PERMISSIONS.has(p));
   if (badPerms.length) {
     issues.push({
       level: 'notice',
       code: 'unknown-permission',
       title: `清单声明了本地不认的权限：${badPerms.join('、')}`,
-      why: `本地权限白名单只有：${[...knownPerms].join(' / ')}。`
+      why: `本地权限白名单只有：${[...KNOWN_PERMISSIONS].join(' / ')}。`
         + `${badPerms[0]} 不会被授予 —— 依赖它的代码会拿到拒绝（fetch 会直接 reject）。`
     });
   }

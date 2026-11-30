@@ -47,7 +47,6 @@ export function setup(a) {
       type: 'object',
       properties: {
         query: { type: 'string', description: '关键词，中文即可，例如「生日 聚餐」。可用空格分隔多个词。' },
-        chatKey: { type: 'string', description: '可选，限定 group:群号 / private:QQ号；不填则全库检索。' },
         limit: { type: 'number', description: '返回块数，默认 5，最多 12。' }
       },
       required: ['query']
@@ -56,9 +55,13 @@ export function setup(a) {
       const query = String(args?.query ?? '').trim();
       if (!query) return { content: '需要一个检索关键词。', isError: true };
 
+      // 2026-11-24 修（P2）：chatKey 锁定为当前会话 —— 原先模型传的 args.chatKey 优先于
+      //   ctx.chatKey 且能力层零校验，群 A 成员让模型传 group:群B / private:QQ号，
+      //   另一群甚至私聊的记忆碎片就被发进当前群（跨会话信息泄露）。能力层本身
+      //   支持显式 chatKey（数据移植模块在用），所以闸加在工具层。
       const r = await callCapability('memory.search', {
         query,
-        chatKey: args?.chatKey || ctx?.chatKey || null,
+        chatKey: ctx?.chatKey || null,
         limit: args?.limit
       });
       if (!r.ok) return { content: `检索失败：${r.error || '未知原因'}`, isError: true };
@@ -74,7 +77,7 @@ export function setup(a) {
     id: 'memory_archive',
     name: '翻阅聊天归档',
     description:
-      '按天/时段打开完整聊天归档（原始存档切片，支持分页）。先用 memory_search 命中、拿到具体日期后再用 mode=day 调这一天；不确定有哪些天就 mode=list。一次最多约 40 条，用 offset/nextOffset 往前翻。',
+      '按天/时段打开完整聊天归档（原始存档切片，支持分页），只能看当前这个会话/群的记录。先用 memory_search 命中、拿到具体日期后再用 mode=day 调这一天；不确定有哪些天就 mode=list。一次最多约 40 条，用 offset/nextOffset 往前翻。',
     category: 'knowledge',
     requires: ['memory.archive'],
     parameters: {
@@ -85,7 +88,7 @@ export function setup(a) {
           enum: ['list', 'day', 'range', 'count'],
           description: 'list=列出有哪些天；day=读某一天；range=读一个区间；count=统计某词出现次数。'
         },
-        chatKey: { type: 'string', description: 'group:群号 / private:QQ号；不填用当前会话。' },
+        chatKey: { type: 'string', description: '已废弃（安全限制）：只能看当前会话，此参数会被忽略。' },
         day: { type: 'string', description: 'YYYY-MM-DD，mode=day 时必填。' },
         dayFrom: { type: 'string', description: 'YYYY-MM-DD，mode=range 的起始日。' },
         dayTo: { type: 'string', description: 'YYYY-MM-DD，mode=range 的结束日。' },
@@ -96,9 +99,11 @@ export function setup(a) {
       required: ['mode']
     },
     async execute(ctx, args) {
+      // 2026-11-24 修（P2）：同 memory_search —— 归档原文比检索碎片更敏感，chatKey
+      //   只认当前会话，忽略模型传的 args.chatKey。
       const r = await callCapability('memory.archive', {
         mode: args?.mode || 'list',
-        chatKey: args?.chatKey || ctx?.chatKey || null,
+        chatKey: ctx?.chatKey || null,
         day: args?.day,
         dayFrom: args?.dayFrom,
         dayTo: args?.dayTo,

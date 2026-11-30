@@ -3,7 +3,7 @@
 // 插件契约不变：bili.js / douyin.js 继续以同名导出转发这些函数。
 import fs from 'node:fs';
 import path from 'node:path';
-import { withinWindow } from '../../src/elapsed.js';
+import { withinWindow, expiredSinceFile } from '../../src/elapsed.js';
 import { safeFetchBinaryToFile } from '../../src/safe-fetch.js';
 
 /**
@@ -34,14 +34,15 @@ export function safeName(name, maxLen = 80) {
 /** 清理目录里超过 maxAgeMs 的旧文件（best-effort，任何异常吞掉）。skipNames 用于保留状态文件。 */
 export function cleanupDir(dir, maxAgeMs, { skipNames = [] } = {}) {
   try {
-    const cutoff = Date.now() - maxAgeMs;
+    // 2026-11-27：文件 mtime 用 expiredSinceFile（带时钟偏差容差），逐文件判过期
+    const isExpired = (mtimeMs) => expiredSinceFile(mtimeMs, maxAgeMs);
     const skip = new Set(skipNames);
     for (const f of fs.readdirSync(dir)) {
       if (skip.has(f)) continue;
       const full = path.join(dir, f);
       try {
         const st = fs.statSync(full);
-        if (st.isFile() && st.mtimeMs < cutoff) fs.unlinkSync(full);
+        if (st.isFile() && isExpired(st.mtimeMs)) fs.unlinkSync(full);
       } catch { /* 单个文件失败忽略 */ }
     }
   } catch { /* 目录不存在等，忽略 */ }

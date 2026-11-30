@@ -154,12 +154,26 @@ export function normalizePanelAsset(raw) {
  * 拼出插件页面的只读 URL。**前后端共用这一份**，避免两边各拼一次拼出分歧。
  * id 或路径不合法时返回 ''（调用方据此显示"这个入口打不开"）。
  */
+/**
+ * 安全编码单个路径段：剔除孤立 UTF-16 代理项后再 encodeURIComponent。
+ * encodeURIComponent 遇到 \uD800（无配对低代理）会抛 URIError；畸形清单里
+ * 这类字符一旦进入 panelUrl，异常会冒泡到 loadSkillRoot 中断整批技能加载。
+ * 剔除后正常字符编码结果字节不变（N1 修）。
+ */
+function encodeSeg(segs) {
+  let s = String(segs ?? '');
+  // 分别去掉孤立的高/低代理项；成对的代理项（真实 emoji 等）保留。
+  s = s.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, '')
+       .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+  return encodeURIComponent(s);
+}
+
 export function panelUrl(id, relPath) {
   const safeId = String(id ?? '').trim();
   if (!ID_RE.test(safeId)) return '';
   const segs = String(relPath ?? '').split('/').filter(Boolean);
   if (!segs.length) return '';
-  return `${PANEL_ROUTE_PREFIX}/${encodeURIComponent(safeId)}/${segs.map(encodeURIComponent).join('/')}`;
+  return `${PANEL_ROUTE_PREFIX}/${encodeURIComponent(safeId)}/${segs.map(encodeSeg).join('/')}`;
 }
 
 /**
@@ -171,7 +185,7 @@ export function panelDataUrl(id, relPath = PANEL_DATA_FILE) {
   if (!ID_RE.test(safeId)) return '';
   const segs = String(relPath ?? '').split('/').filter(Boolean);
   if (!segs.length) return '';
-  return `${PANEL_ROUTE_PREFIX}/${encodeURIComponent(safeId)}/${PANEL_DATA_SEGMENT}/${segs.map(encodeURIComponent).join('/')}`;
+  return `${PANEL_ROUTE_PREFIX}/${encodeURIComponent(safeId)}/${PANEL_DATA_SEGMENT}/${segs.map(encodeSeg).join('/')}`;
 }
 
 /**

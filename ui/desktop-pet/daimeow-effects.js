@@ -930,7 +930,9 @@ function applyHandoff(at) {
   const targets = captureProps();
   const centers = pawCentersOnScreen();
   const handIn = (snapshots, index) => [...snapshots].find(([el]) => handIndex(el) === index)?.[1];
-  const neutral = (index, fallback) => centers?.[index] ? { ...fallback,
+  // currentScale<=0 时下面的除法会得到 NaN（CSS 忽略 → 道具停旧位一帧）——
+  // 与 propSnapshot 的保护同口径，缩放不可用就直接回退到 fallback。
+  const neutral = (index, fallback) => centers?.[index] && currentScale > 0 ? { ...fallback,
     left: (centers[index][0] - currentCX) / currentScale, top: (centers[index][1] - currentCY) / currentScale,
     width: CHIPS_HAND_W, rotation: 0 } : fallback;
   for (const el of elements) {

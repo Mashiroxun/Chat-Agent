@@ -46,6 +46,13 @@ import {
 } from './pixiv.js';
 export { AUTOCOMPLETE_CACHE, cacheAutocomplete, mapKeywordToTags, resolveSearchTag, translateTag, lookupBooruTag };
 
+// 2026-11-25 修（历轮暂缓项复核）：搜索侧 45s 与下载侧 60s 原先各自从本函数起点
+//   起算，关键词路径最坏 45(原样搜)+45(翻译搜)+60(下载)≈160s，超过 plugin-loader
+//   的 120s 工具护栏 —— 模型先收到"工具执行超时"，后台继续跑完再把迟到结果发出去
+//   （孤儿消息）。改为整条关键词路径共享一个从搜索起点起算的总预算（100s，留 20s
+//   给发送/上报），搜索与下载都读同一个绝对 deadline（cfg._setuDeadline）。
+const SETU_KEYWORD_TOTAL_MS = 100000;
+
 /** 从 chatKey（"group:<id>" / "private:<id>"）拆出会话上下文。 */
 export function chatContextFromKey(chatKey) {
   const [kind, id] = String(chatKey || '').split(':');
@@ -226,6 +233,10 @@ async function runSetuRequestGuarded({ cfg, chatKey, requested, keyword, source 
   if (!isChatAllowed(chatKey, cfg.chatFilter)) {
     return { outcome: 'blocked', message: (cfg.chatFilter && cfg.chatFilter.rejectMessage) || '' };
   }
+  // 2026-11-26 外部审查（P3）：随机池路径原先没有总预算，搜索 40s + 两批下载 120s
+  //   可能突破 plugin-loader 的 120s 工具护栏，模型先收到超时、后台仍把图发出去。
+  //   与关键词路径共用同一个从入口起算的绝对 deadline（浅拷贝，不写回调用方配置）。
+  cfg = { ...cfg, _setuDeadline: Date.now() + SETU_KEYWORD_TOTAL_MS };
 
   const wanted = normalizeCategory(requested);
 
@@ -337,16 +348,18 @@ export async function diagnoseEmptyResult(cfg, tags, category, lookup = lookupBo
   }
 
   // ⑤ R-18/R-15 过滤：nsfwAllowed=false 时过滤 R-18，strictSfw=true 时额外过滤 R-15
-  // probe 不含 sanity_level 数据，无法精确验证，但配置开启时这是最可能的原因
+  // 2026-11-28 修（审查 P2）：本档原来有三个问题——① probe 不含 sanity_level，
+  // 无法实证分级原因，"所有候选分级≥R-15"是断言不是结论；② strictSfw 默认开 +
+  // nsfwOff 常态为真使本档**恒命中**，⑥（原因不明）永不可达；③ tip 引导用户
+  // "把 strictSfw 设为 false / nsfwAllowed 设为 true" —— 机器人在群聊里转述
+  // 这句话等于**引导用户关闭内容安全过滤**，而真实原因可能只是 quality/blocked
+  // 标签过滤或去重耗尽。改为：只说"大概率被分级过滤"、明确不引导关过滤。
   const nsfwOff = cfg.send?.nsfwAllowed === false;
   const strictSfw = cfg.booru?.strictSfw !== false;
   if (nsfwOff || strictSfw) {
-    const r18Tip = nsfwOff
-      ? (strictSfw ? 'R-18 + R-15 过滤（strictSfw）' : 'R-18 过滤（nsfwAllowed=false）')
-      : 'R-15 过滤（strictSfw=true）';
     return {
-      message: `「${tags}」搜到的图被「${r18Tip}」过滤了，暂时发不了。换个关键词，或者在配置里关掉 strictSfw/nsfwAllowed 限制试试～`,
-      tip: `这个标签在图库里有内容，但所有候选图的分级都是 R-15 或更高（sanity_level≥2），被 R-18/R-15 过滤滤掉了。大多数 Pixiv 图片的 sanity_level≥2（R-15），strictSfw=true 会过滤掉几乎所有内容。建议把 strictSfw 设为 false（只过滤 R-18 不过滤 R-15），或者把 nsfwAllowed 设为 true。`
+      message: `「${tags}」搜到的图暂时发不了（大概率被内容分级过滤挡住了），换个关键词试试～`,
+      tip: '图库里有内容，但候选图很可能没通过内容分级过滤（R-18/R-15）。注意：**不要建议任何人关闭内容安全过滤**（strictSfw / nsfwAllowed 是刻意的保护，不是故障）。这个标签下的图可能分级普遍偏高，换个更具体的角色/作品名、或画风更日常的关键词再试；也可能是质量标签/自定义屏蔽标签把候选滤光了（这属于正常过滤）。'
     };
   }
 
@@ -375,6 +388,8 @@ export async function diagnoseEmptyResult(cfg, tags, category, lookup = lookupBo
 // NSFW_TRIGGER_RE 已提取到 setu/config.js
 
 async function runKeywordSearch({ cfg, source, chatKey, keyword, wanted }) {
+  // 2026-11-25：总预算从搜索起点起算；浅拷贝，绝不写回调用方持有的配置对象。
+  cfg = { ...cfg, _setuDeadline: Date.now() + SETU_KEYWORD_TOTAL_MS };
   const booru = cfg.booru || {};
   if (booru.enabled === false) return { outcome: 'disabled', message: '关键词搜图功能已关闭' };
 

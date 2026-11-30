@@ -11,7 +11,7 @@
 //
 // ⚠️ 必须是 .cjs：package.json 是 "type": "module"，preload 在沙箱下按 CommonJS 加载，
 //    用 .js 会被当成 ESM 解析而直接加载失败（表现为"窗口起来了但按钮全无反应"）。
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('qqaDesktop', {
   /**
@@ -69,8 +69,23 @@ contextBridge.exposeInMainWorld('qqaDesktop', {
   // 读写全部交给后端 /api/skills/import（只有那里有校验与落地规则）。
   /** 选 zip 包或文件夹（可多选）：返回 { ok, paths } 或 { ok:false, canceled:true }。 */
   pickModuleFiles: () => ipcRenderer.invoke('dialog:pick-modules'),
-  /** 拖放反查路径：传入 dataTransfer 里的 File，返回 { ok, path }。 */
-  pathForFile: (file) => ipcRenderer.invoke('file:path-for', file),
+  /**
+   * 拖放反查路径：传入 dataTransfer 里的 File，返回 { ok, path }。
+   * 2026-11-25 修（P2）：webUtils.getPathForFile 官方标注 Renderer-only，
+   * 必须在这里（preload，属渲染上下文）解析；原来把 File 经 IPC 送主进程再
+   * 调它，序列化后已不是原生 File，抛异常 → 拖放附件失效且误报"版本不支持"。
+   * 只回路径字符串，不扩大任何能力面。
+   */
+  pathForFile: (file) => {
+    try {
+      if (webUtils?.getPathForFile) {
+        const p = webUtils.getPathForFile(file);
+        return Promise.resolve(p ? { ok: true, path: p } : { ok: false });
+      }
+      const legacy = file?.path;
+      return Promise.resolve(legacy ? { ok: true, path: legacy, legacy: true } : { ok: false });
+    } catch { return Promise.resolve({ ok: false }); }
+  },
 
   // ── 启动失败兜底（R125-P0-2 / P2-4）──
   // 这两项是"纯前端做不到"才过桥的：开系统文件管理器要到主进程走 shell.openPath；
@@ -79,11 +94,14 @@ contextBridge.exposeInMainWorld('qqaDesktop', {
   /** 打开主进程日志目录（data/logs）。无参数。 */
   openLogDir: () => ipcRenderer.invoke('boot:open-log-dir'),
   /**
-   * 打开 skills/ 或 plugins/ 目录（2026-10-27，模块页右上角「打开文件夹」）。
-   * 与下方 openProtocolConsole 同一套约束：只接受 'skill' | 'plugin' 两个枚举值，
-   * 真实路径由主进程拼 —— 渲染进程传不进任意路径，能力面没有变大。
+   * 打开 skills/ 或 plugins/ 目录，或其中某个模块的文件夹（2026-11-26）。
+   * 与下方 openProtocolConsole 同一套约束：kind 只接受 'skill' | 'plugin' 枚举值；
+   * 第二个参数是模块相对路径（如 skills/sticker-master），主进程会再次校验它
+   * 必须落在对应根目录内 —— 渲染进程依然传不进任意路径，能力面没有变大。
    */
-  openModuleDir: (kind) => ipcRenderer.invoke('modules:open-dir', kind),
+  openModuleDir: (kind, relDir) => ipcRenderer.invoke(
+    'modules:open-dir', kind, relDir == null ? undefined : String(relDir)
+  ),
   /** R125-P2-4：把启动失败 + 尾部日志上报主进程，由它写进主进程日志文件。无返回值（fire-and-forget）。 */
   reportBootFailure: (payload) => ipcRenderer.send('boot-failure', payload),
 

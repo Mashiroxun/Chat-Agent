@@ -21,7 +21,8 @@
 #   回退全量包 → 但回退的前提是 Release 里有全量包（src/self-update.js 里 picked.full），
 #   没有就抛一条用户看不懂的基线错误。窗口长度取决于人工何时上传全量包。
 #   建成 draft 后：draft 不进 releases/latest，客户端 resolveRelease 拿到的是上一版
-#   Release → compareSemver 判定"已是最新" → 什么都不下载，绝不会报基线错误。
+#   Release；若此时点「一键更新」，服务端会比对 version.json 并明确回「新版本正在发布中，
+#   请稍后重试」—— 绝不开始下载半套资产，也不会只说一句误导人的「已是最新」。
 #   人工上传全量包后执行 gh release edit <tag> --draft=false 发布，两件事才对得上。
 #
 # 演练：workflow_dispatch 的 dry_run=true 会跳过所有 gh release 操作，
@@ -214,8 +215,9 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG 已存在：保留现状，补丁资产由下一步上传"
           else
-            # --draft 是关键：draft 不进 releases/latest，客户端此时拿到上一版 Release，
-            # 判定"已是最新"，绝不会在只有补丁、没有全量包的状态下开始下载。
+            # --draft 是关键：draft 不进 releases/latest，客户端此时拿到上一版 Release；
+            # 即使点了「一键更新」也只会得到「新版本正在发布中」，绝不会在只有补丁、
+            # 没有全量包的状态下开始下载。
             gh release create "$TAG" --draft --title "$TAG" --notes-file dist/release-notes.md
           fi
           # ::warning:: 必须发到 stdout（annotation），不能写进 summary 文件 ——
@@ -233,7 +235,7 @@ jobs:
             else
               echo "- 补丁：未产出（${SKIP_REASON:-见上方日志}）—— 本版只能走全量包"
             fi
-            echo "- **draft 不会出现在 \`releases/latest\`，客户端此刻显示「已是最新」，不会下载失败。**"
+            echo "- **draft 不会出现在 \`releases/latest\`；此时点「一键更新」会提示「新版本正在发布中」，不会下载半套资产。**"
             echo ""
             echo "接下来在本机执行（顺序不能反）："
             echo ""
@@ -310,5 +312,5 @@ jobs:
             fi
             echo ""
             echo "> 客户端只读 main 上的 version.json；若本 tag 未合入 main，用户端不会提示更新。"
-            echo "> Release 在 --draft=false 之前不进 releases/latest，客户端会显示「已是最新」而不是下载失败。"
+            echo "> Release 在 --draft=false 之前不进 releases/latest；此时点一键更新会明确提示「新版本正在发布中」，不会下载失败。"
           } >> "$GITHUB_STEP_SUMMARY"

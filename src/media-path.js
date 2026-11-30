@@ -31,7 +31,12 @@ import { DATA_DIR } from './config.js';
 
 /** 我们自己的媒体缓存根（按 kind 区分命名规则）。 */
 const ROOTS = {
-  image: [{ dir: () => path.join(DATA_DIR, 'image-cache'), re: /^[0-9a-z]{1,12}\.(?:png|jpe?g|gif|webp|bmp)$/i }],
+  // 2026-11-23 修（P2）：与 image-cache.js 的 CACHE_FILE_RE 统一。缓存文件名 2026-11-18
+  // 起改为 sha1 前 16 位 hex，旧白名单 {1,12} 放不过 16 位新命名，索引缺失时走
+  // resolveCachedMediaPath 兜底的图全被拒。{8,32} 同时兼容旧 6-7 位? —— 不，旧名是
+  // base36 6-7 位；但旧文件在 index.json 里有映射、走 lookupCachedImage 命中，不经此
+  // 白名单。这里对齐 image-cache 的现行规则，避免两处口径再次漂移。
+  image: [{ dir: () => path.join(DATA_DIR, 'image-cache'), re: /^[0-9a-f]{8,32}\.(?:png|jpe?g|gif|webp|bmp)$/i }],
   video: [{ dir: () => path.join(DATA_DIR, 'video-cache'), re: /^v_[0-9a-f]{16}\.mp4$/i }]
 };
 

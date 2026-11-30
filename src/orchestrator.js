@@ -9,14 +9,14 @@
 // 同一会话（群/私聊）同时最多一个运行；运行期间新消息只写 JSON（未读），不叠加触发。
 // 不同会话之间并行，受 maxConcurrentRuns 全局限流。
 import { getConfig, storeConfigForChat, personaForChat, commandMuteTier, isChatAllowed, getConfigVersion, DATA_DIR } from './config.js';
-import { withinWindow } from './elapsed.js';
+import { withinWindow, expiredSince } from './elapsed.js';
 import { routeThinking, escalateForTools } from './thinking-route.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { vendorOfConfig } from './model-prices.js';
-import { randInt, normalizeMessageList } from './util.js';
+import { randInt, normalizeMessageList, safeSlice, finiteOr } from './util.js';
 import { buildSystemPrompt, buildUserPrompt, resolveContextTier, isAtMe } from './prompt.js';
-import { chatCompletion, chatCompletionWithRetry, addUsage, isRetryableError } from './llm.js';
+import { chatCompletion, chatCompletionWithRetry, addUsage, isRetryableError, usageHasCacheField } from './llm.js';
 import { buildToolDefs, toOpenAiTools, executeTool } from './tools.js';
 import { effectiveVisionEnabled } from './vision-scan.js';
 import { currentProviders } from './providers.js';
@@ -32,7 +32,15 @@ import { logger } from './logger.js';
 import { checkBanState, noteUnmuted, onBanStateChange } from './ban-state-client.js';
 import { stickerGraceDecision } from './sticker-grace.js';
 import { cacheLocalImage } from './image-cache.js';
-import { attachReasoning } from './reasoning-history.js';
+import { attachReasoning, sessionReasoning } from './reasoning-history.js';
+
+// ── 触发判定要看的未读条数上限（2026-11-29 BUGHUNT-Z4 BUG-1，P1）────────────
+// 此前判定（档位预判 / @ 命中 / 禁言期 strongCall）只看最新 200 条，而取件
+// （drainUnread）会取走全部未读、再保留最近 300 条作触发批。两个上限不一致，
+// 导致积压 201~300 条时，落在判定视野之外的明确 @ 被判成"未触发"，紧接着却被
+// drainUnread 取走并置为已读 —— **机器人对明确 @ 永不回复，日志只留"档位 0"**。
+// 判定视野必须 ≥ 保留范围，统一为 300（与下面的 TRIGGER_BATCH_MAX 同值）。
+const TRIGGER_PEEK_MAX = 300;
 
 // ── 缓存条数上限（报告3 L3，2026-10-17）───────────────────────────────────
 //
@@ -64,6 +72,21 @@ const MUTE_CACHE_TTL_MS = 15000;
 //    reverify 判据里 `>= undefined` 恒为 false，禁言复检整条链路静默失效
 //    （表现为"解禁了机器人还当禁言"，且四个复检用例全红）。按上游原版补回。
 const MUTE_REVERIFY_MS = 60000;
+
+/**
+ * 记一次工具调用：总数与**按工具名的累计明细**同步递增。
+ * 明细必须跨手动重试累计（重试只清 messages，不清这里），否则同名工具在
+ * 重试前后各调用一次会被账本基线误判成 0 增量（tests/retry-billing 回归）。
+ */
+function noteToolCall(session, name) {
+  session.toolCalls = (Number(session.toolCalls) || 0) + 1;
+  const key = String(name ?? '').trim();
+  if (!key) return;
+  if (!session.toolCallCounts || typeof session.toolCallCounts !== 'object' || Array.isArray(session.toolCallCounts)) {
+    session.toolCallCounts = Object.create(null);
+  }
+  session.toolCallCounts[key] = (Number(session.toolCallCounts[key]) || 0) + 1;
+}
 
 // ── 「从控制台插话」的发送身份与捕获发送器 ───────────────────────────────
 //
@@ -148,7 +171,7 @@ export function buildOwnerAttachments(files, { chatKey, mid }) {
         bytes = buf.length;
         const take = Math.min(ATTACH_INLINE_CHARS, inlineBudget);
         truncated = bytes > take;
-        text = buf.toString('utf8').slice(0, take);
+        text = safeSlice(buf.toString('utf8'), take);   // 按码点截，不劈开 emoji 代理对
         inlineBudget -= text.length;
         inlineChars += text.length;
       } catch (error) {
@@ -224,6 +247,33 @@ export function createCaptureSender(chatKey, capture) {
       push({ type: 'media', chatKey: String(ck || chatKey), segments: Array.isArray(segments) ? segments : [] });
       return { ok: true, message_id: null };
     },
+    // 2026-11-23 修（P2）：桌宠/控制台 capture 这条路径原来只有 sendTextBatch /
+    //   sendSticker / sendImage / sendMedia / poke，模型调 react_message、撤回、
+    //   合并转发时直接 TypeError（工具失败、模型重试烧轮次）。补齐成与 SendQueue
+    //   同构的最小实现，只入账不发网络。
+    async react(ck, mid, emojiId) {
+      push({ type: 'reaction', chatKey: String(ck || chatKey), messageId: String(mid ?? ''), emojiId: String(emojiId ?? '') });
+      return { ok: true, message_id: null };
+    },
+    async recall(ck, mid) {
+      push({ type: 'recall', chatKey: String(ck || chatKey), messageId: String(mid ?? '') });
+      return { ok: true, message_id: null };
+    },
+    async sendForward(ck, nodes, opts = {}) {
+      const list = Array.isArray(nodes) ? nodes : [];
+      push({
+        type: 'forward',
+        chatKey: String(ck || chatKey),
+        count: list.length,
+        summary: String(opts?.summary || ''),
+        nodes: list
+      });
+      return { ok: true, message_id: null };
+    },
+    // 2026-11-29 审查提过"capture 的 poke 回 ok:true 是假成功"，但本仓 capture 的
+    //   约定是**所有出站方法都回 ok:true**（capture-sender.test.mjs 有回归测试锁定）：
+    //   桌宠/控制台是模拟环境，回失败会让模型以为工具坏了、反复重试把回合卡死。
+    //   保持原样，不采纳。
     async poke(ck, target) { return { ok: true }; },
     async sendSegments(ck, segments) { return this.sendMedia(ck, segments); }
   };
@@ -281,6 +331,35 @@ function isDeliverTool(name, extraIds = null) {
     if (def.category === 'media' && /^send/i.test(id)) return true;
   }
   return AUTO_END_NAME_RE.test(id) || AUTO_END_TTS_RE.test(id);
+}
+
+/**
+ * 纯互动动作（拍一拍 / 点赞 / 表情回应这类）：不是"说话"，但也不产生待办。
+ * 2026-11-26：同批里有真正的发言时，它们不该再挡住自动收尾 ——
+ *   否则 [send_poke, send_message] 会被当成"还有活要干"，模型必须再跑一轮 finish。
+ */
+function isAncillaryInteraction(name) {
+  const id = String(name || '').trim();
+  return !!id && AUTO_END_NOT_SPEECH_RE.test(id);
+}
+
+/**
+ * 触发批里「最近一次拍我」的操作者 QQ；没有就返回 null。
+ *
+ * 与 prompt.js 的 pokeMe 判定同口径：pokeSelf 真值优先（app.js 入库时按事件身份
+ * 判过），老存档没有该字段时才用文本兜底（带尾部边界，防"拍了拍 我xxx"误判）。
+ */
+function latestPokeBackTarget(triggerEntries) {
+  let target = null;
+  for (const e of Array.isArray(triggerEntries) ? triggerEntries : []) {
+    if (!e?.isPoke) continue;
+    const self = e.pokeSelf === true
+      || (e.pokeSelf == null && /拍了拍\s*我\s*$/.test(String(e?.text ?? '')));
+    if (!self) continue;
+    const uid = Number(e.senderId);
+    if (Number.isInteger(uid) && uid > 0) target = uid;   // 取最后一条（最新的拍）
+  }
+  return target;
 }
 
 // ── P3（2026-10-22）：收尾精细化 ──────────────────────────────────────────
@@ -349,6 +428,19 @@ export class Orchestrator {
     // 免得存档页长期挂着一片假"未读"。有会话触发/有新消息时一律取消。
     this.unreadFallbackTimers = new Map(); // chatKey -> timer
     this.pendingWake = new Set();      // 防抖中等待聚批的 chatKey
+    // chatKey -> 待复活的会话 id。⚠️ 2026-11-18 修（P1-13）：原来 reuseSessionId 只活在
+    //   scheduleWake 的闭包里，同群新消息触发的那次 scheduleWake 会 clearTimeout 掉带
+    //   reuse 的定时器，新定时器却没有 reuse —— 被复活的会话既不在 activeRuns 也不在
+    //   pendingSessions，永久停在 running（UI 删不掉、中止报"不在运行"），只能重启恢复。
+    this.pendingReuse = new Map();
+    // 2026-11-29（SILENT-4 BUG-3）：chatKey -> 原地重试恢复出来的 trigger id 集合。
+    //   wake 取触发批时会截到最近 300 条，这批 id 若较老会被截掉、却又已被 drain
+    //   标成已读 —— 重试轮 40 条消息永久不回复。存下来供取件时优先保留。
+    this.pendingRetryIds = new Map();
+    // chatKey -> { proactive, manual }：防抖重试要透传的唤醒语义（2026-11-28 加）。
+    // 原来并发满/等待重试经 scheduleWake 绕一圈后 proactive/manual 丢失，
+    // 主动开话题的重试会按普通消息唤醒走（期间无未读就直接 aborted 收尾）。
+    this.pendingWakeFlags = new Map();
     this.pendingSessions = new Map();  // chatKey -> waiting sessionId（防抖期可见的“等待中”会话）
     this.predictRolls = new Map();     // chatKey -> 随机档预判的钉住骰子值（批次结束清除）
     // chatKey -> { items: Array, ran: boolean }
@@ -493,9 +585,17 @@ export class Orchestrator {
     if (Array.isArray(s.sent) && s.sent.length > 0) return { ok: false, reason: '该会话已发出过消息，重试会导致重复发言' };
     if (this.runningChats.has(s.chatKey) || this.startingChats.has(s.chatKey)) return { ok: false, reason: '该会话正在运行中' };
     // 把触发批重新标记为未读（消息本体一直在存档里，只是当初被 drain 置了已读）。
-    // triggerText 里的文本可能因改名/截断对不上，按会话起止时间窗恢复更稳。
-    const restored = this.store.markUnreadInWindow(s.chatKey, s.startedAt, s.endedAt || s.startedAt);
+    // ⚠️ 2026-11-18 修（P2）：优先按**触发批的 id** 精确恢复。原来只按起止时间窗，
+    //   会把"失败会话运行期间到达、并且已经被后续 drain 会话正常回复过"的消息
+    //   一起翻回未读 —— 重试那一轮再回一遍，群里就是两条重复回复。
+    const triggerIds = (Array.isArray(s.trigger) ? s.trigger : [])
+      .map((m) => Number(m?.id))
+      .filter((n) => Number.isFinite(n));
+    const restored = triggerIds.length
+      ? this.store.markUnreadByIds(s.chatKey, triggerIds)
+      : this.store.markUnreadInWindow(s.chatKey, s.startedAt, s.endedAt || s.startedAt);
     if (!restored) return { ok: false, reason: '触发消息已无法定位（时间窗内没有可恢复的消息）' };
+    if (triggerIds.length) this.pendingRetryIds.set(s.chatKey, new Set(triggerIds));
     // ⚠️ 必须先从 current 注册表"复活"这个已结束的会话：
     // finish() 会把会话从 current 移除（get() 只剩磁盘读取的副本），
     // 后续 #runAgent / markActivity / abortSession 全都靠 current 里的活对象工作。
@@ -553,15 +653,24 @@ export class Orchestrator {
    */
   async injectOwnerMessage(chatKey, { text, senderId = CONSOLE_SENDER_ID, senderName = CONSOLE_SENDER_NAME, files = [] } = {}) {
     const clean = String(text ?? '').trim().slice(0, 4000);
-    const list = (Array.isArray(files) ? files : [])
+    const allFiles = (Array.isArray(files) ? files : [])
       .map((f) => ({ path: String(f?.path || f || ''), name: String(f?.name || ''), size: Number(f?.size) || 0 }))
-      .filter((f) => f.path)
-      .slice(0, ATTACH_MAX_FILES);
+      .filter((f) => f.path);
+    const list = allFiles.slice(0, ATTACH_MAX_FILES);
+    // 2026-11-29（SILENT-1 T2）：超出上限的附件原来直接消失，用户以为都带上了。
+    const droppedFiles = allFiles.length - list.length;
     if (!clean && !list.length) return { ok: false, ran: false, error: '消息内容为空' };
     const ck = String(chatKey || '');
     if (!/^(group|private):[0-9]+$/.test(ck)) return { ok: false, ran: false, error: `不是有效的会话：${ck}` };
     if (this.aborted) return { ok: false, ran: false, error: '编排器已停止' };
     if (this.paused) return { ok: false, ran: false, error: '已暂停响应（设置页可恢复）' };
+    // 2026-11-19 修（第十二轮 P3）：captureRuns 是按 chatKey 的单槽 Map，同一会话若
+    //   两次 injectOwnerMessage 在途（桌宠对话窗快速连点），第二次的登记会覆盖第一次、
+    //   第二次的 finally 会提前删掉第一次的 capture，导致发送通道错配与消息收回错乱。
+    //   这里在写存档之前先拒绝重入（与 P1-12「忙时返回失败」口径一致），从根上杜绝覆盖。
+    if (this.captureRuns.has(ck)) {
+      return { ok: false, ran: false, error: '这条会话还有上一条正在处理，请等它回复完再发' };
+    }
 
     const mid = `console-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
     const attach = buildOwnerAttachments(list, { chatKey: ck, mid });
@@ -570,6 +679,10 @@ export class Orchestrator {
     let body = clean;
     if (attach.images && !/\[图片\]/.test(body)) body = body ? `${body}\n[图片]` : '[图片]';
     if (attach.notes.length) body = `${body}${body ? '\n\n' : ''}${attach.notes.join('\n')}`;
+    // 一次最多带 ATTACH_MAX_FILES 个附件；超出的明确告知，避免"以为全带上了"
+    if (droppedFiles > 0) {
+      body = `${body}${body ? '\n\n' : ''}（另有 ${droppedFiles} 个附件未接收：一次最多 ${ATTACH_MAX_FILES} 个）`;
+    }
 
     const entry = this.store.appendIncoming(ck, {
       mid,
@@ -588,10 +701,21 @@ export class Orchestrator {
     try {
       await this.wake(ck, { manual: true });
     } finally {
-      this.captureRuns.delete(ck);
+      // 2026-11-19（第十二轮 P3）：只删自己登记的那条，防误删其它在途注入的 capture。
+      if (this.captureRuns.get(ck) === capture) this.captureRuns.delete(ck);
     }
     if (!capture.ran) {
-      return { ok: false, ran: false, error: '这条会话正在运行中（或有其它待处理的会话），稍等一下再发' };
+      // ⚠️ 2026-11-18 修（P1-12）：这一轮并没有真正跑起来（并发满 / 被暂停等）。
+      //   原实现只返回失败，但上面 appendIncoming 已经把这句话写进存档了 ——
+      //   3 秒后那次排队的 wake 没有 capture，会用**真实发送器**跑一遍：回复不进
+      //   控制台窗口，而是被 OneBot 发往 `private:<机器人自己的QQ>`（多半还会被拒），
+      //   同时白烧一轮全价推理；用户按提示"重发一次"则同一句话再跑一遍。
+      //   这里把刚插入的那条收回，保证"没跑起来 = 什么都没发生"。
+      try {
+        if (entry?.id != null) this.store.removeByLocalIds(ck, [entry.id]);
+        this.emit('chat-update', ck);
+      } catch { /* 收回失败不影响返回 */ }
+      return { ok: false, ran: false, error: '这条会话正在运行中（或有其它待处理的会话），消息未保存，请稍后再发' };
     }
     return {
       ok: true,
@@ -628,7 +752,7 @@ export class Orchestrator {
    */
   #predictTier(chatKey) {
     const cfg = getConfig();
-    const entries = this.store.peekUnread(chatKey, 200) || [];
+    const entries = this.store.peekUnread(chatKey, TRIGGER_PEEK_MAX) || [];
     // 预判与实跑共用同一颗钉住的骰子：进入本批即掷一次并钉住（随机档才有意义，
     // 非随机档的 roll 在 resolveContextTier 里被忽略，生成了也不影响判定）。
     // 必须在 resolveContextTier **之前**钉住 —— 否则首条预判用的是临时随机、
@@ -674,10 +798,21 @@ export class Orchestrator {
     return st;
   }
 
-  scheduleWake(chatKey, delay = null, { reuseSessionId = null } = {}) {
-    const ms = delay ?? Math.max(0, Number(getConfig().wakeDelayMs) || 2000);
+  scheduleWake(chatKey, delay = null, { reuseSessionId = null, proactive = false, manual = false } = {}) {
+    // 2026-11-28 修（审查 P3）：原来 `Number(...) || 2000` 把显式设置的 0 吞成
+    // 2000 —— UI 允许填 0（想立即聚批触发）。用 finiteOr 区分
+    // "没设置/null/空串"（回落默认 2000）与"显式 0"（尊重 0）。
+    const cfgDelay = finiteOr(getConfig().wakeDelayMs, 2000);
+    const ms = delay ?? Math.max(0, cfgDelay);
+    // 唤醒语义随定时器走（见 pendingWakeFlags 注释）：同 chatKey 重排时直接覆盖。
+    this.pendingWakeFlags.set(chatKey, { proactive: proactive === true, manual: manual === true });
+    // 继承上一轮尚未触发的 reuseSessionId（见 pendingReuse 的注释）：覆盖定时器时
+    // 不能让"原地重试"的会话 id 掉在地上。
+    const reuse = reuseSessionId || this.pendingReuse.get(chatKey) || null;
     if (this.pendingWake.has(chatKey)) clearTimeout(this.wakeTimers.get(chatKey));
     this.pendingWake.add(chatKey);
+    if (reuse) this.pendingReuse.set(chatKey, reuse);
+    else this.pendingReuse.delete(chatKey);
 
     // 等待窗口 > 0：在会话页立刻创建“等待中”会话，并随新消息重置倒计时
     //
@@ -687,7 +822,7 @@ export class Orchestrator {
     //    窗口结束前若来了新消息且命中，届时再创建（见下面 pendingSessions 分支）。
     //    原地重试（reuseSessionId）例外：会话已经是 running 状态，不进等待窗口
     //    流程（预判/等待会话都是为"新批次"服务的）。
-    if (ms > 0 && !reuseSessionId && !this.runningChats.has(chatKey) && !this.startingChats.has(chatKey)) {
+    if (ms > 0 && !reuse && !this.runningChats.has(chatKey) && !this.startingChats.has(chatKey)) {
       // 活跃期内的群不进"预判"分支（活跃 = 必响应，等待会话照常建），
       // 否则 scheduleWake 在这里就把未读标已读，wake 永远不会被真正调起。
       // ⚠️ 2026-10-16：**指令禁言优先于活跃期** —— 禁言生效时走常规预判分支，
@@ -767,15 +902,27 @@ export class Orchestrator {
       this.pendingWake.delete(chatKey);
       const waitingId = this.pendingSessions.get(chatKey);
       this.pendingSessions.delete(chatKey);
+      // 取出本次真正要复活的会话 id（继承来的或本轮的），随定时器一起消费。
+      const reuseId = this.pendingReuse.get(chatKey) || null;
+      this.pendingReuse.delete(chatKey);
+      // 唤醒语义与定时器同生命周期：取出并清掉（2026-11-28 加，见 pendingWakeFlags）
+      const wakeFlags = this.pendingWakeFlags.get(chatKey) || {};
+      this.pendingWakeFlags.delete(chatKey);
       // 注意：预判骰子（predictRolls）在这里**不删** —— wake 实跑要复用它
       // （预判/实跑同骰子，见 wake 里 tierResult 的注释），删除点在 wake 的
       // finally 与 #discardWaiting 路径里，保证批次真正结束才清。
       if (this.paused || this.aborted || this.runningChats.has(chatKey) || this.startingChats.has(chatKey)) {
-        if (waitingId) this.#finishWaiting(waitingId, 'aborted');
+        // ⚠️ 早退也必须把复活的会话收尾，否则它会一直挂在 running（见 #resolveWakeIds）
+        this.#resolveWakeIds({ waitingSessionId: waitingId ?? null, reuseSessionId: reuseId }, 'aborted', '唤醒被跳过');
         this.predictRolls.delete(chatKey);
         return;
       }
-      this.wake(chatKey, { waitingSessionId: waitingId ?? null, reuseSessionId: reuseSessionId ?? null })
+      this.wake(chatKey, {
+        waitingSessionId: waitingId ?? null,
+        reuseSessionId: reuseId,
+        proactive: wakeFlags.proactive === true,
+        manual: wakeFlags.manual === true
+      })
         .catch((error) => {
           // 原来只 console.error → 错误只进 stdout、**不落日志文件**，
           // 于是"wake 抛异常"在日志里完全不可见（2026-10-13 排查时踩的大坑）。
@@ -986,11 +1133,13 @@ export class Orchestrator {
         if (marked > 0) logger.info('orchestrator', `${chatKey} 指令禁言中，主动开话题已跳过（${marked} 条未读归档）`);
         return;
       }
-      const batch = this.store.peekUnread(chatKey, 200) || [];
+      const batch = this.store.peekUnread(chatKey, TRIGGER_PEEK_MAX) || [];
       if (!this.#strongCallIn(batch)) {
         // 无强召唤：与"档位未触发"路径同款处理 —— 留短兜底窗口（期间可能
         // 来 @我 的新消息），到点归档；等待会话干净消失，不留"中止"残影。
-        this.#scheduleUnreadFallback(chatKey, Math.max(1000, Number(getConfig().wakeDelayMs) || 2000));
+        // 2026-11-29 修（回归复查 P3）：finiteOr 尊重显式 0（与防抖处同口径）；
+        // Math.max(1000,…) 的兜底下限是有意的 —— 这是清理定时器，不是防抖本身。
+        this.#scheduleUnreadFallback(chatKey, Math.max(1000, finiteOr(getConfig().wakeDelayMs, 2000)));
         if (waitingSessionId) this.#discardWaiting(waitingSessionId);
         this.emit('chat-update', chatKey);
         return;
@@ -1036,7 +1185,9 @@ export class Orchestrator {
           }
         }
       }
-      this.scheduleWake(chatKey, 3000, { reuseSessionId });
+      // 2026-11-28 修（审查 P3）：重试必须透传 proactive/manual —— 原来丢标志后
+      // 3 秒的重试按普通消息唤醒走，主动开话题/手动唤醒撞上"并发满"时静默丢失。
+      this.scheduleWake(chatKey, 3000, { reuseSessionId, proactive, manual });
       return;
     }
 
@@ -1063,7 +1214,7 @@ export class Orchestrator {
       const active = this.#activeState(chatKey);
       if (!active) {
         // peekUnread 只看不取，limit 给足以免漏判（判定用的是这批的文本）
-        pendingEntries = this.store.peekUnread(chatKey, 200) || [];
+        pendingEntries = this.store.peekUnread(chatKey, TRIGGER_PEEK_MAX) || [];
         if (pendingEntries.length === 0) {
           this.#resolveWakeIds({ waitingSessionId }, 'aborted');
           return; // 没有未读就不空跑
@@ -1079,7 +1230,8 @@ export class Orchestrator {
           // 冷静期过后仍无动静才按已读归档（存档页不留长期假未读）。
           const waitAgain = tierResult0.tier >= 1 && tierResult0.tier <= 3;
           if (waitAgain) {
-            this.#scheduleUnreadFallback(chatKey, Math.max(1000, Number(getConfig().wakeDelayMs) || 2000));
+            // 2026-11-29 修（回归复查 P3）：finiteOr 尊重显式 0（与防抖处同口径）。
+            this.#scheduleUnreadFallback(chatKey, Math.max(1000, finiteOr(getConfig().wakeDelayMs, 2000)));
           } else {
             const marked = this.store.markAllRead(chatKey);
             if (marked) {
@@ -1100,7 +1252,7 @@ export class Orchestrator {
     // 触发批：当前所有未读（含之前积压的）—— 到这说明确定要响应了
     //
     // ⚠️ 上限300 条（2026-10-07）。drainUnread 原本**无上限**取走全部未读
-    //   （对比 peekUnread(chatKey, 200) 有 200 上限 —— 档位判定被限了，
+    //   （对比 peekUnread 有上限 —— 档位判定也受限，故与取件上限统一为 300，
     //   实际送模型的反而没限），于是"机器人离线数小时后重新上群"
     //   会把几百条消息一次性塞进提示词。这是上下文超限最主要的来源，
     //   而超限 400 不可重试 → 会话直接 error、无自愈路径。
@@ -1109,11 +1261,27 @@ export class Orchestrator {
     //   剩下的旧消息已被置为已读（drainUnread 语义），
     //   它们仍会通过窗口档位进入【过去状态】，不会丢。
     const TRIGGER_BATCH_MAX = 300;
+    // 2026-11-29（SILENT-4 BUG-3）：原地重试恢复的 trigger id 必须留在触发批里。
+    //   原来先 drainUnread（全部置已读）再 slice(-300)，重试恢复的 40 条若较老就被
+    //   截掉、却已经被标已读 —— 永不回复。这里先把它们摘出来，余量再按最近 300 取。
+    const retryIds = this.pendingRetryIds.get(chatKey) || null;
+    this.pendingRetryIds.delete(chatKey);
     let triggerEntries = proactive ? [] : this.store.drainUnread(chatKey);
     if (!proactive && triggerEntries.length > TRIGGER_BATCH_MAX) {
       const dropped = triggerEntries.length - TRIGGER_BATCH_MAX;
-      triggerEntries = triggerEntries.slice(-TRIGGER_BATCH_MAX);
-      logger.warn('orchestrator', `${chatKey} 未读积压 ${dropped + TRIGGER_BATCH_MAX} 条，本次触发批只取最近 ${TRIGGER_BATCH_MAX} 条（更早的仍会按档位进入【过去状态】）`);
+      let kept = [];
+      if (retryIds && retryIds.size) {
+        kept = triggerEntries.filter((m) => retryIds.has(Number(m?.id)));
+      }
+      const room = Math.max(0, TRIGGER_BATCH_MAX - kept.length);
+      // 2026-11-29 修（NUM-1-1）：slice(-0) === slice(0)，会返回全部非重试消息，
+      // 让"最多 300 条"的上限彻底失效（重试保留正好 300 条时 room=0 必触发）。
+      // room<=0 时明确取空数组。
+      const recent = room > 0
+        ? triggerEntries.filter((m) => !retryIds || !retryIds.has(Number(m?.id))).slice(-room)
+        : [];
+      triggerEntries = [...kept, ...recent].sort((a, b) => Number(a?.id || 0) - Number(b?.id || 0));
+      logger.warn('orchestrator', `${chatKey} 未读积压 ${dropped + TRIGGER_BATCH_MAX} 条，本次触发批实际取 ${triggerEntries.length} 条（上限 ${TRIGGER_BATCH_MAX}，已优先保留 ${kept.length} 条重试触发消息）`);
     }
     if (proactive) {
       // 主动机会：不打扰、无触发批，只带状态。
@@ -1260,7 +1428,10 @@ export class Orchestrator {
       wakeStartedAt = Date.now();
       // 预算对象在整个 wake 生命周期内**复用同一个实例**（会话重试之间不重置），
       // 这样 #runAgent 里的扣减才会真的累计到下一轮尝试上。
-      wakeReqBudget = { left: REQ_BUDGET, deadline: wakeStartedAt + TIME_BUDGET };
+      // startedAt 与 1392 行的 expiredSince 共用同一基准；1703/2302 的墙钟闸也改用
+      // expiredSince(startedAt, deadline-startedAt)，三处口径统一，避免回拨时主循环
+      // 判"超时退出"而工具循环判"未超时继续"的相反结论。
+      wakeReqBudget = { left: REQ_BUDGET, deadline: wakeStartedAt + TIME_BUDGET, startedAt: wakeStartedAt };
       // ⚠️ 通过参数往下传，**不能挂到 this 上**（2026-10-07 修）。
       //   默认 maxConcurrentRuns=2，两个不同 chatKey 可同时唤醒：
       //   后者的赋值会覆盖前者 → A 扣的是 B 的额度；B 先结束把字段置 null →
@@ -1282,7 +1453,8 @@ export class Orchestrator {
       for (let attempt = 1; attempt <= MAX_SESSION_ATTEMPTS; attempt++) {
         // 预算检查放在每次尝试之前：上一轮的消耗要计入
         if (wakeReqBudget.left <= 0) { lastError = budgetExhausted('请求数超限'); break; }
-        if (Date.now() > wakeReqBudget.deadline) { lastError = budgetExhausted('墙钟时间超限'); break; }
+        // 2026-11-27：deadline=wakeStartedAt+TIME_BUDGET，改用 expiredSince 判回拨
+        if (expiredSince(wakeStartedAt, TIME_BUDGET)) { lastError = budgetExhausted('墙钟时间超限'); break; }
         try {
           await this.#runAgent(session, { kind, chatId, chatKey, triggerEntries, proactive, seq, contextLimit: effectiveTier.count, tierInfo: effectiveTier, activeTopic: activeState ? activeState.topic : null, budget: wakeReqBudget });
           lastError = null;
@@ -1295,7 +1467,7 @@ export class Orchestrator {
             && sentCount === 0
             && !this.aborted
             && wakeReqBudget.left > 0
-            && (Date.now() - wakeStartedAt) < TIME_BUDGET;
+            && withinWindow(wakeStartedAt, TIME_BUDGET);   // 2026-11-27：时钟回拨安全
           if (!canRetry) break;
 
           // 为重试准备干净的上下文：清掉本轮残留，避免脏状态影响下一次
@@ -1351,7 +1523,9 @@ export class Orchestrator {
     if (!this.aborted && !this.paused) {
       const unread = this.store.unreadCount(chatKey);
       if (unread > 0) {
-        const drainDelay = Math.max(200, Number(getConfig().drainDelayMs) || 1200);
+        // 2026-11-28 修（审查 P3）：`|| 1200` 把显式填的 0 吞成 1200；0 是"立即
+        // drain"的合法值，尊重它再吃 200ms 下限（下限防热循环，是刻意的）。
+        const drainDelay = Math.max(200, finiteOr(getConfig().drainDelayMs, 1200));
         this.scheduleWake(chatKey, drainDelay);
       }
     }
@@ -1391,6 +1565,20 @@ export class Orchestrator {
       };
       logger.info('orchestrator', `会话 ${session.id} 重试：已归档 ${live.retriedUsage.totalTokens} token / ${live.retriedUsage.calls} 次调用`);
     }
+    // 老会话文件可能没有按工具名计数：用已结算基线/当前 messages 补一份，
+    // 否则重试新调用的次数会从 0 起算，与 billedUsage 基线相比恒为 0 增量。
+    if (!live.toolCallCounts || typeof live.toolCallCounts !== 'object' || Array.isArray(live.toolCallCounts)) {
+      const base = live.billedUsage?.toolCounts;
+      live.toolCallCounts = Object.create(null);
+      if (base && typeof base === 'object' && !Array.isArray(base)) {
+        for (const [name, n] of Object.entries(base)) live.toolCallCounts[name] = Number(n) || 0;
+      } else {
+        for (const m of (live.messages || [])) {
+          const name = m?.toolCall?.name;
+          if (name) live.toolCallCounts[String(name)] = (Number(live.toolCallCounts[String(name)]) || 0) + 1;
+        }
+      }
+    }
     live.messages = [];
     live.sent = [];
     live.feedbacks = [];
@@ -1399,6 +1587,12 @@ export class Orchestrator {
     live.finishReason = null;
     live.activity = '';
     live.inputMessages = [];
+    // ⚠️ 2026-11-18 修（P2）：这两个是"本轮"的闸门状态，重试必须一起复位。
+    //   finishGuardHit 不清 → 重试轮的第一个 finish 直接放行，而它正是"被 @ 时必须
+    //   先回话"那道闸；nudgeTurn/activeTopic 同理属于上一轮的催促状态。
+    live.finishGuardHit = false;
+    live.nudgeTurn = false;
+    live.activeTopic = '';
     live.usage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0, calls: 0 };
     this.sessions.update(session.id);
     this.emit('session-update', session.id);
@@ -1475,7 +1669,19 @@ export class Orchestrator {
 
   /** 触发批的文本（裁判要知道"这轮收到了什么"，才能判断正文是对它的回复）。 */
   #triggerText(triggerEntries) {
-    return (triggerEntries || []).map((e) => String(e?.text || '')).filter(Boolean).join('\n').slice(0, 400);
+    const lines = (triggerEntries || []).map((e) => String(e?.text || '')).filter(Boolean);
+    // 2026-11-29（SILENT-1 T5）：原来从头部截前 400 字 —— 批次超长时，被回应的
+    //   往往是最新那条，恰好被截掉，裁判看不到上文就判"不是回复"，正文被静默不发。
+    //   改为从**最新**往前取，保证最近的发言一定在裁判视野内。
+    const picked = [];
+    let used = 0;
+    for (let i = lines.length - 1; i >= 0 && used < 400; i--) {
+      const line = lines[i].slice(0, Math.max(0, 400 - used));
+      if (!line) continue;
+      picked.unshift(line);
+      used += line.length + 1;
+    }
+    return picked.join('\n').slice(0, 400);
   }
 
   /**
@@ -1520,7 +1726,13 @@ export class Orchestrator {
     }
     if (this.nudgeGlobal.disabled) return false;
     const st = this.nudgeStats.get(chatKey);
-    return !(st?.openUntil && st.openUntil > now);
+    // 2026-11-27 修（P2）：openUntil 是绝对时刻，时钟回拨使 `openUntil > now` 恒真，
+    //   群级熔断被延长数小时且机器人静默无日志。改用 elapsed.js 口径按"开启时刻"
+    //   算经过时间：breakerOpenUntil() 恰返回 `开启时刻 + BREAKER.openMs`
+    //   （见 reply-confirm.js），故基准取 openUntil - BREAKER.openMs。回拨到开启
+    //   时刻之前 → 视为已过期，fail-open 恢复发言。不用 st.at 当基准：它是"最近
+    //   一次 nudge 触发时刻"，熔断期间仍会被刷新，用它会在正常时间下改变解除时机。
+    return !(st?.openUntil && expiredSince(st.openUntil - BREAKER.openMs, BREAKER.openMs, now));
   }
 
   #noteNudgeFired(chatKey, now = Date.now()) {
@@ -1573,7 +1785,9 @@ export class Orchestrator {
     const text = String(candidate || '').trim();
     if (!text) return { say: false, why: '内容为空' };
     if (budget) {
-      if (budget.left <= 0 || Date.now() > budget.deadline) {
+      // 2026-11-27 修（P2）：裸 `Date.now() > deadline` 在回拨下判"未超时"，
+      //   与主循环 1392 的 expiredSince 口径相反；统一走 elapsed.js 的 fail-open。
+      if (budget.left <= 0 || expiredSince(budget.startedAt, budget.deadline - budget.startedAt)) {
         return { say: false, why: '预算不足，保守不发' };
       }
       budget.left -= 1;   // 与主调用同口径计数
@@ -1605,6 +1819,10 @@ export class Orchestrator {
       }
       return verdict;
     } catch (error) {
+      // 2026-11-24 修（P3）：用户中止发生在裁判请求里时，不能吞成"不发"——
+      //   那会让 finish 提前退出、跳过下一轮开头的 abort 守卫，会话被记成
+      //   "未回复"而非"已中止"。abort 必须原样上抛走统一收尾路径。
+      if (abortSignal?.aborted) throw error;
       logger.warn('nudge-judge', `裁判调用失败（${error?.message ?? error}），按"不发"处理`);
       return { say: false, why: '复核失败' };
     }
@@ -1673,7 +1891,9 @@ export class Orchestrator {
     // 上下文统计
     const tenMinAgo = Date.now() - 600000;
     const recentCount = this.store.recent(chatKey, { limit: 200 }).filter((m) => m.ts >= tenMinAgo).length;
-    const myMessages = this.store.recent(chatKey, { limit: 100 }).filter((m) => m.self);
+    // 2026-11-29（SILENT-4 BUG-1）：原来只看最近 100 条判"我发过言没有" —— 100 条之前
+    // 说过话的群，会被渲染成"你最近没有发过言"，是对模型的错误陈述。窗口放大到 500。
+    const myMessages = this.store.recent(chatKey, { limit: 500 }).filter((m) => m.self);
     const selfLastMessageAt = myMessages.length ? myMessages[myMessages.length - 1].ts : 0;
     const lastMessageAt = (() => {
       const all = this.store.recent(chatKey, { limit: 10 });
@@ -1812,6 +2032,12 @@ export class Orchestrator {
       contextLimit,
       tierInfo,
       skillContext,
+      // 2026-11-17 修（H15）：主人专属角色卡（owner-identity 插件的 personaRoleText）
+      // 只经 message.owner-check 产出到 ownerPersona，原先仅传给 systemPrompt；但
+      // buildSystemPrompt 默认分支不渲染 roleText（只有 systemPromptOverride 才用），
+      // 真正渲染角色卡的是 buildUserPrompt。结果是主人 roleText 在任何提示词里都不出现。
+      // 这里把同一 persona 传给 userPrompt，由 buildUserPrompt 优先采用。
+      persona: ownerPersona || this.policy.persona(chatKey),
       // ⚠️（2026-10-16 修）必须把当前运行的 session 传进去：buildUserPrompt 内部
       //   会把【过去状态】实际带了多少条写回 ctx.session.pastStateCount（prompt.js:886），
       //   供 get_recent_messages 翻页时跳过已看过的消息。漏传则 pastStateCount 永不写入、
@@ -1850,7 +2076,7 @@ export class Orchestrator {
       // 通知保活模块：档位变了，安排一次按新窗口形状的预热。
       // systemPrompt 必须传（2026-10-21）：保活侧的形状状态全部按前缀分桶，
       // 不传就只能退回"最近一次运行"的单槽，多群并发下会互相顶。
-      noteContextTier(tierInfo.tier, { systemPrompt });
+      noteContextTier(tierInfo.tier, { systemPrompt, chatKey: session.chatKey });
     }
     this.sessions.update(session.id);
     this.emit('session-update', session.id);
@@ -1968,7 +2194,7 @@ export class Orchestrator {
     // 把"这次真实调用实际发出去的前缀"交给保活模块。
     // 保活必须复用它，而不是自己重新构造 —— 插件有运行时状态（例如 video-frames
     // 的 ffmpeg 探测结果），重新构造会得到不一样的前缀，缓存就白写了。
-    noteRealPrompt({ systemPrompt, tools: openAiTools });
+    noteRealPrompt({ systemPrompt, tools: openAiTools, chatKey: session.chatKey });
 
     // ⚠️ 调用前预热**不在这里**：它必须等到本轮消息与工具集都定稿、并按真实入参
     //    把请求体构造出来之后才能发（见下面轮次循环里的 buildOnly + warmBeforeRealCall）。
@@ -2006,18 +2232,26 @@ export class Orchestrator {
 
     const maxRounds = Math.max(1, Number(cfg.api.maxRounds) || 12);
     let finish = false;
+    // 本次唤醒开始时的发送计数：收尾兜底只看"这一轮是否真的说了话"，
+    // 不被复用会话里上一轮遗留的 session.sent 骗到。
+    const sentAtWakeStart = Array.isArray(session.sent) ? session.sent.length : 0;
     let webSearchCount = 0;
     // P3（2026-10-22）：收尾宽限状态。used 限制"一次唤醒最多宽限一次"（不会连环
     // 拖着不收尾）；nudge 先记下来、等 tool 结果入栈之后再推 —— assistant(tool_calls)
     // 与 tool 结果之间插一条 user，OpenAI 兼容端点会判非法消息序列直接 400。
     let stickerGraceUsed = false;
     let stickerGraceNudge = null;
+    // 2026-11-26：本次唤醒模型是否已经拍过（含拍别人）。用于"被拍后自动拍回去"的兜底：
+    // 只要模型自己拍过就不再代劳，避免一次唤醒连拍两下。
+    let pokeCalledThisWake = false;
     // 自确认（nudge）：每次运行最多一次，且不占 maxRounds。与 stickerGraceUsed 同理 ——
     // 上限是硬性的，否则一个拿不定主意的模型会在这里来回问自己，白烧预算。
     let nudgeUsed = false;
-    // 组E P1：撞 context_length_exceeded 后只做一次"激进裁剪 + 重试"，绝不循环。
-    // 唤醒级标志（不是轮级）——激进裁剪会原地改 messages，后续轮次都带着裁剪结果。
-    let contextLengthRetryUsed = false;
+    // 组E P1 / 2026-11-29 BUGHUNT-Z2 BUG-4：撞 context_length_exceeded 后做"激进裁剪
+    // + 重试"。原实现只给一次机会，裁剪后只差百分之几（探针实测差 688/43000 字符）
+    // 也直接判死、整轮失败。改为最多两轮：第二轮把预算再减半裁得更狠，成本可控
+    // （400 不计费），换来"差一点点"的会话能被救回。
+    let contextLengthRetries = 0;
     session.nudgeTurn = false;
     session.activity = '';
     session.webSearchCount = 0;
@@ -2026,7 +2260,14 @@ export class Orchestrator {
       this.sessions.update(session.id);
       this.emit('session-update', session.id);
     };
+    let roundsReminderUsed = false;   // 2026-11-27：轮次耗尽提醒一次唤醒只注入一次
     for (let round = 0; round < maxRounds && !finish; round++) {
+      // 2026-11-27 BUGHUNT-X3 BUG-2：nudgeTurn 注释声称"每轮开头复位"，但复位
+      //    实际只剩 wake 级一处（:2164），置位后到本次唤醒结束都不清 —— 后续
+      //    正常发言轮被误当补发送裁判，最坏拦下并 noreply。这里恢复轮级复位；
+      //    nudge 延续轮（round-=1 后 continue）靠 nudgePendingNextRound 跳过一次。
+      if (session.nudgePendingNextRound) session.nudgePendingNextRound = false;
+      else session.nudgeTurn = false;
       // 会话级中止（会话页「中止」按钮）：与全局 abort 同一条收尾路径。
       // 两个入口都会到这里：abortController 中断了在途请求（异常上抛后被
       // wake 的会话级重试判为不可重试 → #runAgent 正常返回 → 无需再拦），
@@ -2095,9 +2336,13 @@ export class Orchestrator {
       // 明确告诉模型"轮次快用完了，现在就该用 send_message 把话说出来"。
       // 没有这个提醒时，模型常把轮次花在搜索/看图上，循环一断消息就丢了。
       // 已发出过消息则不打扰（模型可能只是收尾查询，别催它重复发言）。
+      // 2026-11-27 修（P3）：本提醒在最后 3 轮每轮都命中，messages 是循环外
+      // 同一个数组，会连堆 3 条"只剩 3/2/1 轮"提醒，污染上下文且浪费 token。
+      // 一次唤醒只注入一次（首次命中即置位）。
       const roundsLeft = maxRounds - round;
-      if (roundsLeft <= 3 && roundsLeft > 0 && session.sent.length === 0
+      if (!roundsReminderUsed && roundsLeft <= 3 && roundsLeft > 0 && session.sent.length === 0
           && messages[messages.length - 1]?.role !== 'system') {
+        roundsReminderUsed = true;
         messages.push({
           role: 'user',
           content: `【系统提醒】工具调用轮次只剩 ${roundsLeft} 轮。如果你打算回应本次消息，请立刻调用 send_message 把要说的话发出去，不要再调用其它工具 —— 轮次耗尽后你将没有机会发言，群友会收不到任何内容。`
@@ -2127,14 +2372,14 @@ export class Orchestrator {
       }
       // 采集并**当场拿回这一份样本**：预热只允许用它自己这一轮的 body。
       // 依赖模块级单槽在并发会话下会拿错别人的 body（写进另一段缓存，真实调用读不到）。
-      if (warmBody) warmSample = captureRealBody({ body: warmBody, api: warmApi });
+      if (warmBody) warmSample = captureRealBody({ body: warmBody, api: warmApi, chatKey: session.chatKey });
       // 调用前预热：用刚采集到的真实 body，把 prefix 写进服务商缓存。
       // 失败/超时都不影响本次运行（内部已收口）。
       // label 传会话 id：预热日志与 req-fp 都带上它，才能与紧随其后的真实调用
       // **精确配对**（否则只能按时间戳猜，出现过"预热 8537 / 真实 8546"这类
       // 无法归因的组合）。
       try {
-        await warmBeforeRealCall({ label: session.id, sample: warmSample });
+        await warmBeforeRealCall({ label: session.id, sample: warmSample, chatKey: session.chatKey });
       } catch { /* 预热不该影响主流程 */ }
 
       // ── 单次唤醒预算扣减（2026-10-07）──
@@ -2145,7 +2390,8 @@ export class Orchestrator {
         if (budget.left <= 0) {
           throw new Error('单次唤醒请求数超限，已停止本轮（避免重复计费）');
         }
-        if (Date.now() > budget.deadline) {
+        // 与 1392 / 1703 同一口径：回拨导致未来 deadline 时 fail-open 判超时。
+        if (expiredSince(budget.startedAt, budget.deadline - budget.startedAt)) {
           throw new Error('单次唤醒墙钟预算耗尽，已停止本轮（避免长时间占用并发名额）');
         }
         // ⚠️（2026-10-14 修 M3）扣减**不在这里**，而是下沉到"每个真实尝试"（onAttempt）。
@@ -2157,30 +2403,37 @@ export class Orchestrator {
       }
 
       // 组E P1：上下文超限自愈降级。llm.js 把这类 400 包成 code='context_length_exceeded'
-      // 且 isRetryableError 判不可重试（换模型也救不了"太长"），所以这里走专门路径：
-      // 强制再做一次更激进的工具结果裁剪，然后原样重试一次。
-      // contextLengthRetryUsed 是唤醒级开关 → 最多重试一次，绝不循环。
+      // 且 isRetryableError 判不可重试（同模型换不了"太长"），但**不同窗口的备选模型
+      // 可能救得回**（见 llm.js 的 Z2 BUG-2 修复）。走到这里说明备选也没救成，
+      // 于是自己动手裁工具结果再重试，最多两轮。
       const callLlm = () => this.policy.llmComplete(
         { messages, tools: openAiTools, skillContext, signal: abortSignal, tag: `real:${session.id}` },
         undefined,   // 用默认重试次数（与改动前一致）
         { onAttempt: budget ? () => { budget.left -= 1; } : null }
       );
       let response;
-      try {
-        response = await callLlm();
-      } catch (error) {
-        const canHeal = error?.code === 'context_length_exceeded'
-          && !contextLengthRetryUsed
-          && abortSignal?.aborted !== true && !this.aborted
-          && (!budget || budget.left > 0);
-        if (!canHeal) throw error;
-        contextLengthRetryUsed = true;   // 先置位：无论后续成功与否，都不再重试第二次
-        const saved = trimToolResultBudget(messages, { aggressive: true });
-        if (saved <= 0) throw error;     // 没有可裁的老结果：重试注定还是超限，直接上抛
-        logger.warn('orchestrator', `${session.id} 第 ${round + 1} 轮上下文超限，已激进裁剪 ${saved} 字符历史工具结果后自愈重试一次`);
-        session.activity = '上下文超限，裁减历史后重试…';
-        this.sessions.update(session.id);
-        response = await callLlm();
+      // Z2 BUG-4：最多两轮自愈（第二轮裁剪更狠）
+      for (;;) {
+        try {
+          response = await callLlm();
+          break;
+        } catch (error) {
+          const canHeal = error?.code === 'context_length_exceeded'
+            && contextLengthRetries < 2
+            && abortSignal?.aborted !== true && !this.aborted
+            && (!budget || budget.left > 0);
+          if (!canHeal) throw error;
+          contextLengthRetries += 1;
+          // 第二轮预算再减半，处理"第一次裁完还差一点点"的情况
+          const saved = trimToolResultBudget(messages, {
+            aggressive: true,
+            budgetScale: contextLengthRetries === 1 ? 1 : 0.5
+          });
+          if (saved <= 0) throw error;   // 没有可裁的老结果：重试注定还是超限，直接上抛
+          logger.warn('orchestrator', `${session.id} 第 ${round + 1} 轮上下文超限，已激进裁剪 ${saved} 字符历史工具结果后自愈重试（第 ${contextLengthRetries} 轮）`);
+          session.activity = '上下文超限，裁减历史后重试…';
+          this.sessions.update(session.id);
+        }
       }
       session.model = response.model || session.model;
       // 渠道与模型必须同源：fallback 可以配另一个 provider，只更新 model 会把
@@ -2195,10 +2448,17 @@ export class Orchestrator {
       {
         const u = response.usage || {};
         const p = Number(u.prompt_tokens) || 0;
-        const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? 0) || 0;
+        // 2026-11-27（BUGHUNT-D1 BUG-2）：取值口径须与 usageHasCacheField 的
+        // 三形态完全一致——原实现只认前两种，顶层 cached_tokens 被判"字段存在"
+        // 却取到 cached=0，仍会污染 minRate。
+        const cached = Number(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cached_tokens ?? 0) || 0;
         if (p > 0) {
-          session.lastCallCache = { prompt: p, cached, rate: cached / p };
-          logger.info('cache-stat', `${session.id} 第${session.usage.calls}次调用 prompt=${p} cached=${cached}（${(cached / p * 100).toFixed(0)}%）`);
+          // 2026-11-27：区分"上游没返缓存字段"与"真的 0 命中"——前者按 0 计但不该
+          // 污染 minRate（否则 doctor 天天误报 0%）。复用 llm.js 的三形态检测，
+          // 两处口径必须一致，别各自复制一份判断。
+          const cacheFieldMissing = !usageHasCacheField(u);
+          session.lastCallCache = { prompt: p, cached, rate: cached / p, cacheFieldMissing };
+          logger.info('cache-stat', `${session.id} 第${session.usage.calls}次调用 prompt=${p} cached=${cached}（${(cached / p * 100).toFixed(0)}%）${cacheFieldMissing ? ' [上游缺缓存字段]' : ''}`);
         }
       }
       // Skill 附加统计（如 reasoning tokens）——单独累加，不混进成本口径
@@ -2255,11 +2515,16 @@ export class Orchestrator {
       //   落成 reasoning_content，llm.js 发送前兜底清洗，绝不把 _ 开头字段发给上游。
       attachReasoning(assistantEntry, msg, response.reasoning);
       messages.push(assistantEntry);
-      // 会话存档不带 _reasoning：思考内容只服务下一轮请求，不进 UI 存档
-      // （既不撑大存档，也不让思考原文出现在会话详情里）。
+      // 会话存档（2026-11-20 起）：
+      //   · `_reasoning` 仍然只服务协议回传，不进会话存档（避免被当成普通字段回传）；
+      //   · 另存一份 UI 用的 `reasoning`，供会话详情展示"模型返回的思考内容"。
+      //   · 单条上限 20000 字：思考偶尔会很长，不能让它把会话 JSON 撑爆；
+      //     截断时留下原长度，详情页能看出不是完整内容。
       {
         const assistantForSession = { ...assistantEntry };
         delete assistantForSession._reasoning;
+        const reasoning = sessionReasoning(assistantEntry);
+        if (reasoning) assistantForSession.reasoning = reasoning;
         session.messages.push(structuredClone(assistantForSession));
       }
       session.rounds = round + 1;
@@ -2411,6 +2676,9 @@ export class Orchestrator {
             break;
           }
           session.nudgeTurn = true;   // 裁判 + finish 放行都靠这个标记
+          // X3 BUG-2：标记下一轮是 nudge 延续轮，循环开头的复位要跳过它，
+          // 否则 round-=1 + continue 后立刻被清掉，nudge 确认消息直接裸发。
+          session.nudgePendingNextRound = true;
           messages.push({ role: 'user', content: nudgeHasBody ? NUDGE_TEXT : EMPTY_NUDGE_TEXT });
           markActivity('确认是否要发言…');
           // 确认轮不占 maxRounds：模型这一轮本来就没干活，多问它一次不该算作
@@ -2420,6 +2688,22 @@ export class Orchestrator {
         }
       }
 
+      // 2026-11-27 BUGHUNT-S1 BUG-3：畸形上游可能给 tool_call 缺 id。若直接执行，
+      // tool 消息的 tool_call_id=undefined 会被 JSON.stringify 静默省略 → 下一轮
+      // assistant.tool_calls 与 tool 消息配对断裂，严格端点 400 且不可重试。
+      // 这里在同步 assistant 条目之前补齐稳定 id（同批内唯一），让两侧一致。
+      if (Array.isArray(toolCalls) && toolCalls.length) {
+        const usedIds = new Set(toolCalls.map((c) => String(c?.id ?? '')).filter(Boolean));
+        let missing = 0;
+        for (const call of toolCalls) {
+          if (!call || typeof call !== 'object') continue;
+          if (call.id != null && String(call.id).length > 0) continue;
+          let id;
+          do { id = `call_missing_${missing++}_${Date.now().toString(36)}`; } while (usedIds.has(id));
+          usedIds.add(id);
+          call.id = id;
+        }
+      }
       const toolResults = [];
       const imageUserMessages = [];
       // 流式响应结束后，把 assistant 条目的 tool_calls 也同步到会话消息流（一次）
@@ -2453,12 +2737,10 @@ export class Orchestrator {
           const skipNote = '（会话已被用户中止，本次工具未执行）';
           toolResults.push({ role: 'tool', tool_call_id: call.id, name, content: skipNote, isError: true });
           session.messages.push({ toolCall: { name, args: safeParse(argsRaw), result: skipNote, isError: true } });
-          session.toolCalls = (Number(session.toolCalls) || 0) + 1;
+          noteToolCall(session, name);
           skippedByAbort += 1;
           continue;
         }
-        if (name === 'web_search' || name === 'web_fetch') webSearchCount += 1;
-        session.webSearchCount = webSearchCount;
         markActivity(`正在调用 ${name}…`);
         // ── 工具执行前后钩子 ──
         // before-tool 可以**否决**一次调用（返回 {block:true, reason}）——
@@ -2473,6 +2755,11 @@ export class Orchestrator {
         } catch (error) {
           skillManager.recordError('before-tool', error);
         }
+        // 2026-11-18 修：搜索次数只数**真正执行**的调用。被 before-tool 否决的
+        // web_search 没有发生搜索，计入会把会话与用量页的搜索数撑大
+        //（webSearchCount / toolCallCounts / 存档 toolCall 三处同口径，一起跳过）。
+        if (!blocked && (name === 'web_search' || name === 'web_fetch')) webSearchCount += 1;
+        session.webSearchCount = webSearchCount;
         const sentBeforeCall = session.sent.length;
         // ── 自确认轮的裁判（最后一道闸，2026-10-26）────────────────────
         // 模型被 nudge 之后选了"发"，但那是它自己二选一的结果；仍复核一次。
@@ -2516,6 +2803,10 @@ export class Orchestrator {
           this.#noteNudgeResult(chatKey, delivered
             ? { sent: true, text: nudgeCandidate }
             : { blocked: true });
+          // 2026-11-24 复核修：不能在每条记账后复位 nudgeTurn —— 同批次第 2 条起
+          //   的 send_message 会绕过 :2597 的裁判闸直接发进群（削弱最后一道防
+          //   内心戏外泄）。nudgeTurn 由每轮开头 :2128 统一复位；同批多条各自
+          //   裁判/记账是正确行为，多一次 API 调用是安全代价，不是 bug。
         }
         try {
           await skillManager.runHook('after-tool', {
@@ -2582,13 +2873,23 @@ export class Orchestrator {
         const UNTRUSTED_SUFFIX = '\n【外部网页/搜索结果结束】';
         let llmContent = contentStr;
         if (contentStr && !result.isError && (name === 'web_search' || name === 'web_fetch')) {
-          llmContent = `${UNTRUSTED_PREFIX}${contentStr}${UNTRUSTED_SUFFIX}`;
+          // 2026-11-27 BUGHUNT-R3 BUG-3：网页正文若自带结束标记，会提前闭合包裹，
+          // 让后面的注入文本脱离"不可信"声明。把正文里的【】统一降级为[]，
+          // 页面就无法伪造包裹的边界（存档仍保留原文，只是送给模型的副本被洗）。
+          const defanged = String(contentStr).replace(/【/g, '[').replace(/】/g, ']');
+          llmContent = `${UNTRUSTED_PREFIX}${defanged}${UNTRUSTED_SUFFIX}`;
         }
         toolResults.push({ role: 'tool', tool_call_id: call.id, name, content: llmContent, isError: !!result.isError });
-        session.messages.push({ toolCall: { name, args: safeParse(argsRaw), result: contentStr.slice(0, 2000), isError: !!result.isError, failed: Number(result?.failed) || 0 } });
-        // 工具调用次数：与上面这条 push 一一对应，UI 的「工具 N」和用量页同口径。
-        // 注意是"每次调用"而不是"每轮"：一轮可并发多个工具，rounds 只 +1 一次。
-        session.toolCalls = (Number(session.toolCalls) || 0) + 1;
+        // 2026-11-18 修：被 Skill 否决（before-tool block）的调用没有真正执行 ——
+        //    会话存档与调用明细都不记它，模型仍能从 tool 结果里看到否决原因，
+        //    自我纠正不受影响；计数三处同口径（见上面 webSearchCount 的注释）。
+        if (!blocked) {
+          session.messages.push({ toolCall: { name, args: safeParse(argsRaw), result: contentStr.slice(0, 2000), isError: !!result.isError, failed: Number(result?.failed) || 0 } });
+          // 工具调用次数：与上面这条 push 一一对应，UI 的「工具 N」和用量页同口径。
+          // 注意是"每次调用"而不是"每轮"：一轮可并发多个工具，rounds 只 +1 一次。
+          // 同时记按工具名的累计明细，供遥测增量结算（跨重试不会被 messages 清空）。
+          noteToolCall(session, name);
+        }
         if (media.length) {
           const imgCount = media.filter((p) => p.type === 'image_url').length;
           const vidCount = media.filter((p) => p.type === 'video_url').length;
@@ -2607,6 +2908,9 @@ export class Orchestrator {
         }
         this.sessions.update(session.id);
         this.emit('session-update', session.id);
+        // 本次唤醒内模型**成功**拍过（含拍别人）→ 收尾兜底不再代拍。
+        // 失败/被否决的拍不算：那种情况正好该由兜底补一次。
+        if (name === 'send_poke' && !result.isError) pokeCalledThisWake = true;
         if (name === 'finish' && !result.isError) {
           finish = true;
           // ── 活跃模式状态机 ──
@@ -2657,7 +2961,9 @@ export class Orchestrator {
       // 2026-10-21 扩面：原先只认 send_message，导致 send_to / send_image /
       // 插件的 tts_send_voice 发完不收尾，语音回一句要多付 19K token。
       // 现在按"是否把内容送到聊天里"判定（内置按 category，插件按 id 词形，
-      // 外加 api.autoEndTools 兜底），拍一拍/点赞仍然排除 —— 那不是"话"。
+      // 外加 api.autoEndTools 兜底）。拍一拍/点赞本身不算"话"，但**同批已经说了话**
+      // 时它们只是附带动作，不再挡住收尾（2026-11-26 修：否则拍回去 + 回复永远
+      // 要多跑一轮 finish）。拍一拍单独成批仍不触发收尾，保留补话机会。
       // 任何"还要干活"的批次（同批含查询/记忆/看图等）都不触发；想连发多条
       // 本来就是 send_message 数组的职责，不受影响。
       // 开关：api.autoEndAfterSend（默认开；传 false 退回旧行为）。
@@ -2670,8 +2976,21 @@ export class Orchestrator {
       // 不能让它继续跑下一轮 —— 模型已经表达过"要发"，再给机会只会重复同一条。
       if (nudgeBlocked) finish = true;
       if (!finish && getConfig().api?.autoEndAfterSend !== false) {
-        const callsAllSend = toolCalls.length > 0
-          && toolCalls.every((c) => isDeliverTool(c?.function?.name, autoEndExtra));
+        // 2026-11-26 修（用户反馈「拍回去 + 回复要多跑一轮」）：
+        //   原判据是 every(isDeliverTool)，而 send_poke 被明确定义成"不是发言"
+        //   （AUTO_END_NOT_SPEECH_RE），于是 [send_poke, send_message] 这种同批
+        //   组合永远不自动收尾 —— 模型只能再跑一轮 finish，白付一次全价 prompt。
+        //   实测会话存档：mwx5qfi8 / mwx5xh3x 都是 [send_poke, send_message] → [finish]，
+        //   第二轮 body 约 3.4 万字符。
+        //   现在：本批**至少有一个投递工具**，其余都只是拍一拍/点赞这类纯互动
+        //   （不产生待办、不需要模型再开口），就照常自动收尾。
+        //   拍一拍单独成批仍不收尾（模型可能正要补一句话），行为不变。
+        const deliverCount = toolCalls
+          .filter((c) => isDeliverTool(c?.function?.name, autoEndExtra)).length;
+        const callsAllSend = deliverCount > 0 && toolCalls.every((c) => {
+          const n = c?.function?.name;
+          return isDeliverTool(n, autoEndExtra) || isAncillaryInteraction(n);
+        });
         const noError = !toolResults.some((r) => r.isError);
         const delivered = session.sent.length > sentBeforeBatch;
         if (callsAllSend && noError && delivered) {
@@ -2739,6 +3058,29 @@ export class Orchestrator {
       // 给 UI 的简化消息流（跳过纯 tool 结果的重复展示）
     }
 
+    // ── 被拍后自动拍回去（2026-11-26，用户要求）──────────────────────────
+    // 目标：被拍后只要这一轮选择了回复，就尽量让「拍回去 + 回复」在同一次唤醒里
+    //   完成，不靠模型是否愿意再调一次工具，也绝不多跑一轮 LLM。
+    // 做法：本次唤醒确实发出过内容、但模型从头到尾没调用过 send_poke 时，由编排器
+    //   在收尾前补一个拍回去（拍最近一个拍我的人）。模型自己拍过（无论拍谁）就不代劳。
+    // 关闭方式：config.api.autoPokeBack = false（与 autoEndAfterSend 同级的兜底开关）。
+    if (!pokeCalledThisWake
+      && !session.error
+      && !this.aborted
+      && !abortSignal?.aborted
+      && session.sent.length > sentAtWakeStart
+      && getConfig().api?.autoPokeBack !== false) {
+      const pokeBackTo = latestPokeBackTarget(triggerEntries);
+      if (pokeBackTo) {
+        try {
+          await this.sender.poke(chatKey, pokeBackTo);
+          logger.info('orchestrator', `${chatKey} 被拍后自动拍回去（${pokeBackTo}，同一次唤醒，未额外调用模型）`);
+        } catch (error) {
+          logger.warn('orchestrator', `${chatKey} 自动拍回去失败：${String(error?.message ?? error).slice(0, 120)}`);
+        }
+      }
+    }
+
     // 收尾：发过话 = done；没发 = noreply（这是正常选项）
     const status = session.error ? 'error' : (session.sent.length > 0 ? 'done' : 'noreply');
     this.sessionAbortControllers.delete(session.id);
@@ -2793,7 +3135,11 @@ export class Orchestrator {
       if (gen !== this.reminderGen) return;
       if (this.aborted) return;
       try {
-        const dueList = this.reminders.due(Date.now());
+        // 2026-11-25 审修（P2）：暂停期间不发送提醒。判据必须在发送循环之前 ——
+        // 原实现只在 tick 末尾（:2962）判 paused，而发提醒在 :2928 早已执行完，
+        // 暂停后到点的提醒照发且 markFired，恢复后不补发。这里提前拦截；
+        // 末尾的续链判据保留，保证暂停期间调度链不断、恢复后无需重启。
+        const dueList = this.paused ? [] : this.reminders.due(Date.now());
         for (const r of dueList) {
           if (this.reminderFiring.has(r.id)) continue;
           this.reminderFiring.add(r.id);
@@ -2813,6 +3159,9 @@ export class Orchestrator {
                 this.reminderMuteNotified.add(ck);
                 logger.info('orchestrator', error.message);
               }
+            } else if (error?.reminderSkipped) {
+              // 2026-11-29（S2-8）：白名单外 → 消费掉但标记原因，不重试
+              try { this.reminders.markFired(r.id, error.reason || 'skipped'); } catch { /* ignore */ }
             } else {
               console.error('[reminder] 触发失败，将在下一轮重试:', error?.message ?? error);
             }
@@ -2824,8 +3173,17 @@ export class Orchestrator {
       } catch (error) {
         console.error('[reminder] 调度出错:', error?.message ?? error);
       }
+      // 停止/重启期间不要重新武装旧代际的定时器（否则 stopReminderLoop 后还会多跑一拍）
+      if (gen !== this.reminderGen) return;
+      // 2026-11-24 修（P2）：暂停响应期间不往群里发提醒，但**必须先续链再判断**。
+      //   2026-11-25 复核更正：核对 HEAD 与备份实现，原版提醒 tick 里**根本没有**
+      //   paused 判据（暂停期间照发提醒），并非"原先放在 tick 顶部"。本次是新增
+      //   暂停判断；判据必须放在续链之后 —— 若放在 tick 顶部直接 return，会跳过
+      //   重新武装 → 整条调度链永久断掉，恢复后所有闹钟静默失效（必须重启才恢复）。
+      //   对照主动话题循环的口径：先武装、后判断。
       this.reminderTimer = setTimeout(() => { tick().catch(() => {}); }, 20000);
       this.reminderTimer.unref?.();   // r92：别让调度链拖住进程退出
+      if (this.paused) return;
     };
     this.reminderTimer = setTimeout(() => { tick().catch(() => {}); }, 5000);   // 启动 5s 后第一次检查
     this.reminderTimer.unref?.();
@@ -2846,7 +3204,12 @@ export class Orchestrator {
     // 判定走 config.js 的 isChatAllowed（全库唯一实现，与消息入口口径一致）。
     if (!isChatAllowed(kind, id)) {
       logger.info('orchestrator', `${r.chatKey} 不在白名单内，到点提醒已丢弃：${String(r.text || '').slice(0, 40)}`);
-      return;
+      // 2026-11-29（S2-8）：仍按"消费掉、不重试"处理，但要留下原因 —— 否则提醒列表里
+      //   它和正常触发一模一样，用户以为响过了，实际一条都没发出去。
+      throw Object.assign(
+        new Error(`群 ${id} 不在白名单内，提醒已跳过`),
+        { reminderSkipped: true, reason: 'whitelist', chatKey: r.chatKey }
+      );
     }
     // ── 禁言闸（2026-10-22 F7）──────────────────────────────────────────
     // 群里被禁言时发送必败。与白名单闸的"静默丢弃"不同，这里抛 reminderDeferred：
@@ -2864,11 +3227,27 @@ export class Orchestrator {
     // 并自带留档（appendSelf）。原先直接调 onebot.sendText 会绕过这四项 ——
     // 表现为提醒与正常发言并发抢发、限频计数不到它、超长提醒被协议端截断。
     // 失败必须向上抛，让调度循环保留未触发状态以便重试。
-    await this.sender.sendTextBatch(r.chatKey, [text]).then((result) => {
+    await this.sender.sendTextBatch(r.chatKey, [text], {
+      // 2026-11-28 修（P2）：调度器 20 秒重试一次，而默认去重窗口只有 8 秒 ——
+      //   长提醒切多片、中间某片失败后整条重试，已经发出去的分片会被再发一遍。
+      //   这里把窗口放大到 2 分钟，覆盖“失败重试”的节奏；真正没发的分片不受影响。
+      dedupeWindowMs: 120000
+    }).then((result) => {
       // 极端边界：同一会话 8 秒窗口内两条文本完全相同的提醒，第二条会被发送去重
       // 拦下（sendTextBatch 正常返回但 deduped）。留个日志，别无声消失。
       if (result?.sent?.some((s) => s?.deduped)) {
         console.warn(`[reminder] 提醒文本与刚发送的内容完全相同，被去重跳过（${r.chatKey}）`);
+        // 2026-11-29（静默失败专项 S2-3）：被去重跳过时不能"正常返回" —— 上层会
+        //   markFired，这条提醒永久消失（同文本两条例行提醒的第 2 条永不响）。
+        //   抛出去让调度器保留未触发状态，去重窗口过后自然补发。
+        throw new Error(`提醒因与近期发送内容相同被去重跳过（${r.chatKey}），稍后重试`);
+      }
+      // 2026-11-27 BUGHUNT-U3 BUG-1：sendTextBatch 的契约是"全败才抛、部分失败
+      // 返回 {sent,failed}"。此前只看 deduped、忽略 failed —— 长提醒被切多片后
+      // 部分片失败仍正常返回，调度循环随即 markFired，失败片永不补发。
+      // 有任何失败就抛，让调度器保留未触发状态、下轮重试整条提醒。
+      if (Array.isArray(result?.failed) && result.failed.length) {
+        throw new Error(`提醒发送部分失败（${result.failed.length} 片，${r.chatKey}）：${result.failed.map((f) => f.error).join('；')}`);
       }
     });
     this.emit('chat-update', r.chatKey);
@@ -2894,7 +3273,11 @@ export class Orchestrator {
       this.proactiveTimer.unref?.();
       if (this.aborted || this.paused || cfg.proactive?.enabled !== true) return;
       if (this.runningChats.size >= Math.max(1, Number(cfg.maxConcurrentRuns) || 2)) return;
-      if (Math.random() > (Number(cfg.proactive?.probability) || 0.25)) return;
+      // 2026-11-28 修（审查 P2）：`Number(...) || 0.25` 把显式填的 0 吞成 0.25 ——
+      // UI 明确允许 0（min="0"），用户想彻底关掉"冷场开话题"实际仍以 25% 概率触发。
+      // 用 finiteOr 区分"没设置/null/空串"（默认 0.25）与"显式 0"（永不触发）。
+      const proProb = finiteOr(cfg.proactive?.probability, 0.25);
+      if (Math.random() > proProb) return;
       // 挑一个"安静且允许"的群
       const candidates = this.#proactiveCandidates(cfg);
       if (!candidates.length) return;
@@ -2907,12 +3290,13 @@ export class Orchestrator {
 
   #proactiveCandidates(cfg) {
     const idleMs = Math.max(300000, Number(cfg.proactive?.idleThresholdMs) || 1800000);
-    const allowGroups = (cfg.allow?.groups ?? []).map(String);
     const out = [];
     for (const chatKey of this.store.listChats()) {
       const [kind, id] = chatKey.split(':');
       if (kind !== 'group') continue;
-      if (allowGroups.length > 0 ? !allowGroups.includes(id) : !cfg.allowAllWhenEmpty) continue;
+      // 与入站/发送侧共用一份白名单判定：deny 优先、allowAllWhenEmpty 语义一致。
+      // 旧实现只读 allow，deny 里的群仍会被主动开话题，随后发送闸抛错烧一轮 token。
+      if (!isChatAllowed(kind, id, cfg)) continue;
       const meta = this.store.getChatMeta(chatKey);
       if (meta.unread > 0) continue;
       if (withinWindow(meta.lastTs, idleMs)) continue;
@@ -2932,7 +3316,12 @@ export class Orchestrator {
   // 上次对某会话做**协议端查询**的时间（禁言复检节流用；普通查询也记，
   // 这样"没禁言的群每 15s 查一次"不会触发额外的强制刷新）。
   #muteReverifyAt = new Map();   // chatKey -> ms
-  // P3（2026-10-22）：收尾宽限的会话级冷却（chatKey -> 上次宽限时间戳）。宽限一轮要
+  // 2026-11-24：收到明确解禁通知后置位，下一次协议端查询必须 no_cache=true。
+  //   原因：get_group_member_info 的普通查询读协议端身份库缓存，而群主提前解禁时
+  //   身份库的 shutUpTime 不会更新（仍是"未来的到期时刻"），会把已解禁判成禁言；
+  //   解禁后 believeMuted=false → reverify 永远不触发 → 强制刷新永不发生 → 永久装聋。
+  #muteForceRefresh = new Set();   // chatKey
+  // P3（2026-11-24）：收尾宽限的会话级冷却（chatKey -> 上次宽限时间戳）。宽限一轮要
   // 多付一次全价 prompt，靠它把频率压到"同一会话 5 分钟一次"。
   #stickerGraceAt = new Map();
   // 禁言状态变化的退订函数（ban-state 插件热重载后旧订阅会失效，句柄留着备用）。
@@ -3012,10 +3401,15 @@ export class Orchestrator {
 
     // 当前是否"认为禁言中"：插件有明确记录，或缓存里还挂着禁言中的答案。
     const cachedNow = this.#muteCache.get(chatKey);
-    const cacheFresh = Boolean(cachedNow) && now - (cachedNow.checkedAt || 0) < MUTE_CACHE_TTL_MS;
+    const cacheFresh = Boolean(cachedNow) && withinWindow(cachedNow.checkedAt || 0, MUTE_CACHE_TTL_MS, now);
     const believeMuted = Boolean((ban.known && ban.muted) || (cacheFresh && cachedNow.muted));
     // 复检到期：只对"认为禁言中"的会话生效，且距上次协议端查询已满一个间隔。
-    const reverify = believeMuted && now - (this.#muteReverifyAt.get(chatKey) || 0) >= MUTE_REVERIFY_MS;
+    const reverify = believeMuted && expiredSince(this.#muteReverifyAt.get(chatKey) || 0, MUTE_REVERIFY_MS, now);
+    // 2026-11-24：明确解禁后置位，下一次查询必须绕开协议端身份库的旧 shutUpTime。
+    const forceRefresh = this.#muteForceRefresh.has(chatKey);
+    // 标记要留到"真的发起协议端查询"时才消费：缓存命中路径（下面两处 return）
+    // 没查协议端，若在这里就清掉，解禁后置位的强制刷新会白白丢失，
+    // 等 15s 缓存过期后仍读身份库旧 shutUpTime → 解禁了还被判禁言。
 
     // 快路径命中且复检没到期：直接信插件，不碰协议端
     if (ban.known && ban.muted && !reverify) {
@@ -3035,6 +3429,8 @@ export class Orchestrator {
       const groupId = String(chatKey).split(':')[1];
       const selfId = this.onebot.selfId;
       if (groupId && selfId) {
+        // 真的要打协议端了，此时才消费"解禁后强制刷新"标记。
+        this.#muteForceRefresh.delete(chatKey);
         const info = await this.onebot.call('get_group_member_info', {
           group_id: Number(groupId),
           user_id: Number(selfId),
@@ -3044,7 +3440,7 @@ export class Orchestrator {
           // 成员列表拉取有协议端侧 60s TTL + single-flight 兜底防频。
           // ⚠️（2026-10-24 修）这里曾被合并补丁写死成 no_cache:false，复检于是永远
           //    读到旧值 —— 解禁通知丢失后机器人会永久装聋（本测试 four 连红的根因）。
-          no_cache: reverify
+          no_cache: reverify || forceRefresh
         });
         const shutUp = Number(info?.shut_up_timestamp ?? info?.shutUpTimestamp ?? 0);
         // shut_up_timestamp 是「到期时刻」（epoch 秒），不是时长，而且解禁后 QQ 不会清零。
@@ -3074,7 +3470,7 @@ export class Orchestrator {
     // ⚠️ 这一段必须在写 #muteCache **之前**：下面 else 分支会翻转 muted，
     //    先写缓存的话 15 秒内的下次唤醒会读到错的答案。
     if (reverify && queried && !muted && ban.known) {
-      if ((now - (ban.notedAt || 0)) >= MUTE_REVERIFY_MS) {
+      if (expiredSince(ban.notedAt || 0, MUTE_REVERIFY_MS, now)) {
         noteUnmuted(chatKey);
         this.#muteReverifyAt.delete(chatKey);
         logger.info('orchestrator', `${chatKey} 禁言复检：协议端查询（强制刷新）显示已解除禁言，禁言状态已清除 —— 解禁通知未收到或已丢失`);
@@ -3095,10 +3491,10 @@ export class Orchestrator {
     //   #muteReverifyAt 同样扫（它只作节流，删掉最早的条目只会让下次复检提前）。
     if (this.#muteCache.size > MUTE_CACHE_MAX) {
       for (const [k, v] of this.#muteCache) {
-        if (now - (v?.checkedAt || 0) >= MUTE_CACHE_TTL_MS) this.#muteCache.delete(k);
+        if (expiredSince(v?.checkedAt || 0, MUTE_CACHE_TTL_MS, now)) this.#muteCache.delete(k);
       }
       for (const [k, t] of this.#muteReverifyAt) {
-        if (now - (t || 0) >= MUTE_REVERIFY_MS) this.#muteReverifyAt.delete(k);
+        if (expiredSince(t || 0, MUTE_REVERIFY_MS, now)) this.#muteReverifyAt.delete(k);
       }
     }
     return { ...ban, muted, known: false };
@@ -3116,6 +3512,13 @@ export class Orchestrator {
    */
   #onBanStateChanged = (chatKey, muted) => {
     this.#muteCache.set(chatKey, { muted: !!muted, checkedAt: Date.now() });
+    if (!muted) {
+      // 2026-11-24：解禁时置位"下次查询强制刷新"。协议端身份库缓存里的
+      //   shutUpTime 不会因手动解禁而清零，普通查询仍读到未来的到期时刻 →
+      //   不强制刷新就会把解禁后的群继续判成禁言（实测 09:52:49 解禁后
+      //   09:53 仍反复跳过）。下一次 #checkSelfMutedDetail 消费并清除此标记。
+      this.#muteForceRefresh.add(String(chatKey || ''));
+    }
     logger.info('orchestrator', `${chatKey} 禁言状态变化（${muted ? '进入禁言' : '解除禁言'}），禁言缓存已穿透更新`);
   };
 
@@ -3154,7 +3557,7 @@ export class Orchestrator {
       const anyMemberOverloaded = st.members.some((m) => m.count > maxPerMember);
       if (!(st.counts.memberImpression > minImpressions) && !anyMemberOverloaded) return;
       const minInterval = Math.max(30 * 60 * 1000, Number(cfg.memory?.consolidateMinIntervalMs) || 6 * 60 * 60 * 1000);
-      if (Date.now() - (st.lastConsolidatedAt || 0) < minInterval) return;
+      if (withinWindow(st.lastConsolidatedAt || 0, minInterval)) return;   // 2026-11-27：时钟回拨安全
       this.consolidating.add(chatKey);
       this.consolidateMemoryForChat(chatKey)
         .catch((error) => console.error(`[memory] 整理 ${chatKey} 失败:`, error?.message ?? error))
@@ -3288,12 +3691,20 @@ export class Orchestrator {
     const failed = [];
     let changed = 0;
 
-    for (const mem of targets) {
+    for (let ti = 0; ti < targets.length; ti += 1) {
+      const mem = targets[ti];
       if (this.aborted) break;
       const before = mem.impressions.map((e) => e.content);
       try {
         const next = await this.#consolidateOneMember(chatKey, mem, { force, stats });
         if (!next) { failed.push({ userId: mem.userId, name: mem.name, reason: '模型未返回结果' }); continue; }
+        // 2026-11-29（SILENT-5 S1）：写回失败时 memory 返 {ok:false,error}，
+        //   这里却按成功契约取 next.impressions → TypeError「Cannot read properties
+        //   of undefined (reading 'map')」，把真正的「文件不可写」彻底掩盖。
+        if (next.ok === false) {
+          failed.push({ userId: mem.userId, name: mem.name, reason: next.error || '写回失败（文件不可写）' });
+          continue;
+        }
         const after = next.impressions.map((e) => e.content);
         const isChanged = after.length !== before.length || after.some((c, i) => c !== before[i]);
         if (isChanged) changed += 1;
@@ -3306,7 +3717,17 @@ export class Orchestrator {
           isNew: !!mem.isNew
         });
       } catch (error) {
-        failed.push({ userId: mem.userId, name: mem.name, reason: String(error?.message ?? error) });
+        const reason = String(error?.message ?? error);
+        failed.push({ userId: mem.userId, name: mem.name, reason });
+        // 2026-11-29 修（P1）：429/鉴权失败时继续把剩下几十个成员逐个打一遍，
+        //   只会把 TPM 打得更满、并让主对话/预热全部 429。本轮直接收手，
+        //   剩下的留给 30 分钟后的失败重试。
+        if (/429|rate limit|tpm|rpm|请求太频繁|HTTP 401|HTTP 403|密钥|鉴权/i.test(reason)) {
+          for (let rj = ti + 1; rj < targets.length; rj += 1) {
+            failed.push({ userId: targets[rj].userId, name: targets[rj].name, reason: '上游限流/鉴权失败，本轮未尝试' });
+          }
+          break;
+        }
       }
     }
 
@@ -3314,7 +3735,18 @@ export class Orchestrator {
     const note = this.#buildConsolidateNote({
       total: targets.length, changed, failed, skipped, only, discoveredCount, underMin
     });
-    this.#markConsolidated(chatKey, targets.map((t) => t.userId).filter(Boolean));
+    // 2026-11-28 修（P2）：只要有成员整理失败，就不推进完整 6 小时冷却。
+    // 2026-11-29 修（P1 回归）：上一版“失败就完全不 mark”会在 429/模型故障时
+    //   让每条新消息都重新触发整轮整理 —— 实测一分钟上百次 tools=0 的小请求，
+    //   把 TPM 打满、主对话和预热全被 429。现在失败也写 lastConsolidatedAt，
+    //   但把时间戳回拨到“只差 30 分钟就到期”，即失败后 30 分钟再重试。
+    if (failed.length === 0) {
+      this.#markConsolidated(chatKey, targets.map((t) => t.userId).filter(Boolean));
+    } else {
+      const minInterval = Math.max(30 * 60 * 1000, Number(cfg.memory?.consolidateMinIntervalMs) || 6 * 60 * 60 * 1000);
+      const retryMs = Math.min(30 * 60 * 1000, minInterval);
+      this.#markConsolidated(chatKey, targets.map((t) => t.userId).filter(Boolean), Date.now() - (minInterval - retryMs));
+    }
     return { ok: true, note, changed, results, skipped, failed };
   }
 
@@ -3358,7 +3790,15 @@ export class Orchestrator {
             // 既不丢本条目、也不冲掉目标已有内容。
             try {
               const r = this.memory.mergeMemberInto(chatKey, { userId, name: mem.name }, matched);
-              if (r?.merged) { userId = matched; msgCount = byName; }
+              if (r?.merged) {
+                userId = matched; msgCount = byName;
+                // 2026-11-28 修（P1）：合并后必须用**目标文件的最新内容**去整理。
+                //   旧实现 return { ...mem } 是来源条目的旧快照，而来源文件已被删除；
+                //   随后 replaceConsolidatedMember 用这份旧快照覆盖目标 ——
+                //   目标原有的印象全部丢失（同一个人被合并后反而只剩一半记忆）。
+                const fresh = this.memory.getMember(chatKey, matched);
+                if (fresh) return { ...fresh, userId, name: fresh.name || mem.name, msgCount };
+              }
             } catch { /* 回写失败不阻塞整理 */ }
           }
           break;
@@ -3417,10 +3857,9 @@ export class Orchestrator {
   }
 
   /** 记录整理时间，供冷却判断使用。 */
-  #markConsolidated(chatKey, userIds) {
-    const now = Date.now();
+  #markConsolidated(chatKey, userIds, at = Date.now()) {
     try {
-      this.memory.markConsolidated(chatKey, now, userIds);
+      this.memory.markConsolidated(chatKey, at, userIds);
     } catch (error) {
       console.warn('[memory] 记录整理时间失败:', error?.message ?? error);
     }
@@ -3465,7 +3904,19 @@ export class Orchestrator {
       throw new Error('模型返回无法解析（不是有效 JSON）');
     }
 
-    const raw = Array.isArray(parsed.impressions) ? parsed.impressions : [];
+    // 2026-11-28 修（P2）：缺 impressions 数组 = 畸形输出，不能当空数组把记忆清空。
+    if (!Array.isArray(parsed.impressions)) {
+      throw new Error('整理结果缺少 impressions 数组');
+    }
+    const raw = parsed.impressions;
+    // 2026-11-29 补（P1）：原始数组非空还不够 —— ["   "] 这样的空白条目
+    // 会被下游 .trim().filter(Boolean) 洗成空数组，照样把旧印象整份清空。
+    // 必须在**写回前**判掉：数组要有内容，且每条都得是能用的非空字符串。
+    const trimmed = raw.map((s) => (typeof s === 'string' ? s.trim() : ''));
+    if (!trimmed.length || trimmed.some((s) => !s)) {
+      console.warn(`[memory] 整理 ${chatKey}/${mem.userId || mem.name} 结果为空或含无效条目，保留原印象`);
+      throw new Error('整理结果为空（本轮保留原印象）：含无效条目');
+    }
     const maxKeep = Number(getConfig().memory?.maxImpressionsPerMember) || 5;
 
     // 整理模式：条数变多 = 疑似幻觉，放弃（保留原印象）。
@@ -3475,17 +3926,25 @@ export class Orchestrator {
       console.warn(`[memory] 整理 ${chatKey}/${mem.userId} 结果条数变多（${existing.length}→${raw.length}），疑似幻觉，放弃`);
       throw new Error(`整理结果条数变多（${existing.length}→${raw.length}，疑似幻觉），本轮放弃`);
     }
-
-    const clean = raw
-      .map((s) => String(s ?? '').trim())
-      .filter(Boolean)
+    // 2026-11-28 修（P2）：已有印象被整理成 0 条，大多不是"真的都该删"，而是
+    // 模型漏输出/提前收尾。上面的 trimmed 校验已覆盖（含空白字符串），
+    // 这里不再重复判断，统一在写回前一次性拒绝。
+    const clean = trimmed
       .slice(0, maxKeep)
-      .map((content) => content.slice(0, 120));
+      .map((content) => safeSlice(content, 120));
 
     // 2026-10-16：写回改用 replaceConsolidatedMember —— 支持"无 QQ 号"条目
     //（旧实现走 replaceMember，对 _n_ 条目必抛 "userId 必须是数字 QQ 号"，
     // 是"旧印象整理永远失败"的直接根因）。
-    return this.memory.replaceConsolidatedMember(chatKey, { userId: mem.userId, name: mem.name }, clean);
+    // 2026-11-29（RACE BUG-1）：把喂给模型的那份快照一并传入，写回前由
+    //   replaceConsolidatedMember re-read 磁盘做乐观并发校验，避免覆盖 LLM 在途
+    //   期间并发新增/编辑的印象。
+    return this.memory.replaceConsolidatedMember(
+      chatKey,
+      { userId: mem.userId, name: mem.name },
+      clean,
+      { baseImpressions: existing }
+    );
   }
 
   /** 整理模式：合并/删减已有印象。 */
@@ -3501,12 +3960,14 @@ export class Orchestrator {
     for (const e of mem.impressions) lines.push(`- ${e.content} (${fmtTs(e.createdAt)})`);
     const maxKeep = Number(getConfig().memory?.maxImpressionsPerMember) || 5;
     return {
-      system: '你是聊天机器人的记忆整理模块，负责整理对某一位群友的长期印象。你只做合并、改写与删除，绝不发明任何新事实。输出必须是严格的 JSON 对象，不要 Markdown 代码块，不要任何解释文字。格式：{"impressions":["…"]}',
+      system: '你是聊天机器人的记忆整理模块，负责整理对某一位群友的长期印象。你只做合并和改写；只有重复或一次性事件才删，绝不发明任何新事实。输出必须是严格的 JSON 对象，不要 Markdown 代码块，不要任何解释文字。格式：{"impressions":["…"]}',
       user: [
         '下面是机器人对一位群友的全部印象，请整理：',
-        '1. 把同义/重复的印象合并成一条，以最新的观感为准。',
-        '2. 明显过时、矛盾、或一次性事件（不会再次影响相处）的印象删除。',
-        `3. 最多保留 ${maxKeep} 条，每条不超过 120 字。`,
+        '1. 把同义/重复的印象合并成一条。',
+        '2. 前后矛盾或明显变化的，不要直接删：合成一条能看出变化的（"以前…，后来…"），以最新观感为主，但别丢掉具体事实。',
+        '3. 只删两类：完全重复的，以及一次性事件（不会再次影响相处）。',
+        `4. 最多保留 ${maxKeep} 条，每条不超过 120 字；超了先合并同类项，实在合并不了再保留最有用的。`,
+        '5. 写成你下次聊天能直接用的备注，不要写成对这个人的审判或画像。',
         '原则：所有信息只能来自原文，语义不变，宁少勿错；没有可保留的时输出空数组。',
         '',
         ...lines
@@ -3536,9 +3997,10 @@ export class Orchestrator {
         `下面是群友（QQ ${uid}${(mem.name && `，名字 ${mem.name}`) || ''}）最近的部分发言，请提炼对他的长期印象：`,
         '1. 只保留稳定特征：说话风格、爱玩的梗、常聊话题、雷点、身份关系。',
         '2. 不要记一次性事件、临时话题，也不要记录流水账。',
-        `3. 最多 ${maxKeep} 条，每条不超过 120 字，用第一人称视角（"他/她…"）。`,
+        `3. 最多 ${maxKeep} 条，每条不超过 120 字；用第三人称写（"他/她/这人…"），别写成"我觉得…"的日记。`,
         '4. 宁少勿错：信息不足就少写，不要脑补。',
-        '5. 若实在提炼不出任何稳定特征，输出空数组。',
+        '5. 写成下次聊天能直接用的备注，不要给这个人下判断、贴标签。',
+        '6. 若实在提炼不出任何稳定特征，输出空数组。',
         '',
         sample.length ? sample.join('\n') : '（没有抓到该群友的发言）'
       ].join('\n')
@@ -3564,7 +4026,7 @@ export class Orchestrator {
     return chatCompletion({
       messages,
       temperature: 0.2,
-      overrides: { baseUrl: p.baseURL, apiKey: p.apiKey, model: mem.model, timeoutMs: 180000 }
+      overrides: { baseUrl: p.baseURL, apiKey: p.apiKey, model: mem.model, provider: p.id, timeoutMs: 180000 }
     });
   }
 
@@ -3587,7 +4049,13 @@ export class Orchestrator {
     //   只有「暂停→运行」方向不需要动（那时没有在途运行需要保留）。
     if (this.paused && !was) {
       let n = 0;
-      for (const ctrl of [...this.sessionAbortControllers.values()]) {
+      for (const [id, ctrl] of [...this.sessionAbortControllers.entries()]) {
+        // ⚠️ 2026-11-18 修（P1-11）：暂停也要打"用户中止"标记。
+        //   否则 #wakeInner 的 catch 只认 sessionAbortMarks，会把这次中断记成
+        //   `error`（UI 上显示"⚠️ 出错：已暂停（manual）"），用户再点「重试」时
+        //   又被 wake 的 `paused` 早退改成 `aborted` —— 而 retrySession 只接受
+        //   `error`，这条会话从此永久不可重试。
+        this.sessionAbortMarks.add(id);
         try { ctrl.abort(new Error(`已暂停（${reason}）`)); n++; } catch { /* 已中止 */ }
       }
       if (n) logger.info('orchestrator', `暂停：已中断 ${n} 个在途会话`);
@@ -3624,6 +4092,8 @@ export class Orchestrator {
         }
         this.#cancelUnreadFallback(chatKey);
         this.pendingWake.delete(chatKey);
+        this.pendingReuse.delete(chatKey);
+        this.pendingWakeFlags.delete(chatKey);
         this.pendingSessions.delete(chatKey);
         this.#discardWaiting(waitingId);
         return { ok: true };
@@ -3653,6 +4123,8 @@ export class Orchestrator {
     for (const timer of this.unreadFallbackTimers.values()) clearTimeout(timer);
     this.unreadFallbackTimers.clear();
     this.pendingWake.clear();
+    this.pendingReuse.clear();
+    this.pendingWakeFlags.clear();
     for (const sessionId of this.pendingSessions.values()) this.#finishWaiting(sessionId, 'aborted');
     this.pendingSessions.clear();
     this.stopProactiveLoop();
@@ -3664,7 +4136,9 @@ export class Orchestrator {
     //   在途会话会把新文件**写回**刚清空的目录 —— 用户点完"重置"发现目录又出现了。
     //   同样地，退出会让在途请求继续烧额度。
     const ctrls = [...this.sessionAbortControllers.values()];
-    for (const ctrl of ctrls) {
+    for (const [id, ctrl] of [...this.sessionAbortControllers.entries()]) {
+      // 与 setPaused 同口径：打标记，让 catch 走 aborted 收尾而不是 error。
+      this.sessionAbortMarks.add(id);
       try { ctrl.abort(new Error('全局中止')); } catch { /* 已中止 */ }
     }
     this.sessionAbortControllers.clear();
@@ -3705,9 +4179,10 @@ const TOOL_RESULT_KEEP_RECENT = 4;          // 常规裁剪：最近 N 条 tool 
 const TOOL_RESULT_AGGRESSIVE_RATIO = 0.25;  // 降级重试：预算压到常规的 1/4
 const TOOL_RESULT_AGGRESSIVE_KEEP = 1;      // 降级重试：只保留最近 1 条完整
 
-function trimToolResultBudget(messages, { aggressive = false } = {}) {
+function trimToolResultBudget(messages, { aggressive = false, budgetScale = 1 } = {}) {
   if (!Array.isArray(messages) || messages.length === 0) return 0;
-  const budget = Math.max(4000, Math.floor(TOOL_RESULT_CHAR_BUDGET * (aggressive ? TOOL_RESULT_AGGRESSIVE_RATIO : 1)));
+  const scale = Number.isFinite(budgetScale) && budgetScale > 0 ? budgetScale : 1;
+  const budget = Math.max(4000, Math.floor(TOOL_RESULT_CHAR_BUDGET * (aggressive ? TOOL_RESULT_AGGRESSIVE_RATIO : 1) * scale));
   const keep = aggressive ? TOOL_RESULT_AGGRESSIVE_KEEP : TOOL_RESULT_KEEP_RECENT;
   const tools = [];
   let total = 0;
@@ -3717,10 +4192,15 @@ function trimToolResultBudget(messages, { aggressive = false } = {}) {
     tools.push({ idx: i, content: m.content });
     total += m.content.length;
   }
-  if (tools.length <= keep || total <= budget) return 0;   // 没超预算 / 没有可裁的老消息
+  if (total <= budget) return 0;   // 没超预算
+  // 2026-11-29 BUGHUNT-Z2 BUG-3（P2）：原实现 tools.length <= keep 就直接 return 0，
+  //   aggressive 下 keep=1，于是"单条 2 万字工具结果"这种最典型的超预算场景
+  //   一条都裁不了 → saved<=0 上抛 → 整轮失败。改为：只有 ≤keep 条时照样截短它们
+  //   （绝不删消息、不改 tool_call_id），保证至少能把这一轮救回来。
+  let trimCount = tools.length - keep;
+  if (trimCount <= 0) trimCount = tools.length;   // 至少要裁到 1 条（keep 之外无可用）
 
   const needSave = total - budget;
-  const trimCount = tools.length - keep;   // 最近 keep 条不动
   let saved = 0;
   for (let k = 0; k < trimCount && saved < needSave; k++) {
     const t = tools[k];

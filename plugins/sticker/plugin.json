@@ -1,7 +1,7 @@
 {
   "id": "sticker",
   "name": "表情系统",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "apiVersion": 1,
   "category": "message",
   "description": "把 QQ 收藏表情变成机器人自己的「表情库」，并教会它在合适的时候自然用出来。收藏同步（fetch_custom_face_detail）→ 本地认知层（备注/标签/使用计数）→ 每轮把候选表情列进提示词 → 按积极程度引导发送。另带看图（视觉模型可直接看懂没备注的表情）、备注、收藏别人发的表情。发送前会把图片转存到本地，避免 QQ 图床直链过期导致「表情发不出去」。",
@@ -22,7 +22,8 @@
     "promptMaxStickers": 10,
     "rotatePeriodMin": 60,
     "collectEnabled": true,
-    "maxCollectPerHour": 10
+    "maxCollectPerHour": 10,
+    "pruneRemovedOnSync": false
   },
   "configSchema": {
     "viewer": {
@@ -79,6 +80,11 @@
       "type": "number",
       "label": "每小时收藏上限",
       "description": "防止刷屏式收藏。默认 10。"
+    },
+    "pruneRemovedOnSync": {
+      "type": "boolean",
+      "label": "同步时删除 QQ 侧已取消收藏的表情",
+      "description": "开启后，当协议端明确返回“收藏已到底”（拿到的条数少于请求条数）时，本地库里 QQ 侧已不存在的表情会被删除（备注/标签/使用次数一并删除）。默认关闭：部分协议端的 count 只是上限，误判会永久丢数据。"
     }
   }
 }

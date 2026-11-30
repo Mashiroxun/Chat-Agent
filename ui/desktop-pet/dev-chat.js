@@ -11,7 +11,14 @@ const state = {
   signature: '',
   busy: false,
   sessionSig: '',
-  timer: null
+  timer: null,
+  // 「新工单」草稿态：此期间禁止 2s 轮询把 selected 自动回选到 sessions[0]，
+  // 否则用户刚点的「新工单」会在 ≤2s 内被改回旧工单，消息发错对象（R13 P1）。
+  draft: false,
+  refreshSeq: 0,
+  // 最近一次失败的提示与时间：2 秒轮询的成功态不能立刻把它抹掉（2026-11-20 P2）
+  error: '',
+  errorAt: 0
 };
 
 const fmtTime = (ts) => {
@@ -28,8 +35,18 @@ function setStatus(text, tone = '') {
   if (tone) dot.classList.add(tone);
 }
 
+/** 失败提示：写进 state 并保留 8 秒，避免被下一轮 2s 轮询的「待命」覆盖。 */
+function errorStatus(text) {
+  state.error = String(text || '操作失败');
+  state.errorAt = Date.now();
+  setStatus(state.error);
+}
+
 function renderSessions() {
-  const sig = state.sessions.map((s) => `${s.id}:${s.status}:${s.title}`).join('|');
+  // 2026-11-23 修（P2）：签名必须包含 state.running —— 后端未关闭工单的
+  //   status 恒为 'active'，而“· 开发中”标记依赖 running；不带上它时
+  //   工单 A 结束、切到 B，签名不变 → 跳过重绘，标记仍错挂在 A 上。
+  const sig = `${String(state.running || '')}|` + state.sessions.map((s) => `${s.id}:${s.status}:${s.title}`).join('|');
   if (sig === state.sessionSig) return;
   state.sessionSig = sig;
   const select = $('session');
@@ -48,7 +65,7 @@ function renderSessions() {
     const option = document.createElement('option');
     option.value = session.id;
     const flag = session.status === 'closed' ? ' · 已归档' : (session.id === state.running ? ' · 开发中' : '');
-    option.textContent = `#${session.seq ?? '?'} ${String(session.title || '未命名').slice(0, 28)}${flag}`;
+    option.textContent = `#${session.seq ?? '?'} ${Array.from(String(session.title || '未命名')).slice(0, 28).join('')}${flag}`;
     select.append(option);
   }
   select.value = state.selected;
@@ -56,10 +73,18 @@ function renderSessions() {
 
 function updateStatus() {
   const session = state.sessions.find((s) => s.id === state.selected);
-  if (!session) { setStatus(state.sessions.length ? '请选择工单' : '还没有工单'); return; }
+  if (!session) {
+    // 草稿态（还没选工单）也可能发送失败：错误优先于"还没有工单"
+    if (state.error && Date.now() - state.errorAt < 8000) { setStatus(state.error); return; }
+    setStatus(state.sessions.length ? '请选择工单' : '还没有工单');
+    return;
+  }
   $('session-meta').textContent = session.usage?.totalTokens
     ? `${(session.usage.totalTokens / 1000).toFixed(1)}k tok`
     : '';
+  // 失败原因保留 8 秒（错误只写在 #status 上时，≤2s 后的成功轮询会把它盖掉）
+  if (state.error && Date.now() - state.errorAt < 8000) { setStatus(state.error); return; }
+  if (state.error) state.error = '';
   if (state.running === session.id) { setStatus('开发中…', 'busy'); return; }
   if (session.status === 'closed') { setStatus('已归档'); return; }
   setStatus('待命', 'on');
@@ -147,19 +172,29 @@ function renderLines(lines) {
 
 async function refresh() {
   if (!api) return;
+  const seq = ++state.refreshSeq;
   let snap;
   try { snap = await api.snapshot(state.selected); }
-  catch (error) { setStatus(`读取失败：${error?.message || error}`); return; }
-  if (!snap || snap.ok === false || snap.available === false) {
+  catch (error) { if (seq === state.refreshSeq) errorStatus(`读取失败：${error?.message || error}`); return; }
+  if (seq !== state.refreshSeq) return;   // 迟到响应：丢弃
+  if (!snap || snap.available === false) {
     state.available = false;
     setStatus(snap?.error || '开发工单不可用');
     renderEmpty('「开发工单」插件未启用', '在控制台「插件」页打开 dev-orders 后，这里就能直接对话。');
     return;
   }
+  if (snap.ok === false) {
+    // 插件内部错误 ≠ 未启用：不能把真实故障渲染成「去打开插件」的误导空态。
+    state.available = false;
+    setStatus(snap.error || '开发工单读取失败');
+    renderEmpty('工单读取失败', snap.error || '插件返回错误，请查看插件日志。');
+    return;
+  }
   state.available = true;
   state.sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
   state.running = String(snap.running || '');
-  if (!state.selected || !state.sessions.some((s) => s.id === state.selected)) {
+  // 草稿期（刚点「新工单」）不自动回选，否则消息会发进旧工单。
+  if (!state.draft && (!state.selected || !state.sessions.some((s) => s.id === state.selected))) {
     state.selected = state.sessions[0]?.id || '';
   }
   renderSessions();
@@ -172,9 +207,21 @@ async function refresh() {
     updateStatus();
     return;
   }
-  let detail = null;
-  try { detail = await api.detail({ id: state.selected }); } catch { detail = null; }
-  const lines = Array.isArray(detail?.lines) ? detail.lines : [];
+  const sessionId = state.selected;
+  let detail = null, detailOk = false;
+  try { detail = await api.detail({ id: sessionId }); detailOk = true; } catch { /* 瞬时失败保留历史 */ }
+  // 快速切换工单时旧 detail 响应必须丢弃，否则会把旧会话内容盖到新会话上。
+  if (seq !== state.refreshSeq || sessionId !== state.selected) return;
+  // 2026-11-24 修（P2）：读取失败时不能把上一个工单的消息留在当前工单下 ——
+  //   change handler 只清了 signature，DOM 里仍是旧工单内容，用户会误以为
+  //   这些发言属于新选的工单并据此继续下任务。清成明确的占位提示。
+  if (!detailOk || !detail || detail.ok === false) {
+    state.signature = '';
+    renderEmpty('暂时读不到这个工单的对话', '请求失败，稍后会自动重试；请确认是否切换了工单。');
+    updateStatus();
+    return;
+  }
+  const lines = Array.isArray(detail.lines) ? detail.lines : [];
   const tail = lines[lines.length - 1];
   const sig = `${state.selected}|${lines.length}|${tail?.text || ''}|${tail?.kind || ''}|${state.running}|${state.sessions.find((s) => s.id === state.selected)?.status || ''}`;
   if (sig !== state.signature) {
@@ -197,10 +244,11 @@ async function send() {
       ? await api.send({ id: state.selected, text })
       : await api.newSession(text);
     if (!result || result.ok === false) {
-      setStatus(result?.error || '发送失败');
+      errorStatus(result?.error || '发送失败');
       return;
     }
     input.value = '';
+    state.draft = false;   // 已发出消息，退出草稿态
     if (result.id && result.id !== state.selected) {
       state.selected = result.id;
       state.sessionSig = '';
@@ -208,7 +256,7 @@ async function send() {
     }
     await refresh();
   } catch (error) {
-    setStatus(`发送失败：${error?.message || error}`);
+    errorStatus(`发送失败：${error?.message || error}`);
   } finally {
     state.busy = false;
     $('send').disabled = false;
@@ -218,18 +266,21 @@ async function send() {
 
 $('send').addEventListener('click', () => void send());
 $('input').addEventListener('keydown', (event) => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+  // 229 = IME 提交候选词后的尾随 keydown，isComposing 可能已为 false，不能当发送。
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
     event.preventDefault();
     void send();
   }
 });
 $('session').addEventListener('change', (event) => {
   state.selected = String(event.target.value || '');
+  state.draft = false;   // 用户手动选了工单，退出草稿态
   state.signature = '';
   void refresh();
 });
 $('new').addEventListener('click', () => {
   state.selected = '';
+  state.draft = true;
   state.signature = '';
   $('session').value = '';
   renderEmpty('新工单', '说一句需求，回车即开工。');

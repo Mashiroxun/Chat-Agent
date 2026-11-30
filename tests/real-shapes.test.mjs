@@ -96,6 +96,7 @@ function makeCtx(overrides = {}) {
       getGroupNotice: async () => REAL_NOTICES,
       getGroupSystemMsg: async () => REAL_SYS_MSGS,
       getMsgEmojiLikes: async () => REAL_REACTIONS,
+      getMsg: async () => ({ group_id: 100, message: [] }),
       getGroupHonor: async () => REAL_HONOR,
       getGroupSignedList: async () => REAL_SIGNED,
       fetchSysFaces: async () => ({ packs: [] })

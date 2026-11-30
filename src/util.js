@@ -1,5 +1,16 @@
 // 通用小工具：无业务逻辑。
 
+/**
+ * 有限数归一：null / undefined / 空串 / 非有限值一律回退默认值，合法 0 原样保留。
+ * 为什么不用 `Number.isFinite(Number(x))`：Number(null) 与 Number('') 都是 0，
+ * 会把“没配置”误判成“显式配了 0”（唤醒延迟 0、优先级 0 等语义完全不同）。
+ */
+export function finiteOr(value, fallback) {
+  if (value === undefined || value === null || value === '') return fallback;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : fallback;
+}
+
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, Number(ms) || 0)));
 }
@@ -300,10 +311,28 @@ export function createEventBus() {
   };
 }
 
+/**
+ * 按码点安全截断（不在 emoji 代理对中间切开）。
+ * 2026-11-27 BUGHUNT-R3 BUG-5：UTF-16 的 slice 会把 emoji 代理对劈成孤立
+ * 高代理 \ud83d，JSON 序列化后模型/日志看到转义串。
+ */
+export function safeSlice(text, max) {
+  const s = String(text ?? '');
+  if (s.length <= max) return s;
+  let end = Math.max(0, Math.floor(max));
+  // 若切点落在代理对中间（前一个是高代理、后一个是低代理），回退一码元
+  if (end > 0 && end < s.length) {
+    const before = s.charCodeAt(end - 1);
+    const after = s.charCodeAt(end);
+    if (before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF) end -= 1;
+  }
+  return s.slice(0, end);
+}
+
 /** 截断长文本（日志/会话记录展示用）。 */
 export function truncate(text, max = 400) {
   const s = String(text ?? '');
-  return s.length <= max ? s : `${s.slice(0, max)}…(共${s.length}字)`;
+  return s.length <= max ? s : `${safeSlice(s, max)}…(共${s.length}字)`;
 }
 
 // ── 发消息前的文本清洗 ────────────────────────────────────────────────────

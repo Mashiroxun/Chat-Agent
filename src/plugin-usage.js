@@ -38,7 +38,9 @@ export const CHARS_PER_TOKEN = 2.5;
 
 /** 字符数 → 估算 token。 */
 export function estimateTokens(chars) {
-  return Math.max(0, Math.round(Number(chars || 0) / CHARS_PER_TOKEN));
+  // 2026-11-27 BUGHUNT-S3 BUG-3：Infinity/NaN 会穿透到统计并被序列化成 null
+  const n = Number(chars);
+  return Number.isFinite(n) && n > 0 ? Math.round(n / CHARS_PER_TOKEN) : 0;
 }
 
 /** 工具 id 归属：宿主给插件工具加的前缀就是 skillId（`sticker__send_sticker`）。 */
@@ -73,6 +75,15 @@ export function collectToolUsage({ since = 0, maxFiles = 5000 } = {}) {
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { files = []; }
   const tools = new Map();
   let sessions = 0, calls = 0, llmCalls = 0, promptTokens = 0, cachedTokens = 0, newTextChars = 0;
+
+  // 2026-11-28 修（P2）：会话文件名以 base36 时间戳开头。旧实现先 slice 再按时间
+  //   过滤，readdir 顺序约等于“最旧优先” → 文件数超过 maxFiles 时统计到的是最早
+  //   那批会话，"今天/7 天"几乎为空却仍返回 ok。先按时间戳倒序，再取最新的 N 个。
+  const sessionTs = (f) => {
+    const n = parseInt(String(f).split('-')[0], 36);
+    return Number.isFinite(n) ? n : 0;
+  };
+  files.sort((a, b) => sessionTs(b) - sessionTs(a));
 
   for (const f of files.slice(0, maxFiles)) {
     let s;
@@ -249,7 +260,11 @@ export function buildPluginUsage({ range = '7', context = {} } = {}) {
       llmCalls,
       promptTokens: usage.promptTokens,
       cachedTokens: usage.cachedTokens,
-      hitRate: usage.promptTokens > 0 ? Math.round((usage.cachedTokens / usage.promptTokens) * 1000) / 10 : 0,
+      // 2026-11-27 BUGHUNT-S3 BUG-5：网关口径差异/脏会话文件会让 cached > prompt，
+      // 命中率突破 100%。与 llm.js/usage-stats.js 口径统一，夹到 [0,100]。
+      hitRate: usage.promptTokens > 0
+        ? Math.max(0, Math.min(100, Math.round((usage.cachedTokens / usage.promptTokens) * 1000) / 10))
+        : 0,
       avgInputPerCall,
       toolCalls: totalToolCalls,
       resultTokens: estimateTokens(totalResultChars)
@@ -268,7 +283,11 @@ export function buildPluginUsage({ range = '7', context = {} } = {}) {
       pluginPeriodFixed: plugins.filter((p) => p.id !== '(core)').reduce((a, p) => a + p.periodFixed, 0),
       pluginResultTokens: plugins.filter((p) => p.id !== '(core)').reduce((a, p) => a + p.resultTokens, 0),
       pluginPeriodTotal: plugins.filter((p) => p.id !== '(core)').reduce((a, p) => a + p.periodTotal, 0),
-      pluginCalls: sum('toolCalls'),
+      // 2026-11-25 修（P2）：旧实现 sum('toolCalls') 把 (core) 也算进"插件调用数"，
+      // 与同对象 pluginFixedPerCall / pluginResultTokens / pluginPeriodTotal 的
+      // "排除核心"口径矛盾，用户据此算单位成本会失真。这里对齐排除 (core)；
+      // 需要全量时旁边已有 totals.toolCalls。
+      pluginCalls: plugins.filter((p) => p.id !== '(core)').reduce((a, p) => a + p.toolCalls, 0),
       resultTokens: sum('resultTokens'),
       pluginCount: plugins.filter((p) => p.id !== '(core)' && p.fixedPerCall > 0).length,
 

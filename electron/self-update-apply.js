@@ -30,8 +30,12 @@ import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import {
   UPDATE_ARTIFACTS as A, isValidPending,
-  isHelperLive, readHelperPid, refreshHelperLock, clearHelperLock
+  isHelperLive, readHelperPid, refreshHelperLock, clearHelperLock, isPidAlive
 } from '../src/self-update.js';
+import { processImageName } from '../src/process-image.js';
+// 2026-11-27 修（P2）：pending 标记 mtime 来自文件系统，必须用带时钟偏差容差的
+// expiredSinceFile（Windows 上刚写的 mtime 常比 Date.now() 超前，严格版会误判）。
+import { expiredSinceFile } from '../src/elapsed.js';
 
 const PENDING_MAX_AGE_MS = 24 * 60 * 60 * 1000;   // 超过 24h 的待应用标记视为残留
 const PID_WAIT_TIMEOUT_MS = 30 * 60 * 1000;       // 应用迟迟不退出（用户改主意），助手最多等 30 分钟
@@ -63,6 +67,44 @@ function sha256File(file) {
 
 function rmRf(dir) {
   try { fs.rmSync(dir, { recursive: true, force: true }); return true; } catch { return false; }
+}
+
+// 2026-11-29（LIFECYCLE BUG-1）：崩溃残留的 `.update-old` 归档前缀。
+// 为什么不能直接 rmRf：助手在 full 替换中途被 SIGKILL/断电时，安装根半新半旧，
+// `.update-old` 里是**唯一一份**旧版本文件。janitor 保留它待人工处理后，下一次
+// 更新的 applyFullFromStaging 开头 `rmRf(backupDir)` 会把它删掉，再用半新半旧的
+// 当前状态写新备份 —— 用户既退不回旧版，事故现场也被静默销毁。
+// 解法：替换前把残留备份 rename 成带时间戳的兄弟目录（同卷 rename 瞬时完成），
+// `rmRf(backupDir)` 只清自己认识的 `.update-old`，永远碰不到归档。
+const CRASH_BACKUP_PREFIX = `${A.old}-crash-`;
+
+/**
+ * 把上一次更新残留的旧版本备份归档到带时间戳的兄弟目录。
+ * @param {string} backupDir 本次要用的备份目录（通常是 rootDir/.update-old）
+ * @param {(msg:string)=>void} log
+ * @param {string} [archiveParent] 归档存放的父目录，默认 backupDir 的父目录。
+ *   patch 路径的 backupDir 是 rootDir/.update-old/app，须显式传 rootDir，
+ *   否则归档落在 .update-old 内部，会被下一轮 full 的 rmRf 连带删除。
+ * @returns {string|null} 归档后的目录名；没有残留备份时返回 null
+ */
+function archiveStaleBackup(backupDir, log = logLine, archiveParent = null) {
+  try {
+    if (!fs.existsSync(backupDir)) return null;
+    let entries = [];
+    try { entries = fs.readdirSync(backupDir); } catch { return null; }
+    if (!entries.length) return null;   // 空目录无需归档
+    const parent = archiveParent || path.dirname(backupDir);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    let dest = path.join(parent, `${CRASH_BACKUP_PREFIX}${stamp}`);
+    let n = 1;
+    while (fs.existsSync(dest)) dest = path.join(parent, `${CRASH_BACKUP_PREFIX}${stamp}-${n++}`);
+    fs.renameSync(backupDir, dest);   // 同卷 rename 瞬时完成；失败则抛，由调用方 fail-closed
+    log(`上次更新残留的旧版本备份已归档到 ${path.basename(dest)}（唯一副本，确认新版本可用后可手动删除）`);
+    return path.basename(dest);
+  } catch (error) {
+    // fail-closed：归档失败就中止本次更新，绝不继续 rmRf 销毁唯一备份。
+    throw new Error(`归档旧版本备份失败（${backupDir}）：${error?.message ?? error}；已中止更新以保护唯一备份`);
+  }
 }
 
 /** 读待应用标记；不存在/坏 JSON/缺字段都按 null 处理。判定口径与 src/self-update.js 的 isValidPending 一致。 */
@@ -104,7 +146,15 @@ export function writePendingForTest(rootDir, data) {
 export async function waitForPidExit(pid, timeoutMs = PID_WAIT_TIMEOUT_MS) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    try { process.kill(pid, 0); } catch { return true; }   // ESRCH = 已退出
+    try {
+      process.kill(pid, 0);
+    } catch (error) {
+      // 2026-11-27 BUGHUNT-W3 BUG-1：只有 ESRCH 才是"进程真的没了"。
+      // EPERM（进程存在但无权发信号，如以不同权限运行）此前被 catch-all 当成
+      // 已退出 → 助手会在应用仍在运行时替换其文件。与 isPidAlive 同口径。
+      if (error?.code === 'EPERM') continue;   // 仍存活，继续等
+      return true;                              // ESRCH
+    }
     await new Promise((r) => setTimeout(r, PID_WAIT_INTERVAL_MS));
   }
   return false;
@@ -125,6 +175,14 @@ function safeRel(rel, appDirBase, stagingBase) {
   const segs = s.split('/');
   if (segs.some((seg) => seg === '' || seg === '.' || seg === '..')) {
     throw new Error(`补丁路径含不可信段：${s}`);
+  }
+  // 2026-11-27 BUGHUNT-U2 BUG-1：与主进程 src/self-update.js:515-517 的
+  // validatePatchManifest 对齐顶层目录黑名单。助手是"最后一道闸"，此前却比
+  // 第一道弱 —— 清单在主进程校验后、助手应用前被改写时，data/config.json
+  // （用户 API Key）和 node_modules/ 可被覆盖。两处必须同步，缺一则形同虚设。
+  const top = segs[0];
+  if (top === 'data' || top === 'plugin-data' || top === 'node_modules') {
+    throw new Error(`补丁路径不允许触碰 ${top}/：${s}`);
   }
   const dest = path.resolve(appDirBase, ...segs);
   if (dest !== appDirBase && !dest.startsWith(appDirBase + path.sep)) {
@@ -168,6 +226,12 @@ export async function applyPatchFromStaging({ staging, appDir, backupDir }) {
     if (actual !== file.expected) throw new Error(`补丁文件校验失败：${file.rel}`);
   }
 
+  // 2026-11-29（LIFECYCLE BUG-1）：全部校验通过后才归档上次崩溃残留的备份。
+  // patch 的 backupDir 是 rootDir/.update-old/app，逐文件 rename 会覆盖已有备份；
+  // 归档到安装根（path.dirname 两次），不落在 .update-old 内以免被下轮 full 删除。
+  // 放在 sha256 校验之后：坏包直接被拒，不会白白触发归档（fail-safe 顺序）。
+  archiveStaleBackup(backupDir, logLine, path.dirname(path.dirname(backupDir)));
+
   const applied = [];   // {dest, backedUpTo|null, deleted:true?}
   try {
     for (const { dest, segs } of deletions) {
@@ -185,9 +249,15 @@ export async function applyPatchFromStaging({ staging, appDir, backupDir }) {
         backedUpTo = path.join(backupDir, ...segs);
         fs.mkdirSync(path.dirname(backedUpTo), { recursive: true });
         fs.renameSync(dest, backedUpTo);
+        // ⚠️ 2026-11-18 修（P0）：必须在**原文件离开安装目录之后、复制新文件之前**
+        //   就登记回滚账本。原实现把 push 放在 copyFileSync 之后，一旦 copy 抛错
+        //   （杀软锁文件 EBUSY / 磁盘满 ENOSPC），这个文件既不在安装目录、也不在
+        //   applied 里 —— 回滚不会还原它，用户下次启动直接"关键文件缺失"。
+        applied.push({ dest, backedUpTo });
+      } else {
+        applied.push({ dest, backedUpTo: null });
       }
       fs.copyFileSync(src, dest);
-      applied.push({ dest, backedUpTo });
     }
   } catch (error) {
     // 回滚：有备份的还原备份，没有备份（新建文件）的删掉
@@ -202,20 +272,39 @@ export async function applyPatchFromStaging({ staging, appDir, backupDir }) {
   return { files: (manifest.files || []).length, deletions: (manifest.deletions || []).length, version: manifest.version };
 }
 
-/** 递归把 srcDir 里的文件补进 destDir（已存在的不动）。 */
+/**
+ * 递归把 srcDir 里的文件补进 destDir（已存在的不动）。
+ *
+ * ⚠️ 2026-11-22 修（P0）：这里**不能再吞 copy 失败**。
+ *   旧实现把 copy 失败直接吞掉（空 catch），会在磁盘配额/杀软占用时静默少拷一个文件；
+ *   调用方随后写 `ok:true`，下次启动 janitor 就把 `.update-old` 唯一完整备份删掉。
+ *   现在收集失败并在 preserveUserDir 里抛错 → 助手 catch 会 rollbackFull，
+ *   下一次启动看到 `ok:false` 也会保留 `.update-old`。
+ */
 function mergeMissing(srcDir, destDir) {
+  const result = { copied: 0, failed: [] };
   let entries = [];
-  try { entries = fs.readdirSync(srcDir, { withFileTypes: true }); } catch { return; }
+  try { entries = fs.readdirSync(srcDir, { withFileTypes: true }); } catch (error) {
+    throw new Error(`读取旧数据目录失败：${srcDir}：${error?.message ?? error}`);
+  }
   for (const entry of entries) {
     const src = path.join(srcDir, entry.name);
     const dest = path.join(destDir, entry.name);
     if (entry.isDirectory()) {
       fs.mkdirSync(dest, { recursive: true });
-      mergeMissing(src, dest);
+      const sub = mergeMissing(src, dest);
+      result.copied += sub.copied;
+      result.failed.push(...sub.failed);
     } else if (!fs.existsSync(dest)) {
-      try { fs.copyFileSync(src, dest); } catch { /* 尽力而为 */ }
+      try {
+        fs.copyFileSync(src, dest);
+        result.copied += 1;
+      } catch (error) {
+        result.failed.push({ src, dest, error: String(error?.message ?? error) });
+      }
     }
   }
+  return result;
 }
 
 /**
@@ -240,9 +329,78 @@ function preserveUserDir(backupDir, rootDir, rel) {
   const oldDir = path.join(backupDir, rel);
   if (!fs.existsSync(oldDir)) return;
   const newDir = path.join(rootDir, rel);
-  rmRf(newDir);
+  if (!rmRf(newDir)) {
+    throw new Error(`更新回灌用户数据失败：无法清理新安装的数据目录 ${rel}（可能有文件被占用）`);
+  }
   fs.mkdirSync(newDir, { recursive: true });
-  mergeMissing(oldDir, newDir);   // 此刻 newDir 为空，等价于把用户数据整体复制回来
+  // 此刻 newDir 为空，等价于把用户数据整体复制回来。
+  // mergeMissing 收集失败；任一失败都必须中止更新并回滚，绝不能带着残缺数据
+  // 写 ok:true —— 否则 janitor 会把 .update-old 里的完整备份删掉。
+  const result = mergeMissing(oldDir, newDir);
+  if (result.failed.length) {
+    const first = result.failed[0];
+    throw new Error(`更新回灌用户数据失败：${result.failed.length} 个文件复制失败`
+      + `（例如 ${path.relative(backupDir, first.src)}：${first.error}）；`
+      + '已中止替换，旧数据保留在 .update-old');
+  }
+}
+
+/** 读取新版随包分发的内置模块目录名（plugin / skill 分开）。读不到就按空集处理。 */
+function readBuiltinModuleDirs(appDir) {
+  const out = { plugin: new Set(), skill: new Set() };
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(appDir, 'builtin-modules.json'), 'utf8'));
+    for (const m of (Array.isArray(j?.modules) ? j.modules : [])) {
+      const kind = m?.kind === 'skill' ? 'skill' : 'plugin';
+      const dir = String(m?.dir || m?.id || '').trim();
+      if (dir) out[kind].add(dir);
+    }
+  } catch { /* 新包没有基线文件：全部按第三方处理（宁可多保留） */ }
+  return out;
+}
+
+/**
+ * 全量更新时保留用户**自己安装的**扩展。
+ *
+ * ⚠️ 2026-11-23 修（新发现的数据丢失）：full 模式会把整个 resources/ 换成新包，
+ *   旧 resources/app/plugins、skills 随之进 .update-old，而 preserveUserDir 只回灌
+ *   data / plugin-data / overrides / backup —— 用户从市场或本地导入的第三方插件、
+ *   技能在更新后全部消失。这里按新版 builtin-modules.json 区分：
+ *     · 内置目录：用新版（保证程序升级）；
+ *     · 非内置目录且新包没有同名：从 .update-old 复制回来；
+ *     · 新包已经有同名目录：不覆盖（避免把新版内置/新目录顶掉）。
+ * 复制失败直接抛错 → 调用方回滚整次更新，旧文件仍完整留在 .update-old。
+ */
+function preserveUserModules(backupDir, rootDir) {
+  const oldApp = path.join(backupDir, 'resources', 'app');
+  const newApp = path.join(rootDir, 'resources', 'app');
+  if (!fs.existsSync(oldApp) || !fs.existsSync(newApp)) return [];
+  const builtin = readBuiltinModuleDirs(newApp);
+  // 旧版内置目录名也要读：新版删掉的内置模块不能因为"旧目录还在 plugins/"就被
+  // 当成第三方扩展又复制回来（否则升级后删掉的旧模块会永远复活）。
+  const oldBuiltin = readBuiltinModuleDirs(oldApp);
+  const copied = [];
+  for (const kind of ['plugin', 'skill']) {
+    const rel = kind === 'plugin' ? 'plugins' : 'skills';
+    const oldBase = path.join(oldApp, rel);
+    const newBase = path.join(newApp, rel);
+    let ents = [];
+    try { ents = fs.readdirSync(oldBase, { withFileTypes: true }); } catch { continue; }
+    for (const ent of ents) {
+      if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+      if (builtin[kind].has(ent.name) || oldBuiltin[kind].has(ent.name)) continue; // 内置：用新版
+      if (fs.existsSync(path.join(newBase, ent.name))) continue; // 新包已有同名：不覆盖
+      try {
+        fs.mkdirSync(newBase, { recursive: true });
+        fs.cpSync(path.join(oldBase, ent.name), path.join(newBase, ent.name), { recursive: true });
+        copied.push(`${rel}/${ent.name}`);
+      } catch (error) {
+        throw new Error(`更新时保留用户扩展失败（${rel}/${ent.name}：${error?.message ?? error}）；`
+          + '已中止更新，旧文件保留在 .update-old');
+      }
+    }
+  }
+  return copied;
 }
 
 /** full 包必须具备的条目（相对 staging 根）。缺一个就说明包结构不对。 */
@@ -294,20 +452,32 @@ export function assertFullPackageStructure(staging) {
  * （backedUp:false 的条目是"新版本独有"，回滚时必须删掉，见 rollbackFull）。
  * 出错时由调用方执行回滚。
  *
+ * ⚠️（2026-11-17 修 A2 异常路径）entries 账本通过 `moved` 参数**由调用方持有**：
+ *   原先 moved 是本函数内的局部数组，替换中途 fs.renameSync 抛错时
+ *   `return { entries: moved }` 不执行，调用方拿到的 fullEntries 仍是 []，
+ *   rollbackFull 就删不掉已经挪进安装根的"新版本独有"条目 → 半新半旧起不来。
+ *   改成传入后，每挪一个条目就同步 push 进调用方的数组，异常时账本不丢。
+ *
  * ── 用户数据保护（2026-11-12 复查修订）────────────────────────────────────
  * 数据目录（data / plugin-data）既可能在根级（QQ_AGENT_DATA_DIR 重定向时），
  * 也可能在 resources/app/ 下（默认 ROOT=resources/app）。full 是整包替换，
  * 必须先 stripUserDirs 把包里的数据目录剔掉，再用 preserveUserDir 把旧版本
  * 的用户数据整体覆盖回新安装 —— 否则新包自带的空/默认 data 会把用户数据覆盖掉。
  */
-export function applyFullFromStaging({ staging, rootDir, backupDir }) {
+export function applyFullFromStaging({ staging, rootDir, backupDir, moved: movedOut }) {
   // ⚠️ 结构校验必须在 rmRf(backupDir) **之前**：清掉 .update-old 之后再发现包不对，
   // 连上一次更新的备份都没了（B8）。
   assertFullPackageStructure(staging);
+  // 2026-11-29（LIFECYCLE BUG-1）：若 .update-old 非空，说明上次助手在替换中途
+  // 被杀、janitor 保留下来的**唯一旧版本备份**。先归档再清，不能 rmRf 掉。
+  // 归档失败会抛错中止更新（fail-closed），宁可不更新也不销毁唯一副本。
+  archiveStaleBackup(backupDir);
   rmRf(backupDir);
   fs.mkdirSync(backupDir, { recursive: true });
   stripUserDirs(staging);
-  const moved = [];
+  // 账本调用方传入、原地 push：异常中断时调用方仍持有已完成的条目（见上方说明）。
+  // 兼容旧调用（不传 movedOut）：退回函数内局部数组，返回值照旧带 entries。
+  const moved = Array.isArray(movedOut) ? movedOut : [];
   const entries = fs.readdirSync(staging, { withFileTypes: true });
   for (const entry of entries) {
     const src = path.join(staging, entry.name);
@@ -321,10 +491,26 @@ export function applyFullFromStaging({ staging, rootDir, backupDir }) {
     fs.renameSync(src, dest);
   }
   // 用户数据兜底：根级与 resources/app 级都护（位置取决于部署方式）。
-  for (const rel of ['data', 'plugin-data', 'resources/app/data', 'resources/app/plugin-data']) {
+  // 除 data/plugin-data 外，启动组合层、便携 QQ 副本/登录数据、代码备份
+  // 也都是用户资产；旧版只回灌前两项，全量更新会把它们随 .update-old 一起删掉。
+  for (const rel of [
+    'data', 'plugin-data',
+    'resources/app/data', 'resources/app/plugin-data',
+    'resources/app/overrides',
+    'resources/app/runtime/qq-portable',
+    'resources/app/runtime/qq-portable-data',
+    'resources/app/backup',
+    'backup'
+  ]) {
     preserveUserDir(backupDir, rootDir, rel);
   }
-  return { moved: moved.length, entries: moved };
+  // 用户从市场/本地安装的第三方插件、技能不在上面这张"数据目录"清单里，
+  // 但同样是用户资产：按新版内置清单区分后复制回来（见函数注释）。
+  const preservedModules = preserveUserModules(backupDir, rootDir);
+  if (preservedModules.length) {
+    console.log(`[update] 已保留 ${preservedModules.length} 个用户安装的扩展：${preservedModules.join('、')}`);
+  }
+  return { moved: moved.length, entries: moved, preservedModules };
 }
 
 /**
@@ -386,6 +572,14 @@ function relaunchApp(exe) {
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     const child = spawn(exe, [], { detached: true, stdio: 'ignore', cwd: path.dirname(exe), env, windowsHide: false });
+    // 2026-11-24 修（P2）：spawn 失败（exe 被删/权限不足）走的是异步 'error'
+    //   事件，不是同步 throw —— 原来的 try/catch 抓不到，relaunchApp 照样
+    //   返回 true，用户以为重启成功，实际新版本永远起不来。
+    child.on('error', (e) => {
+      // 异步事件无法同步返回给调用方，但至少不再"静默失败"——
+      //   日志会写明请手动启动，用户不会以为重启已经成功。
+      logLine(`拉起新版本失败（${String(e?.message ?? e)}），请手动启动`);
+    });
     child.unref();
     return true;
   } catch (error) {
@@ -442,6 +636,94 @@ export async function runAsHelper(argv = process.argv, opts = {}) {
   }
 }
 
+// 旧 pid 退出后，用户可能在崩溃自愈/手动双击后立刻重新启动了应用。
+// 更新助手若这时继续替换，会把正在运行的新实例的文件换掉（进程运行中替换
+// 目录 = 未定义行为，轻则新实例功能错乱，重则下次启动直接坏）。
+// 这里在真正替换前，用实例锁里的 pid + 镜像名确认"没有另一个活着的实例"。
+const OTHER_INSTANCE_GRACE_MS = 2000;
+
+/**
+ * 2026-11-29 修（MULTI-5）：枚举所有可能放实例锁的数据目录。
+ *
+ * 原实现只扫 QQ_AGENT_DATA_DIR / root/data / root/resources/app/data 三处，
+ * 漏掉 QQ_AGENT_PROFILE=N 推导出的 data-N/。助手进程环境里带着 PROFILE=2
+ * 的兄弟实例，却没有显式 QQ_AGENT_DATA_DIR；profile-2 实例在旧 pid 退出后的
+ * 宽限期内重开时，它的锁写在 data-2/qq-agent.lock —— 旧逻辑看不见，于是
+ * 助手会把正在运行的 profile-2 进程的模块文件换掉。
+ *
+ * 不靠"枚举已知 profile id"猜，直接扫安装根下所有以 data 开头的子目录
+ * （含 data-2、data-3 以及便携布局 root/resources/app 下的 data 系列），
+ * 凡是含 qq-agent.lock 的都纳入；再加上显式 QQ_AGENT_DATA_DIR。
+ * 只读列目录，失败时静默跳过。
+ * @param {string} rootDir
+ * @returns {string[]}
+ */
+function discoverInstanceDataDirs(rootDir) {
+  const out = [];
+  const seen = new Set();
+  const push = (d) => {
+    const abs = path.resolve(String(d || ''));
+    if (!abs || seen.has(abs)) return;
+    seen.add(abs);
+    out.push(abs);
+  };
+  push(String(process.env.QQ_AGENT_DATA_DIR || '').trim());
+  // 安装根本身与便携布局的资源根，都要扫 data*/
+  const bases = [rootDir, path.join(rootDir, 'resources', 'app')];
+  for (const base of bases) {
+    let entries = [];
+    try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch { continue; }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !/^data(?:-\d+)?$/i.test(ent.name)) continue;
+      const dir = path.join(base, ent.name);
+      try {
+        if (fs.existsSync(path.join(dir, 'qq-agent.lock'))) push(dir);
+      } catch { /* 探测失败跳过 */ }
+    }
+  }
+  return out;
+}
+
+/**
+ * 等一小段时间，看是否有"别的新实例"已经起来。
+ * @param {string} rootDir 安装根目录
+ * @param {number|null} oldPid 刚退出的旧 pid（它自己的锁不算）
+ * @param {{graceMs?:number, dataDirs?:string[]}} [opts] 测试注入
+ * @returns {Promise<number>} 仍存活的新实例 pid；没有则 0
+ */
+async function findOtherInstance(rootDir, oldPid, { graceMs = OTHER_INSTANCE_GRACE_MS, dataDirs = null } = {}) {
+  const dirs = (Array.isArray(dataDirs) && dataDirs.length)
+    ? dataDirs
+    : discoverInstanceDataDirs(rootDir);
+  const deadline = Date.now() + Math.max(0, Number(graceMs) || 0);
+  do {
+    for (const dir of dirs) {
+      let raw = null;
+      try {
+        const text = fs.readFileSync(path.join(dir, 'qq-agent.lock'), 'utf8').trim();
+        raw = JSON.parse(text);
+      } catch { continue; }
+      const pid = Number(raw?.pid ?? raw);
+      if (!Number.isFinite(pid) || pid <= 0) continue;
+      if (pid === Number(oldPid) || pid === process.pid) continue;
+      if (!isPidAlive(pid)) continue;
+      // 锁里的镜像名与当前 pid 对得上才算"新实例"；对不上是 PID 被复用。
+      const want = String(raw?.image || '').trim().toLowerCase();
+      let img = '';
+      try { img = String(processImageName(pid) || '').trim().toLowerCase(); } catch { /* 查不到则按存活处理 */ }
+      if (want && img && want !== img) continue;
+      return pid;
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  } while (Date.now() < deadline);
+  return 0;
+}
+
+/** 测试用：直接验证"新实例检测"（生产代码不要用）。 */
+export function __findOtherInstanceForTest(rootDir, oldPid, opts = {}) {
+  return findOtherInstance(rootDir, oldPid, opts);
+}
+
 /**
  * 真正干活的这一段（从等 pending 到拉起新版本）。单独拆出来是为了让 runAsHelper
  * 能用 try/finally 统一放锁 —— 里面有 3 个 return 出口，逐个补 clearHelperLock 太容易漏。
@@ -455,20 +737,39 @@ async function applyOnce({ rootDir, pid, pendingWaitMs }) {
   }
   logLine(`待应用更新 type=${pending.type} → v${pending.targetVersion || '?'}`);
 
-  if (pid && Number.isFinite(pid)) {
-    logLine(`等待应用进程（pid=${pid}）退出…`);
-    const exited = await waitForPidExit(pid);
-    if (!exited) {
-      writeResult(rootDir, { ok: false, type: pending.type, error: '应用进程 30 分钟未退出，助手放弃（标记已清理，可重新发起更新）' });
-      clearPending(rootDir);
-      return 1;
-    }
+  // 2026-11-24 修（P2）：--pid 缺失/非法时不能跳过等待直接替换 —— 那等于在
+  //   应用还活着时覆盖它的文件，破坏运行中的实例。fail-open 改 fail-closed：
+  //   拿不到可靠 pid 就放弃（标记保留，下次带正确参数再发起）。
+  if (!pid || !Number.isFinite(pid) || pid <= 0) {
+    logLine('缺少有效的 --pid 参数，放弃替换（应用可能仍在运行），标记已保留');
+    return 1;
+  }
+  logLine(`等待应用进程（pid=${pid}）退出…`);
+  const exited = await waitForPidExit(pid);
+  if (!exited) {
+    writeResult(rootDir, { ok: false, type: pending.type, version: pending.targetVersion, error: '应用进程 30 分钟未退出，助手放弃（标记已清理，可重新发起更新）' });
+    clearPending(rootDir);
+    return 1;
+  }
+
+  // 2026-11-23 修（P2）：旧 pid 退出 ≠ 现在没有实例在跑。应用崩溃后用户
+  //   可能已经重新打开，此时继续替换会破坏运行中的新实例。检测到就放弃。
+  const other = await findOtherInstance(rootDir, pid);
+  if (other) {
+    logLine(`检测到应用已有新实例在运行（pid=${other}），放弃本次替换`);
+    writeResult(rootDir, {
+      ok: false, type: pending.type, version: pending.targetVersion,
+      error: `检测到应用已有新实例在运行（pid=${other}），已放弃替换以免覆盖正在运行的进程。请关闭应用后重新发起更新。`
+    });
+    clearPending(rootDir);
+    return 1;
   }
 
   const backupDir = path.join(rootDir, A.old);
   // 回滚账本：full 替换过程中"新版本独有"的条目记在这里（backedUp:false），
-  // 回滚时必须删掉它们（A2）。替换本身失败时这里可能是空的 —— 那样就只还原备份。
-  let fullEntries = [];
+  // 回滚时必须删掉它们（A2）。⚠️ 必须由本层创建并**传入** applyFullFromStaging，
+  // 而不是等它 return：替换中途抛错时 return 不执行，局部账本会丢失（2026-11-17 修）。
+  const fullEntries = [];
   try {
     if (pending.type === 'patch') {
       const summary = await applyPatchFromStaging({
@@ -476,11 +777,10 @@ async function applyOnce({ rootDir, pid, pendingWaitMs }) {
         appDir: pending.appDir,
         backupDir: path.join(backupDir, 'app')
       });
-      writeResult(rootDir, { ok: true, type: 'patch', ...summary, message: `补丁已应用（${summary.files} 个文件）` });
+      writeResult(rootDir, { ok: true, type: 'patch', version: pending.targetVersion, ...summary, message: `补丁已应用（${summary.files} 个文件）` });
     } else {
-      const summary = applyFullFromStaging({ staging: pending.staging, rootDir, backupDir });
-      fullEntries = summary.entries || [];
-      writeResult(rootDir, { ok: true, type: 'full', moved: summary.moved, message: `全量替换完成（${summary.moved} 个条目）` });
+      const summary = applyFullFromStaging({ staging: pending.staging, rootDir, backupDir, moved: fullEntries });
+      writeResult(rootDir, { ok: true, type: 'full', version: pending.targetVersion, moved: summary.moved, message: `全量替换完成（${summary.moved} 个条目）` });
     }
     logLine('更新应用完成');
   } catch (error) {
@@ -493,6 +793,7 @@ async function applyOnce({ rootDir, pid, pendingWaitMs }) {
       writeResult(rootDir, {
         ok: false,
         type: 'full',
+        version: pending.targetVersion,
         error: String(error?.message ?? error),
         rolledBack: rb.restored,
         rolledBackRemoved: rb.removed,
@@ -500,7 +801,7 @@ async function applyOnce({ rootDir, pid, pendingWaitMs }) {
       });
       logLine(`已回滚 ${rb.restored} 个条目、回收 ${rb.removed} 个新增条目${rb.complete ? '' : '（部分回滚：仍有条目未能还原，备份保留在 .update-old）'}`);
     } else {
-      writeResult(rootDir, { ok: false, type: 'patch', error: String(error?.message ?? error) });
+      writeResult(rootDir, { ok: false, type: 'patch', version: pending.targetVersion, error: String(error?.message ?? error) });
     }
     rmRf(pending.staging);
     clearPending(rootDir);
@@ -546,12 +847,15 @@ export function isRolledBackPartial(value) {
  */
 export function runJanitor(rootDir, log = logLine) {
   const summary = { result: null, cleanedOld: false, clearedStalePending: false, keptOld: false, clearedHelperLock: false };
-  // 1) 上次更新的结果：读出来给日志，然后删掉
+  // 1) 上次更新的结果：先读出来，**暂时不删**。等确认 .update-old 清理成功后
+  // 再删结果文件；否则一次 rmRf 被占用就会让下次启动误判“更新失败”，
+  // 永久保留几百 MB 的旧备份。
   const resultFile = path.join(rootDir, A.result);
+  let resultReadable = false;
   try {
     if (fs.existsSync(resultFile)) {
       summary.result = JSON.parse(fs.readFileSync(resultFile, 'utf8'));
-      fs.rmSync(resultFile, { force: true });
+      resultReadable = true;
     }
   } catch { /* 坏文件直接删 */ try { fs.rmSync(resultFile, { force: true }); } catch { /* ignore */ } }
   // 2) 旧版本备份（助手跑在旧镜像上删不掉，只能由新进程收尾）
@@ -576,16 +880,37 @@ export function runJanitor(rootDir, log = logLine) {
       }
     }
   } catch { /* ignore */ }
+  // 结果文件只在“已成功且备份已清掉（或本来就没有备份）”时删除。
+  // 清理失败则保留，下次启动继续尝试，避免把一次清理失败误报成更新失败。
+  try {
+    const oldStillThere = fs.existsSync(oldDir);
+    // 更新失败：结果文件照旧删掉（备份保留，下次启动按“没有可信结果”继续保留）；
+    // 更新成功但备份清理失败：保留结果文件，下次启动重试清理，不能误报成失败。
+    if (resultReadable && (!updateSucceeded || !oldStillThere || summary.cleanedOld)) {
+      fs.rmSync(resultFile, { force: true });
+    }
+  } catch { /* ignore */ }
   // 3) 超龄的待应用标记（助手挂了/超时放弃以外的残留）：清掉，避免永远挡住新更新
   try {
     const pendingFile = path.join(rootDir, A.pending);
     if (fs.existsSync(pendingFile)) {
       const stat = fs.statSync(pendingFile);
-      if (Date.now() - stat.mtimeMs > PENDING_MAX_AGE_MS) {
+      if (expiredSinceFile(stat.mtimeMs, PENDING_MAX_AGE_MS)) {
         rmRf(path.join(rootDir, A.staging));
         fs.rmSync(pendingFile, { force: true });
         summary.clearedStalePending = true;
       }
+    }
+  } catch { /* ignore */ }
+  // 3b) 孤儿 staging / 下载中间档（2026-11-28 修，审查 P3）：下载到一半进程被杀/
+  //     断电时 pending 标记还没写（链路是"先下载校验、成功后才写标记"）—— 上面
+  //     第 3 步"超龄标记连带清理"永远够不到它们，最多 ~150MB 残留。助手只在有
+  //     pending 时工作：**无 pending 时存在的 staging/download 按定义是孤儿**，清掉。
+  //     （应用启动早期才跑 janitor，此刻本进程不可能有在途更新。）
+  try {
+    if (!fs.existsSync(path.join(rootDir, A.pending))) {
+      rmRf(path.join(rootDir, A.staging));
+      fs.rmSync(path.join(rootDir, A.download), { force: true, recursive: true });
     }
   } catch { /* ignore */ }
   // 4) 陈旧助手锁（配合 P2-1）：锁不再代表一个活着的助手 → 清掉。
@@ -605,7 +930,7 @@ export function runJanitor(rootDir, log = logLine) {
     const success = r.ok === true && !partial;
     const line = success
       ? `上次更新成功：${r.type} → v${r.version || r.message || ''}（${r.message || ''}）`
-      : `上次更新失败：${r.error || '未知原因'}${r.rolledBack ? `（已回滚 ${r.rolledBack} 项）` : ''}`
+      : `上次更新失败：${r.error || '未知原因'}${r.version ? `（目标 v${r.version}）` : ''}${r.rolledBack ? `（已回滚 ${r.rolledBack} 项）` : ''}`
         + `${partial ? '（部分回滚：仍有条目未还原，.update-old 已保留）' : ''}`;
     log(line);
   }

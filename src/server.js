@@ -55,8 +55,22 @@ app.start().catch((error) => {
   process.exit(1);
 });
 
-process.on('SIGINT', async () => {
-  console.log('退出中…');
-  await app.stop();
+// r12 修：instance-lock.js 的 registerLockCleanup() 已为 SIGINT 和 SIGTERM 都挂了
+// "什么都不做、只留 30s 保险丝"的监听器 —— 它会覆盖 Node 对 SIGTERM 的默认终止行为。
+// 原来这里只处理 SIGINT，于是 headless 模式收到 SIGTERM（systemd stop / docker stop /
+// kill 默认信号）时 app.stop() 根本不会被调用：会话索引与存档不落盘、协议端子进程变孤儿、
+// 30s 后保险丝以 exit(1) 误报崩溃。补上与 SIGINT 对称的 SIGTERM，stopping 保证幂等。
+let stopping = false;
+const shutdown = async (signal) => {
+  if (stopping) return;
+  stopping = true;
+  console.log(`退出中…（${signal}）`);
+  try {
+    await app.stop();
+  } catch (error) {
+    console.error('[退出] 关闭失败：', error);
+  }
   process.exit(0);
-});
+};
+process.on('SIGINT', () => { shutdown('SIGINT'); });
+process.on('SIGTERM', () => { shutdown('SIGTERM'); });

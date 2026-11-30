@@ -166,7 +166,10 @@ function stripQuery(spec) {
 
 /** 把 glob 风格（仅含 *）的包内模式转成正则。 */
 function wildcardToRegExp(pattern) {
-  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  // 2026-11-28 修（审查 P3）：转义集漏了 `?` —— 依赖 exports 通配模式含 ? 时
+  // （如 ./dist/x?.js）它被按正则量词解释，匹配语义出错（多数形态表现为
+  // "入口缺失"误报）。? 在这里当字面量处理（与其它标点一致）。
+  const escaped = pattern.replace(/[.+^${}()|[\]\\?]/g, '\\$&').replace(/\*/g, '.*');
   return new RegExp(`^${escaped}$`);
 }
 
@@ -219,8 +222,11 @@ class ZipSource {
     // 2) 容忍 SFX / 前置数据导致的偏移：若签名不匹配，向前搜索真实 CD 起点。
     if (cdOffset + 4 > buf.length || buf.readUInt32LE(cdOffset) !== 0x02014b50) {
       let found = -1;
-      const searchEnd = Math.min(buf.length - 4, cdOffset + cdSize + 64);
-      for (let i = Math.max(0, cdOffset - 64); i <= searchEnd; i += 1) {
+      // 2026-11-23 修（P3）：搜索窗口从 64 字节扩大到 4KB，兼容带较大 SFX stub 的
+      // 自解压 zip（正常 full zip 不受影响）。cdSize 上限保护避免扫全文件。
+      const sfxWindow = 4096;
+      const searchEnd = Math.min(buf.length - 4, cdOffset + cdSize + sfxWindow);
+      for (let i = Math.max(0, cdOffset - sfxWindow); i <= searchEnd; i += 1) {
         if (buf.readUInt32LE(i) === 0x02014b50) {
           found = i;
           break;
@@ -715,7 +721,8 @@ function runChecks(ctx) {
   if (!appPkgNonEmpty) noteFailure('basic', 'package.json 非 0 字节', '文件为空', roots.appPackage);
 
   // QQ Agent.exe：优先 installRoot 下的标准位置，再宽松兜底搜索。
-  const exeCandidate = `${roots.installRoot}${EXE_BASENAME === 'qq agent.exe' ? 'QQ Agent.exe' : EXE_BASENAME}`;
+  // 2026-11-23 修（P3）：EXE_BASENAME 是常量，原三元恒真属死代码，直接写死展示名。
+  const exeCandidate = `${roots.installRoot}QQ Agent.exe`;
   let exePath = source.hasFile(exeCandidate) ? exeCandidate : '';
   if (!exePath) {
     exePath = files.find((n) => n.toLowerCase().endsWith(EXE_BASENAME)) || '';
@@ -1078,9 +1085,77 @@ function runChecks(ctx) {
     }
   }
 
+  // ---------------- 6. 内容级隐私扫描 ----------------
+  // 2026-11-23 修（P1）：此前 5 项只查文件名/路径/依赖，从不读文件内容 ——
+  // 含真实 QQ 号/手机号/邮箱的随包 JS 照样 exit 0。用户红线要求发布物不得含
+  // 任何个人信息，这里补上内容级门禁，命中即 noteFailure（→ ok=false → exit 1）。
+  const PII_CONTENT_RULES = [
+    { re: /(?<!\d)1[3-9]\d{9}(?!\d)/g, label: '疑似手机号' },
+    { re: /[A-Za-z0-9._%+\-]+@(?:qq|163|126|gmail|outlook|foxmail)\.(?:com|cn)/gi, label: '疑似个人邮箱' },
+    { re: /(?:group|private)[:：]['"]?(\d{8,12})['"]?/gi, label: '疑似真实群号' },
+    { re: /(?:user_?id|sender_?id|self_?id|uin)[ \t]*[:：=][ \t]*['"]?(\d{8,12})['"]?/gi, label: '疑似真实 QQ 号' },
+    { re: /(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|AIza[A-Za-z0-9_\-]{20,})/g, label: '疑似 API Key' }
+  ];
+  const isTextFile = (n) => /\.(?:js|mjs|cjs|json|html|css|md|txt|yml|yaml)$/i.test(n);
+  const isContentPlaceholder = (v) => {
+    const s = String(v || '');
+    if (!s) return true;
+    if (/^(?:abc|xyz|test|dummy|fake|sample|example|placeholder|your)/i.test(s)) return true;
+    if (/^(?:a{4,}|x{4,}|0{4,}|1{4,})/.test(s)) return true;
+    // 虚构号段：1/2 开头 + 至少 3 个 0 + 0~3 位数字（1000000001 / 2000000004 /
+    // 100086 / 100000001 等），与 release-preflight.mjs 的 isPlaceholder 同口径。
+    if (/^[12]0{3,}\d{0,3}$/.test(s)) return true;
+    // 递增/递减连号（123456789 / 1234567890 / 987654321）——文档与注释里最常用
+    // 的示例号码。原 ^1234567\d$ 只覆盖 8 位，9/10 位连号全部漏判，导致
+    // src/prompt.js / CHANGELOG.md 里的示例群号被当成真实隐私卡死发版。
+    if (/^12345678\d{0,2}$/.test(s)) return true;
+    if (/^98765432\d$/.test(s)) return true;   // 递减序列虚构号
+    if (/^123456789$/.test(s)) return true;    // 9 位连号
+    // 字母表/键盘序示例 Key（sk-abcdefghijklmnopqrstuvwx）
+    if (/^(?:sk-|ghp_|AIza)?(?:abcdefghijklmnopqrstuvwxyz|0123456789){2,}$/i.test(s)) return true;
+    return false;
+  };
+  // 2026-11-25 修复：以下文件按定义不可能含"本项目用户的个人信息"——
+  //   · LICENSES.chromium.html：Chromium 第三方贡献者公开邮箱列表
+  //   · 发版脚本自身：隐私规则的正则与示例值就写在源码里（否则扫描器扫自己必报）
+  // 精确豁免这几项，不放宽对业务代码/数据的检查。
+  const PRIVACY_SCAN_EXEMPT = /(?:^|\/)(?:LICENSES\.chromium\.html|scripts\/(?:check-package|release-preflight)\.mjs)$/i;
+  let privacyHits = 0;
+  for (const name of files) {
+    if (!isTextFile(name)) continue;
+    if (PRIVACY_SCAN_EXEMPT.test(name.replace(/\\/g, '/'))) continue;
+    // 2026-11-25 修复：第三方依赖不是本项目代码，其文档/测试里的作者邮箱、
+    // sk- 示例 Key、连号示例群号一律不是"我们的个人信息"。实测 mariadb /
+    // benchmark / undici 等的示例代码产生 19 条误报，把发版整个卡死。
+    // 隐私红线针对的是本项目自己写的代码与数据，node_modules 由依赖方负责。
+    if (/(^|\/)node_modules\//.test(name.replace(/\\/g, '/'))) continue;
+    let text;
+    try { text = source.read(name).toString('utf8'); } catch { continue; }
+    if (!text || text.includes('\u0000')) continue;
+    for (const rule of PII_CONTENT_RULES) {
+      rule.re.lastIndex = 0;
+      let m;
+      while ((m = rule.re.exec(text)) !== null) {
+        if (isContentPlaceholder(m[1] || m[0])) continue;
+        // 2026-11-29：64 位十六进制哈希（如 config.js 里的人设 SHA256）内部的
+        // 数字片段会被手机号/号码正则命中，是误报。上下文里出现长十六进制串就跳过。
+        const around = text.slice(Math.max(0, m.index - 72), m.index + String(m[0]).length + 72);
+        if (/[0-9a-f]{56,}/i.test(around)) continue;
+        privacyHits += 1;
+        noteFailure('contentPrivacy', '发布包内容不含个人信息',
+          `${rule.label}: ${String(m[1] || m[0]).slice(0, 4)}…`, name);
+      }
+    }
+  }
+
   // ---------------- 汇总 ----------------
-  const ok = basicPass && dependencyEntriesPass && importGraph.pass
-    && staticImports.pass && sensitivePaths.pass;
+  // 2026-11-17 修：`failures` 原先只进报告、不参与 ok，导致「读取失败/空目标」
+  // 这类只 noteFailure 而不改所属 pass 变量的分支变成假 PASS 通道 ——
+  // 报告里明明写了缺失文件，ok 仍为 true、退出码 0，CI 放行损坏包。
+  // noteFailure 是「检查过程中确实出了问题」的唯一权威信号，任何一条都不得放行。
+  // 正常包实测 failures=0，纳入判定不会引入假 FAIL。
+  const ok = failures.length === 0 && basicPass && dependencyEntriesPass
+    && importGraph.pass && staticImports.pass && sensitivePaths.pass;
   const report = {
     schemaVersion: 2,
     ok,

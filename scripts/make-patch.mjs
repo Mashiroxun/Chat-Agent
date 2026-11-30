@@ -25,6 +25,11 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+// package.json「补丁带不动」字段的结构化比对：与 verify-release-tag.mjs 共用同一份实现
+// （scripts/lib/pkg-dep-diff.mjs），两道门禁口径物理上一致，测试也直接 import 它做行为断言。
+import { packageCriticalChanges } from './lib/pkg-dep-diff.mjs';
+// 与 verify-release-tag.mjs 共用「选上一版本 tag」的判据，杜绝 describe 与枚举算法的基线分叉
+import { pickPrevVersionTagFromList } from './lib/release-version.mjs';
 
 const execFileP = promisify(execFile);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -40,10 +45,19 @@ const FROM = argOf('--from');
 const OUT_DIR = path.resolve(argOf('--out') || OUT_DEFAULT);
 const FORCE = args.includes('--force');
 
+// 当前版本要在选基线之前读到：发版时如果已经打完 tag，HEAD 上的 tag 就是当前版本
+// 自己。把它作为排除值交给共享判据，避免默认基线选到 HEAD 产出空补丁。
+const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8'));
+const version = String(pkg.version || '').trim();
+if (!version) die('package.json 缺少 version 字段');
+
 // 不进补丁的目录（与 release-preflight 的排除口径一致：这些内容不属于分发代码，
 // 或属于运行时数据 —— patch 的 manifest 校验也会拒绝触碰 data/ 与 plugin-data/）
 const EXCLUDE_TOP = new Set([
-  'data', 'plugin-data', 'node_modules', 'docs', 'dist', '.workbuddy', '.git'
+  // 2026-11-23 修（P2）：tests 必须排除。测试 fixture 曾含疑似真实群号/昵称，
+  // 把改过的测试文件打进补丁会随 Release 分发（make-zip 白名单明确排除 tests，
+  // 两套口径此前不一致）。
+  'data', 'plugin-data', 'node_modules', 'docs', 'dist', '.workbuddy', '.git', 'tests'
 ]);
 
 function die(message) {
@@ -56,14 +70,23 @@ async function git(...args_) {
   return stdout;
 }
 
+
 // ── 1. 基线 tag ────────────────────────────────────────────────────────────
 let base = FROM;
 if (!base) {
+  // 2026-11-26 白板审查（P2）：原来用 `git describe --tags --abbrev=0` 选基线，
+  // 与发版门禁 verify-release-tag.mjs 的算法分叉 —— describe 取"最近"而非"数值最大"，
+  // 且 fnmatch 会把 v0.4.9.4-hotfix 当成合法基线，导致 manifest.base 客户端对不上、
+  // 全员回退全量包。CI 因为显式传 --from 不受影响，手动执行则会踩。
+  // 现在两边共用 ./lib/release-version.mjs 的同一份判据。
   try {
-    const out = await git('describe', '--tags', '--abbrev=0');
-    base = out.trim();
+    const listed = await git('tag', '--list', '--merged', 'HEAD');
+    base = pickPrevVersionTagFromList(listed, `v${version}`);
   } catch {
-    die('找不到任何 git tag 作为基线（仓库还没有发过版）；用 --from <tag> 显式指定');
+    die('枚举 git tag 失败；用 --from <tag> 显式指定基线');
+  }
+  if (!base) {
+    die('找不到任何「版本形态」的 git tag 作为基线（仓库还没有发过正式版）；用 --from <tag> 显式指定');
   }
 }
 try {
@@ -90,13 +113,28 @@ if (!FORCE) {
   }
 }
 
-const [changedOut, deletedOut] = await Promise.all([
-  git('diff', '--name-only', '--diff-filter=ACMRT', `${base}..HEAD`),
-  git('diff', '--name-only', '--diff-filter=D', `${base}..HEAD`)
-]);
-const toPosixList = (text) => text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-const changed = toPosixList(changedOut);
-const deleted = toPosixList(deletedOut);
+// 2026-11-26 白板审查：用 --name-status 一次拿全状态。原实现分别跑
+// --diff-filter=ACMRT 与 --diff-filter=D，但 Git 默认开启 rename detection，
+// `src/old.js → src/new.js` 只在 changed 里出现新路径，旧路径既不进 changed
+// 也不进 deleted → 客户端补丁不删旧文件，新旧并存。这里显式识别 R 状态，
+// 同时把旧路径加进删除清单（C 是复制，旧路径仍在，不能删）。
+const statusOutDiff = await git('diff', '--name-status', '--find-renames', `${base}..HEAD`);
+const changedSet = new Set();
+const deletedSet = new Set();
+for (const line of String(statusOutDiff || '').split(/\r?\n/).filter(Boolean)) {
+  const [code, p1, p2] = line.split('\t');
+  if (!code || !p1) continue;
+  if (/^R/.test(code) && p2) { changedSet.add(p2); deletedSet.add(p1); }
+  else if (/^D/.test(code)) deletedSet.add(p1);
+  // 2026-11-28 修（审查 P3）：C（复制）的新路径才是变更 —— 原来的 else 分支把
+  // 复制**源**（旧路径，内容未变）当变更、真正的复制产物（新路径）不进补丁，
+  // 与上一行注释自相矛盾。默认 git 配置不开 copy 检测所以未触发过；
+  // 开了 diff.renames=copies / -C 就会产出缺文件的坏补丁。
+  else if (/^C/.test(code) && p2) changedSet.add(p2);
+  else changedSet.add(p1);   // A / M / T
+}
+const changed = [...changedSet];
+const deleted = [...deletedSet];
 
 // 排除非分发内容；git 输出一定是 POSIX 相对路径
 const inDistribution = (rel) => {
@@ -112,17 +150,22 @@ const skipped = [...changed, ...deleted].filter((rel) => !inDistribution(rel));
 // package.json 的 version 字段变化是发版的正常动作（必须进补丁，客户端靠它
 // 判定"已更新"）；但 dependencies / engines / type / main 变了就无解 ——
 // 新代码 import 新依赖而用户机器上没有，装上补丁 = 直接起不来。
-// 用 -U0 只看真正增删的行：默认上下文里出现这些键名会造成误报（2026-11-12
-// 实测：v0.4.9.2..HEAD 的 engines/type/main 行只是 context，被整段 diff 命中）。
-const pkgDiff = await git('diff', '-U0', `${base}..HEAD`, '--', 'package.json');
-const depKeys = ['"dependencies"', '"devDependencies"', '"engines"', '"type"', '"main"', '"imports"', '"exports"'];
-const changedLines = pkgDiff.split(/\r?\n/)
-  .filter((line) => /^[+-]/.test(line) && !/^\+\+\+|^---/.test(line));
-const depChanged = depKeys.filter((key) => changedLines.some((line) => line.includes(key)));
+// 2026-11-17 修：原实现用 `git diff -U0` 的文本行 includes('"dependencies"') 判断，
+//   只改依赖块**内部条目**（如 undici ^6.28.0 → ^6.29.0）时改动行是 `+ "undici": ...`，
+//   不含任何键名字面量 → 漏判 → 带依赖变更的补丁发出去，用户装上因依赖版本不符直接崩。
+// 改为结构化 JSON 比对（packageCriticalChanges），按字段值判断而非文本行。
+let basePkg = null;
+try { basePkg = JSON.parse(await git('show', `${base}:package.json`)); } catch { /* 取不到基线→下方 fail-open 防护 */ }
+const headPkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8'));
+if (!basePkg) {
+  // 基线包读不到：无法判断是否依赖变更，fail-open 静默放行等于把门禁拆了 —— 直接拒绝出补丁。
+  die(`读不到基线 ${base} 的 package.json，无法核对依赖是否变更；为安全起见拒绝出补丁，请改发全量包`);
+}
+const depChanged = packageCriticalChanges(basePkg, headPkg);
 if (depChanged.length) {
   console.error(`✗ package.json 的 ${depChanged.join(' / ')} 在 ${base}..HEAD 之间有变化 ——`);
   console.error('  补丁包无法带 node_modules，依赖变更必须发全量包。');
-  console.error('  若只是 version 号变了（depKeys 误报），可把依赖变更挪到下一次全量发布。');
+  console.error('  若只是 version 号变了（已豁免），可把依赖变更挪到下一次全量发布。');
   process.exit(1);
 }
 
@@ -131,10 +174,7 @@ if (!patchFiles.length && !patchDeletions.length) {
   process.exit(0);
 }
 
-// ── 4. 版本号：补丁的 version 取自 HEAD 的 package.json ────────────────────
-const pkg = JSON.parse(fs.readFileSync(path.join(APP_DIR, 'package.json'), 'utf8'));
-const version = String(pkg.version || '').trim();
-if (!version) die('package.json 缺少 version 字段');
+// ── 4. 版本号：补丁的 version 取自 HEAD 的 package.json（已在文件头读取）────
 if (version === String(base).replace(/^v/i, '')) {
   console.error(`✗ HEAD 的 version（${version}）与基线 tag（${base}）相同 —— 客户端永远不会提示这个"更新"。`);
   console.error('  先 bump version（package.json + version.json 同步改）再打补丁。');
@@ -183,7 +223,9 @@ function resolveTarBinary() {
 const zipName = `patch-${version}.zip`;
 const zipPath = path.join(OUT_DIR, zipName);
 fs.rmSync(zipPath, { force: true });
-await execFileP(resolveTarBinary(), ['-a', '-c', '-f', zipPath, '-C', staging, '.'], { windowsHide: true });
+// 2026-11-23 修（P2）：补 zip:hdrcharset=UTF-8，与 make-zip.mjs 对齐。
+// 否则补丁含中文名文件时按 GBK 写文件名，客户端按 manifest 的 UTF-8 路径匹配失败。
+await execFileP(resolveTarBinary(), ['-a', '-c', '-f', zipPath, '--options', 'zip:hdrcharset=UTF-8', '-C', staging, '.'], { windowsHide: true });
 
 // ── 7. 校验和（GitHub digest 字段缺失时的兜底校验来源）──────────────────────
 const zipBuf = fs.readFileSync(zipPath);

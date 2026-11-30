@@ -9,9 +9,13 @@ import { builtinVisionResults } from './model-vision-docs.js';
 import { dispatcherFor } from './proxy-agent.js';
 import { normalizeProtocol, buildProtocolRequest, parseProtocolResponse } from './api-protocols.js';
 
-// 1×1 像素 PNG（70 字节），足够让视觉模型"看到点什么"，也不会浪费 token。
-const TINY_PNG =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+// 64×64 像素 PNG（184 字节，棋盘格）：足够让视觉模型"看到点什么"，也不会浪费 token。
+// 为什么不用 1×1（2026-11-19）：部分网关/模型对图片尺寸有最小值，1×1 会被
+// 400 "image too small / invalid dimensions" 拒绝，从而把能看图的模型误判成
+// no-vision。64×64 仍在低 token 档，但足以通过常见的尺寸校验。
+export const VISION_PROBE_PNG =
+  'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAf0lEQVR42u3YMREAIAwEQeSgCcWIiBdwEGqSLShTsNXNj7n2yV5EpO/3+wEAAAAAAAA0Bqj+wdc9AAAAAAAA0BlACQIAAAAAAAD2ACUIAAAAAAAA2AOUIAAAAAAAAGAPUIIAAAAAAACAPUAJAgAAAAAAAPYAJQgAAAAAAACUA7gQieKzKS9mpAAAAABJRU5ErkJggg==';
+const TINY_PNG = VISION_PROBE_PNG;
 
 /** 读取已保存的探测结果（含未检测的模型不存在条目）。 */
 export function visionResults() {
@@ -66,7 +70,80 @@ export function effectiveVisionEnabled(cfg) {
   if (modelImageVerdict(provider, mainModel) !== 'no-vision') return true;
   const vm = String(api.visionModel ?? '').trim();
   if (!vm) return false;
-  return modelImageVerdict(provider, vm) !== 'no-vision';
+  // 2026-11-19：识图模型可能挂在**另一个** provider 下（resolveSpecializedRoute
+  // 会按模型名找归属并切 baseUrl/apiKey）。判定也要用同一个 provider 的探测结果，
+  // 否则会把别的 provider 的 no-vision 结论套到当前模型上。
+  const providers = Array.isArray(cfg?.providers) ? cfg.providers : [];
+  const visionProvider = providers.find((p) =>
+    Array.isArray(p?.models) && p.models.some((m) => String(m) === vm)
+  )?.id || provider;
+  return modelImageVerdict(visionProvider, vm) !== 'no-vision';
+}
+
+/**
+ * 把探测响应归类成 vision / no-vision / unknown（纯函数，便于回归）。
+ *
+ * 分类优先级（2026-11-19，接多种 API 时按真实网关措辞重排）：
+ *   1. 401/403/404/429/5xx → unknown（鉴权/模型/限流/服务端问题，与图片能力无关）；
+ *   2. 内容审核（Inappropriate input / security reasons / safety）→ unknown
+ *      —— 探测图是安全棋盘格，审核拒绝说明不了图片能力，不能据此关掉看图；
+ *   3. 明确 text-only / image not supported → no-vision；
+ *   4. 识别到图片但嫌尺寸 → vision（网关已经解析了 image 字段）；
+ *   5. 鉴权/模型名错误即使错误文本里带 "vision/image" → unknown
+ *      （例如 `model "gpt-4-vision" not found` 不能判成不支持图片）；
+ *   6. 400/415/422 且错误文本明确提到图片 → no-vision；
+ *   7. 其它 4xx → unknown（宁可保持看图开关，也不武断判死）。
+ */
+const AUTH_OR_MODEL_RE = /unauthorized|api key|forbidden|quota|billing|余额|权限|密钥|not found|does not exist|不存在|无可用渠道|no available channel/i;
+const MODERATION_RE = /inappropriate|security reasons|content policy|moderation|safety|违规|内容审核|敏感/i;
+const TEXT_ONLY_RE = /only supports text|text[- ]only|不支持(?:图片|图像|视频|音频)|(?:does not|doesn't|cannot|can't|do not) support[^.;]{0,40}(?:image|vision|multimodal)|(?:image|vision|multimodal)[^.;]{0,60}(?:is|are) not supported/i;
+const IMAGE_SIZE_RE = /image[^.;]{0,40}(?:too small|dimension|resolution|size)|(?:尺寸|分辨率)[^。；]{0,20}(?:太小|过小|不符)/i;
+const IMAGE_RE = /image|图片|multimodal|multi-modal|visual|vision|modality|图像|看图|多模态/i;
+
+export function classifyVisionProbe(status, errText = '') {
+  const s = String(errText || '');
+  const code = Number(status) || 0;
+  if (code === 401 || code === 403 || code === 404 || code === 429 || code >= 500) {
+    return { verdict: 'unknown', reason: '鉴权/模型/限流/服务端错误，无法判定' };
+  }
+  // 2026-11-26 白板审查：审核拒绝可能同时带 "only supports text" 之类的
+  // 泛化文案。按文件头写明的优先级，审核要先判，否则会把安全棋盘格被审核
+  // 拦下误判成"模型不支持图片"，直接关掉看图开关（实测可复现）。
+  if (MODERATION_RE.test(s)) {
+    return { verdict: 'unknown', reason: '内容审核拒绝，无法判定图片能力' };
+  }
+  if (TEXT_ONLY_RE.test(s)) {
+    return { verdict: 'no-vision', reason: '模型明确不支持图片/多模态' };
+  }
+  if (IMAGE_SIZE_RE.test(s)) {
+    return { verdict: 'vision', reason: '网关识别了图片但拒绝尺寸，按支持图片处理' };
+  }
+  if (AUTH_OR_MODEL_RE.test(s)) {
+    return { verdict: 'unknown', reason: '鉴权/模型错误，无法判定' };
+  }
+  if ([400, 415, 422].includes(code) && IMAGE_RE.test(s)) {
+    return { verdict: 'no-vision', reason: '网关拒绝图片内容' };
+  }
+  return { verdict: 'unknown', reason: `HTTP ${code || '?'} 无法判定` };
+}
+
+/** 扫描任务列表（纯函数，便于测试"没 Key 的本地端点也要扫"）。 */
+export function visionScanTasks(providers, onlyProviderIds = null) {
+  const out = [];
+  for (const p of providers || []) {
+    if (onlyProviderIds && !onlyProviderIds.includes(p.id)) continue;
+    if (!p.baseURL) continue;   // 没端点无从探测；本地 Ollama/LM Studio 可以没有 Key
+    for (const model of p.models || []) {
+      out.push({
+        providerId: p.id,
+        model,
+        baseURL: p.baseURL,
+        apiKey: p.apiKey || '',
+        protocol: p.apiProtocol || p.api || ''
+      });
+    }
+  }
+  return out;
 }
 
 /**
@@ -118,24 +195,42 @@ export async function detectModelVision({ baseUrl, apiKey, model, protocol = '' 
   }
   const latencyMs = Date.now() - started;
   const body = await res.json().catch(() => ({}));
-  const errText = String(body?.error?.message ?? body?.message ?? body?.detail?.error?.message ?? '');
+  const errText = String(
+    (typeof body?.error === 'string' ? body.error : body?.error?.message)
+    ?? body?.message
+    ?? body?.detail?.error?.message
+    ?? ''
+  );
 
   if (res.ok) {
-    const reply = String(parseProtocolResponse(proto, body, modelId)?.choices?.[0]?.message?.content ?? '').trim();
+    // 有些网关会 200 + {"error":...}（或 type:"error"），不能因为 HTTP 200 就判 vision。
+    if (body?.error || body?.type === 'error') {
+      return {
+        ...base,
+        verdict: 'unknown',
+        note: `HTTP 200 但返回错误：${String(body?.error?.message ?? body?.message ?? '').slice(0, 80)}`,
+        httpStatus: res.status,
+        latencyMs
+      };
+    }
+    const parsed = parseProtocolResponse(proto, body, modelId);
+    const choices = Array.isArray(parsed?.choices) ? parsed.choices : [];
+    if (!choices.length) {
+      return { ...base, verdict: 'unknown', note: 'HTTP 200 但没有 choices，无法判定', httpStatus: res.status, latencyMs };
+    }
+    const reply = String(choices[0]?.message?.content ?? '').trim();
     return { verdict: 'vision', note: reply ? `接受图片并回复：「${reply.slice(0, 30)}」` : '接受图片内容', httpStatus: res.status, latencyMs };
   }
 
-  const looksImageRelated = /image|图片|multimodal|multi-modal|visual|vision|modality|图像|看图|多模态/i.test(errText);
-  const looksAuthOrModel = /unauthorized|api key|forbidden|quota|billing|余额|权限|密钥|not found|does not exist|不存在|无可用渠道|no available channel/i.test(errText);
-
-  if (looksAuthOrModel && !looksImageRelated) {
-    return { verdict: 'unknown', note: `无法判定：${errText.slice(0, 80) || `HTTP ${res.status}`}`, httpStatus: res.status, latencyMs };
-  }
-  if ([400, 404, 422, 415].includes(res.status)) {
-    // 4xx 且不像鉴权/模型名问题 → 视为网关拒绝该请求形态（典型：文本模型拒图片）
-    return { verdict: 'no-vision', note: `HTTP ${res.status}${errText ? `：${errText.slice(0, 80)}` : ''}`, httpStatus: res.status, latencyMs };
-  }
-  return { verdict: 'unknown', note: `HTTP ${res.status}${errText ? `：${errText.slice(0, 80)}` : ''}`, httpStatus: res.status, latencyMs };
+  const cls = classifyVisionProbe(res.status, errText);
+  return {
+    verdict: cls.verdict,
+    note: cls.verdict === 'no-vision'
+      ? `HTTP ${res.status}${errText ? `：${errText.slice(0, 80)}` : ''}（${cls.reason}）`
+      : `无法判定：${errText.slice(0, 80) || cls.reason}（HTTP ${res.status}）`,
+    httpStatus: res.status,
+    latencyMs
+  };
 }
 
 /**
@@ -143,15 +238,7 @@ export async function detectModelVision({ baseUrl, apiKey, model, protocol = '' 
  * 返回 { total, results }。
  */
 export async function scanModelsVision({ providers, emit = null, limit = 3, timeoutMs = 25000, onlyProviderIds = null } = {}) {
-  const tasks = [];
-  for (const p of providers || []) {
-    if (onlyProviderIds && !onlyProviderIds.includes(p.id)) continue;
-    if (!p.baseURL || !p.apiKey) continue; // 缺端点/密钥的提供商无从探测
-    for (const model of p.models || []) {
-      // 协议必须一起带上：探测请求与真实对话同源（见 detectModelVision 的注释）
-      tasks.push({ providerId: p.id, model, baseURL: p.baseURL, apiKey: p.apiKey, protocol: p.apiProtocol || p.api || '' });
-    }
-  }
+  const tasks = visionScanTasks(providers, onlyProviderIds);
   const total = tasks.length;
   let done = 0;
 

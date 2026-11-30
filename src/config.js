@@ -1,16 +1,26 @@
 // 配置管理：data/config.json，UI 可写。所有字段都有默认值。
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { PERSONAS, LEGACY_XIAOJINGYU_TEXT, PERSONA_TEXT_PATCHES } from './personas.js';
-import { sliderToTier } from './tier-slider.js';   // 零依赖模块，避免循环依赖
+import { sliderToTier, tierToSlider } from './tier-slider.js';   // 零依赖模块，避免循环依赖
+import { atomicWriteText } from './atomic-write.js';   // 只依赖 node:fs/path，不会成环
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT = path.resolve(__dirname, '..');
+// 2026-11-28：上一版默认人设（4151 字）的 SHA-256。用于“默认卡整体瘦身”的逐字迁移。
+// 只对一字未改的旧默认卡生效；用户自己改过的人设 hash 不匹配，保持原样。
+const PREVIOUS_DEFAULT_PERSONA_SHA256 = '493a8f91a59cebeb2b2f60c8cd36f25c78bf3c502a2246a2d4d15165688197c3';
+// 2026-11-28：瘦身后的 1843 字短卡。用户重启后配置已固化，不能再靠 4151 的 hash
+// 命中；这一条把它继续升到当前版本（补上“金句”示例、去掉重复规则）。
+const PREVIOUS_SHORT_PERSONA_SHA256 = 'd6f878d5db086a4c0219d8002cfb47c5c03d8b9e7fcb88c4243ab7a0dbbec038';
+// 2026-11-28：当前 1875 字短卡。用户保存后，下一次内置改版仍能靠它命中迁移；
+// 与当前模板相同时下面的 !== 判断会跳过，避免每次启动打一条“已瘦身”日志。
+const PREVIOUS_SHORT2_PERSONA_SHA256 = 'cabff7a549b94a4fe32d32e0af8dad5976ef63c1f9cefeed9f8638dbafbfaec9';
 // 测试/便携场景可重定向数据目录
 // ── 多实例 PROFILE ─────────────────────────────────────────────────────
-// QQ_AGENT_PROFILE=2 时数据目录变成 data-2/、端口整体 +100，
+// QQ_AGENT_PROFILE=2 时数据目录变成 data-2/、端口整体 +200（ID*100），
 // 这样同一台机器可以跑两个机器人实例（两个 QQ 号）而不互相踩。
 // 优先级：QQ_AGENT_DATA_DIR（显式覆盖）> PROFILE 推导 > 默认 data/
 //
@@ -18,6 +28,7 @@ export const ROOT = path.resolve(__dirname, '..');
 //   DATA_DIR 是整个进程的根路径，配置、会话、记忆、表情库全挂在它下面。
 //   晚一步设置就会有一部分文件写到主实例的目录里，造成两个实例数据互相污染。
 import { profileSuffix, portOffset } from './profile.js';
+import { invalidateAllStickyMemory } from './memory-prompt-cache.js';
 
 // 2026-09-19 起 https：http 版 301 跳转且明文传输可被 MITM 篡改成本展示。
 // 证书与内容已实测可达（同一路径，nginx 直接 200）。
@@ -141,6 +152,9 @@ export const DEFAULT_CONFIG = {
     maxResults: 6,
     // 可选：'bing' | 'deepseek' | 'zhipu' | 'bocha' | 'baidu' | 'metaso'
     provider: 'bing',
+    // 自建搜索服务（SearXNG / 内网聚合）需要显式打开；默认只允许公网地址。
+    allowPrivateEndpoints: false,
+    allowLoopbackEndpoints: false,
     deepseek: {
       apiKey: '',                     // 留空时回退环境变量 DEEPSEEK_API_KEY
       baseUrl: 'https://api.deepseek.com/responses',
@@ -336,8 +350,11 @@ export const DEFAULT_CONFIG = {
     hardSplitAt: 4000,      // QQ 硬限制切分（0 = 不限制）
     // 发送去重窗口（毫秒）：同一会话在该窗口内完全相同的文本只发一次。
     // 防"模型重复调用 send_message / OneBot 超时看似失败但实际已发出、上层重试再发"导致的重复发言。
-    // 0 = 关闭去重。默认 8000（8 秒）。
-    dedupeWindowMs: 8000
+    // 0 = 关闭去重。
+    // 2026-11-29：默认由 8 秒改为 30 秒 —— 实测"部分失败 → 模型重试"的间隔约 10.5 秒，
+    //   8 秒窗口拦不住，已送达的分片会被整条重发（群里刷屏）。sender.js 里的 30000
+    //   兜底走不到（本默认值始终非空），所以必须改在这里 + 迁移老的 8000。
+    dedupeWindowMs: 30000
   },
   // 主动开话题（可选）
   proactive: {
@@ -365,7 +382,10 @@ export const DEFAULT_CONFIG = {
   // 把这段前缀保持在服务商缓存里。之后任何新会话的第一次调用都能命中它。
   // 成本：一次保活约 2700 token 输入，命中后按缓存价计费（约为普通输入价的 1/10）。
   //
-  // ⚠️ 默认关闭：它会在后台**主动联网**。用户应当明确知情后才开启。
+  // ⚠️ 当前默认开启（2026-10-15 用户明确要求；CHANGELOG 已同步）。它会在后台
+  //    **主动联网**并产生少量费用；设置页的两个提示文案也已同步为"默认开启"。
+  //    2026-11-27 BUGHUNT-W5：此前这段注释仍写"默认关闭"，与 enabled:true 和
+  //    另一处注释自相矛盾，误导维护者。若不希望后台联网，可在设置页关掉。
   //    间隔的合适取值取决于服务商的缓存存活时间（TTL），需自行实测调整：
   //    逐档放大间隔，观察新会话第一次调用的 cached 是否仍然很高。
   cacheWarm: {
@@ -405,6 +425,11 @@ export const DEFAULT_CONFIG = {
     // 每次 1.5~6 秒，白占上游并发位（该模型并发上限 16，当天有 41 次真实调用被 429）。
     // warmOnce 在这一层做统一收口：同形状 N 秒内只暖一次。
     warmDedupSec: 20,
+    // 多 system 形状补暖（2026-11-19）：默认所有人设共用一份 system prompt，
+    // 只有某群设了 systemPromptOverride 才会出现第 2 个形状。开启时每次保活
+    // 额外补暖最多 2 个最近用过的形状（各一次 system+tools），避免另一个群
+    // 空闲后首调掉 10k 前缀。设 false 可退回单形状保活。
+    multiShape: true,
     // 静默时段（小时）：该区间内不发保活请求。空数组 = 全天保活。
     quietHours: [1, 2, 3, 4, 5, 6]
   },
@@ -416,6 +441,17 @@ export const DEFAULT_CONFIG = {
   telemetry: {
     enabled: true,
   },
+  // 2026-11-28 补（审查 P3）：三个被引用却没默认值的顶层键 —— 读取点全有兜底
+  // （`|| {}` / `?.` / `!== false`），不会崩，但"所有字段都有默认值"的约定不成立，
+  // UI/文档也发现不了这些旋钮。
+  // memberNotes：管理员备注（QQ 号 → 名字），存档/拍一拍渲染用它覆盖群名片。
+  memberNotes: {},
+  // imageCache：入站图片缓存闸（image-cache.js 读 enabled !== false）。
+  imageCache: {
+    enabled: true,
+  },
+  // modelVision：模型看图能力探测结论（vision-scan.js 持久化 providerId|||model → verdict）。
+  modelVision: {},
   // 存储
   store: {
     // 单群 JSON 最大保留条数。**0 = 不限制**。
@@ -497,6 +533,19 @@ export const DEFAULT_CONFIG = {
     maxImpressionsPerMember: 5,           // 单个成员印象条数超过它也会触发（照顾人少的群）
     discoverMinMessages: 20,              // "发现新人"：发言至少这么多条才纳入分析
     discoverMaxMembers: 3,                // "发现新人"：单次最多发现几个人（控成本）
+    // 【记忆】段粘性缓存（2026-11-19，src/memory-prompt-cache.js）：
+    // 只增不减地保留最近相关群友，窗口滑动不再让记忆段翻转。设 false 退回
+    // 旧行为（每次按当前窗口重新过滤）—— 排查"记忆太旧/太长"时的紧急开关。
+    stickyPrompt: true,
+    // 记忆段快照冻结时长（秒）：>0 时该窗口内直接复用上次文本，把"新面孔/
+    // 巩固更新"造成的翻转压到每群每 TTL 一次；0 = 每次按 sticky 集合重渲染。
+    // 2026-11-27：300 → 1800（30 分钟）。实测记忆段翻转是日常命中率掉到 70~80% 的
+    // 主因（sticky TTL 到点 → 整段字节位移 → 其后 3.4k tok 历史全废）。
+    // 印象是长期背景，滞后 30 分钟可接受，翻转频率降为 1/6。紧急回退设 0。
+    stickyTtlSec: 1800,
+    // 2026-11-28：老配置里的 300 是旧默认，deepMerge 会压过新默认 1800；
+    // 用一次性标记把它迁上来。用户自己改成 0/600/... 的不动。
+    stickyTtlMigrated: false,
     useChatModel: true,                   // true = 整理模型跟随聊天模型；false = 使用下方专用模型
     provider: '',                         // 专用模型所属提供商 id（useChatModel=false 时生效）
     model: ''                             // 专用模型 id（useChatModel=false 时生效）
@@ -659,8 +708,26 @@ export function deepMerge(base, override) {
       out[key] = structuredClone(value.__replace__);
       continue;
     }
-    if (value && typeof value === 'object' && !Array.isArray(value) && base[key] && typeof base[key] === 'object' && !Array.isArray(base[key])) {
+    // 2026-11-27 BUGHUNT-R2 BUG-1：合法 JSON 里的 null 不应覆盖对象型默认段。
+    // {"api":null} / {"persona":null} 会让下游 app.js / prompt.js 启动即崩。
+    // 若默认是对象、用户给的是 null 或非对象标量，保留默认结构（忽略这次覆盖）。
+    const baseIsObject = base[key] && typeof base[key] === 'object' && !Array.isArray(base[key]);
+    const valueIsObject = value && typeof value === 'object' && !Array.isArray(value);
+    if (valueIsObject && baseIsObject) {
       out[key] = deepMerge(base[key], value);
+    } else if (baseIsObject) {
+      // null / 数组 / 标量覆盖对象型段 → 保留默认结构。
+      // 2026-11-28 修（P2）：旧实现只挡 null，`{api:[]}` / `{store:0}` 会把整段
+      //   （模型、白名单相关默认、保留策略…）替换成数组/数字并落盘，下游读到的
+      //   全是 undefined。要整体替换请用 { __replace__: X } 显式表达。
+      continue;
+    } else if (Array.isArray(base[key])) {
+      // 2026-11-28 修（审查 P3）：数组型默认段的对称防御 —— 原来字符串/标量/null
+      // 直接穿透（`{allow:{groups:'oops'}}` → allow.groups 变字符串），UI 的
+      // `(c.allow?.groups || []).map(...)` 对字符串调 .map 直接 TypeError，
+      // 设置页渲染中断。与上方对象段保护同口径：非数组覆盖一律忽略。
+      if (!Array.isArray(value)) continue;
+      out[key] = structuredClone(value);
     } else if (value !== undefined) {
       out[key] = structuredClone(value);
     }
@@ -699,6 +766,28 @@ export function loadConfig() {
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
     const parsed = JSON.parse(text);
     const cfg = deepMerge(DEFAULT_CONFIG, migrateLegacySkills(migrateSnowlumaToProtocol(parsed)));
+    // ── 记忆粘性 TTL 迁移（2026-11-28）──────────────────────────────
+    // 旧默认 300 秒会被 deepMerge 保留下来，压过新默认 1800；老配置因此仍在
+    // 每 5 分钟翻一次记忆段，长记忆群命中率会掉到 70~80%。只迁“仍是旧默认 300”
+    // 的配置；用户主动改成 0/600/... 的不动。标记只在内存里，下次保存配置固化。
+    try {
+      const mem = cfg.memory;
+      if (mem && mem.stickyTtlMigrated !== true) {
+        if (Number(mem.stickyTtlSec) === 300) mem.stickyTtlSec = 1800;
+        mem.stickyTtlMigrated = true;
+      }
+    } catch { /* 迁移失败不阻塞启动 */ }
+    // ── 发送去重窗口默认值迁移（2026-11-29）──────────────────────────
+    // 与上面 stickyTtl 同理：老配置里存着旧默认 8000，deepMerge 会压过新默认 30000，
+    // 于是"放大窗口"对老用户完全无效。只迁"仍是旧默认 8000"的；用户主动改成
+    // 0（关闭）/其他值的原样保留。标记只挂内存，下次保存自然固化。
+    try {
+      const snd = cfg.send;
+      if (snd && snd.dedupeWindowMsMigrated !== true) {
+        if (Number(snd.dedupeWindowMs) === 8000) snd.dedupeWindowMs = 30000;
+        snd.dedupeWindowMsMigrated = true;
+      }
+    } catch { /* 迁移失败不阻塞启动 */ }
     // ── 内置人设改版迁移（2026-10-18）────────────────────────────────
     // 群友反馈旧版默认人设"怼人太厉害"，PERSONAS.xiaojingyu 已整体重写
     //（攻击性大降、长度减半）。老配置里存的是旧版全文，这里静默换成新版。
@@ -731,6 +820,25 @@ export function loadConfig() {
         }
       }
     } catch { /* 迁移失败不阻塞启动 */ }
+
+    // ── 默认人设整体瘦身（2026-11-28）────────────────────────────────
+    // 用户反馈“人设过于详细，会有很强的扮演感”。上一版默认卡（4151 字）是
+    // 一字未改的副本时，直接换成新的短卡；用户自己改过的人设不动（hash 不匹配）。
+    // 用 hash 而不是再存一份 4K 原文：和 LEGACY 一样是“逐字匹配才迁移”，只是
+    // 比较对象从全文变成了 SHA-256。
+    try {
+      const cur = cfg?.persona && typeof cfg.persona.roleText === 'string'
+        ? cfg.persona.roleText.trim()
+        : '';
+      if (cur) {
+        const hash = createHash('sha256').update(cur).digest('hex');
+        if ((hash === PREVIOUS_DEFAULT_PERSONA_SHA256 || hash === PREVIOUS_SHORT_PERSONA_SHA256 || hash === PREVIOUS_SHORT2_PERSONA_SHA256)
+          && cfg.persona.roleText !== PERSONAS.xiaojingyu.text) {
+          cfg.persona.roleText = PERSONAS.xiaojingyu.text;
+          console.log('[config] 默认人设已瘦身（旧版逐字匹配）');
+        }
+      }
+    } catch { /* 迁移失败不阻塞启动 */ }
     return cfg;
   } catch (error) {
     const code = String(error?.code || '');
@@ -755,7 +863,12 @@ export function loadConfig() {
             `请尽快从备份抢救配置，否则下次保存会覆盖全量配置！`);
         }
       } catch (backupError) {
-        console.error('[config] 配置文件解析失败且备份失败：', backupError);
+        // 2026-11-28 修（P1）：备份失败还允许写 = 下一次 updateConfig 用默认值
+        // 覆盖原始坏文件，用户的 Key/白名单/人设彻底没了。和 case ③ 同口径：
+        // 本次会话禁止写配置，磁盘上的坏文件原样保留，重启/手动处理。
+        configWriteBlock = { code: 'CORRUPT_BACKUP_FAILED', reason: String(backupError?.message ?? backupError), at: new Date().toISOString() };
+        console.error('[config] 配置文件解析失败且备份失败：', backupError,
+          '—— 本次会话已暂停写配置，避免默认值覆盖原始文件；请手动备份/修复 config.json 后重启。');
       }
       return structuredClone(DEFAULT_CONFIG);
     }
@@ -883,6 +996,20 @@ export function getConfigWriteBlock() {
   return configWriteBlock ? { ...configWriteBlock } : null;
 }
 
+/**
+ * 最近一次 updateConfig 是否真的落盘成功。
+ *
+ * ⚠️ 2026-11-22 修（P1）：updateConfig 一直是"尽力而为"——写入失败只打日志、
+ * 返回内存配置，调用方无从判断。版本迁移（upgrade.js）因此把"没写进去"
+ * 当成成功记入 applied，下次启动直接 skip，迁移永远不再重试
+ * （thinkingRoute 被永久写成 true、旧信任项永远清不掉）。
+ * 这里额外暴露一个只读结果，迁移层写在 applied 之前先看它。
+ */
+let lastConfigPersist = { ok: true, reason: '', at: 0 };
+export function getLastConfigPersist() {
+  return { ...lastConfigPersist };
+}
+
 // 配置来源注入（0.4.9.3）：默认 null，走原来的磁盘读取路径。
 // 由启动组合（runtime.config）设置；设置后 getConfig() 优先问它，仍是同步调用。
 // 之所以做成 provider 而不是异步接口：全项目有 317 处同步调用 getConfig()，
@@ -913,6 +1040,18 @@ export function hasConfigProvider() {
 // 没有这个闸会无限递归爆栈。触发时直接回落到磁盘配置，宁可拿旧值也不崩。
 let resolvingConfig = false;
 
+/**
+ * 2026-11-29 修（INPUT-1）：blocklist[群号] 按约定是 QQ 号数组，但手工改配置 /
+ * 第三方扩展 / 旧版本可能写成字符串或对象。下游 `(x || []).map(...)` 的 `|| []`
+ * 只在 falsy 时兜底，truthy 的非数组会穿透并在 .map/.some 处抛 TypeError，
+ * 让整条消息链路（提示词构建、消息入口、拍一拍）全线崩溃。
+ * 统一在消费侧用这个函数取数组，畸形值一律回落空数组——屏蔽名单宁可漏屏蔽，
+ * 不能让机器人对一个群整体失能。
+ */
+export function asIdArray(value) {
+  return Array.isArray(value) ? value : [];
+}
+
 /** 取当前生效配置（未初始化时从磁盘读；注入了 provider 时优先问 provider）。 */
 export function getConfig() {
   if (configProvider && !resolvingConfig) {
@@ -936,6 +1075,7 @@ export function getConfig() {
 // configProvider 注入的测试场景下写入不一定能反映到 getConfig()，所以内存里
 // 再留一份 override，保证 rotate 后本进程立刻生效。
 let consoleTokenOverride = '';
+let lastRotatedFrom = '';        // 最近一次轮换前的旧令牌（识别 provider 未跟上）
 
 function createConsoleToken() {
   return randomBytes(24).toString('base64url');
@@ -944,10 +1084,24 @@ function createConsoleToken() {
 /** 当前生效的控制台令牌：用户配置优先，没有就自动生成并落盘。 */
 export function getConsoleToken() {
   const configured = String(getConfig().server?.token ?? '').trim();
-  // 用户在配置里改了令牌 → 以磁盘为准；轮换接口写入的值与 override 相同，
-  // 所以这条不会把刚生成的新令牌误判成"用户改的"。
+  // 2026-11-26 修（P2）：组合层注入 configProvider 时，getConfig() 返回 provider
+  // 的对象，rotateConsoleToken 写盘后 provider 里仍是旧 token。旧逻辑发现
+  // `configured !== override` 就当作"用户手改"清空 override → 轮换在进程内失效、
+  // 旧令牌继续有效。区分方法：只有"override 为空"或"configured 是用户新填的、
+  // 与轮换前的值不同"才算用户改动；provider 未跟上轮换时继续用 override。
   if (configured) {
-    if (consoleTokenOverride && configured !== consoleTokenOverride) consoleTokenOverride = '';
+    if (consoleTokenOverride && configured !== consoleTokenOverride) {
+      // provider 落后于刚轮换的值：configured 会等于上一次的旧令牌。
+      // 用一个专门的记录区分"轮换前旧值"与"用户手改的新值"。
+      if (configured !== lastRotatedFrom) {
+        // 真正的用户手改：以配置为准，清掉 override
+        consoleTokenOverride = '';
+        lastRotatedFrom = '';
+        return configured;
+      }
+      // provider 还停在轮换前的旧值 → 用 override（新令牌）
+      return consoleTokenOverride;
+    }
     return configured;
   }
   if (consoleTokenOverride) return consoleTokenOverride;
@@ -964,7 +1118,9 @@ export function getConsoleToken() {
 
 /** 设置页「重新生成」：轮换令牌并落盘，旧令牌立即失效。 */
 export function rotateConsoleToken() {
+  const old = String(getConfig().server?.token ?? '').trim();
   const token = createConsoleToken();
+  lastRotatedFrom = old;           // 记下旧值，供 getConsoleToken 识别 provider 滞后
   consoleTokenOverride = token;
   updateConfig({ server: { token } });
   return token;
@@ -984,8 +1140,11 @@ function stripDerivedFlags(node) {
   }
   for (const key of Object.keys(node)) {
     // hasApiKey / hasKey / hasAccessToken / hasHttpAccessToken …
-    // 只匹配 camelCase 的 has+大写开头，避免误删用户自定义的普通字段。
-    if (/^has[A-Z][A-Za-z0-9]*$/.test(key)) { delete node[key]; continue; }
+    // 2026-11-27 BUGHUNT-W2 BUG-1：sanitizeConfig 的标记名是
+    // `has${key[0].toUpperCase()}${key.slice(1)}` —— 原 key 含下划线时（如
+    // api_key → hasApi_key），旧正则不含 `_` 剥不掉，标记被 deepMerge 真写进
+    // config.json 并随 GET 回传（探针实测永久残留）。与生成规则对齐允许 `_`。
+    if (/^has[A-Z][A-Za-z0-9_]*$/.test(key)) { delete node[key]; continue; }
     if (key === 'dshProviderKeyPresence') { delete node[key]; continue; }
     stripDerivedFlags(node[key]);
   }
@@ -1000,17 +1159,28 @@ function stripDerivedFlags(node) {
  */
 function preserveSanitizedSecrets(current, patch) {
   try {
-    const cur = current?.webSearch?.providers;
-    const next = patch?.webSearch?.providers;
-    if (!Array.isArray(cur) || !Array.isArray(next)) return;
-    for (const entry of next) {
-      if (!entry || typeof entry !== 'object' || entry.id == null) continue;
-      // 显式带了 apiKey（含空串 = 真清除）→ 尊重调用方，不回填；
-      // 完全没带（脱敏回传的常态）→ 从现配置同 id 条目回填现值。
-      if (entry.apiKey !== undefined) continue;
-      const stored = cur.find((p) => String(p?.id) === String(entry.id));
-      if (stored && String(stored.apiKey || '').trim()) {
-        entry.apiKey = stored.apiKey;         // 回填现值，等价于"该条目未动"
+    // 2026-11-25 修（P1）：providers 也是"数组整体替换"的密钥容器。GET /api/config
+    // 会删掉 providers[].apiKey（只留 hasKey），整份快照回传时旧的内联 Key 会被
+    // 静默清空，重启/保存后 401。与 webSearch.providers 同一套按 id 回填规则：
+    // 缺字段 = 未编辑 → 回填现值；显式空串 = 真清除。
+    const containers = [
+      [current?.webSearch?.providers, patch?.webSearch?.providers],
+      [current?.providers, patch?.providers]
+    ];
+    for (const [cur, next] of containers) {
+      if (!Array.isArray(cur) || !Array.isArray(next)) continue;
+      for (const entry of next) {
+        if (!entry || typeof entry !== 'object' || entry.id == null) continue;
+        if (entry.apiKey !== undefined) continue;
+        // 内部 patch（setProviderProtocol 等）会刻意把 legacy key 迁到
+        // dshProviderKeys 并剥掉 apiKey；这时不能从旧 providers 再回填，
+        // 否则迁移被抵消、providers 数组里又留下明文。
+        const migrated = patch?.dshProviderKeys && patch.dshProviderKeys[String(entry.id)];
+        if (String(migrated || '').trim()) continue;
+        const stored = cur.find((p) => String(p?.id) === String(entry.id));
+        if (!stored) continue;
+        const key = stored.apiKey !== undefined ? stored.apiKey : stored.api_key;
+        if (String(key || '').trim() && key !== '******') entry.apiKey = key;
       }
     }
   } catch { /* 保留失败不阻塞保存；最坏结果是回到旧行为 */ }
@@ -1131,6 +1301,15 @@ export function updateConfig(patchOrFn) {
   // 回填现值；想真清除必须显式传 apiKey: ''（专用清除按钮就是显式空串路径）。
   preserveSanitizedSecrets(getConfig(), cleanPatch);
   currentConfig = deepMerge(getConfig(), cleanPatch);
+  // 2026-11-28 修（P2）：备注改名会影响【记忆】里的显示名，但记忆页/设置页是直接
+  //   POST /api/config 写 memberNotes，不经过 MemoryStore 的写路径。不在这里清
+  //   sticky 快照的话，提示词里同一个人会出现“新名字 + 旧名字”两套，最长 30 分钟。
+  if (Object.prototype.hasOwnProperty.call(cleanPatch || {}, 'memberNotes')
+      || Object.prototype.hasOwnProperty.call(cleanPatch || {}, 'blocklist')) {
+    // 2026-11-29（E2E 断点2）：屏蔽名单变化同样要失效 —— 否则 TTL 内
+    //   已拉黑群友的印象仍会粘在提示词快照里。
+    try { invalidateAllStickyMemory(); } catch { /* 缓存失效失败不影响保存 */ }
+  }
   // 磁盘上可能已经存过历史遗留的派生标记，一并清掉
   stripDerivedFlags(currentConfig);
 
@@ -1149,6 +1328,7 @@ export function updateConfig(patchOrFn) {
   // 这时候落盘 = 用默认值覆盖用户磁盘上那份完好的配置（Key / 白名单 / 人设全没）。
   // 内存改动照常生效（用户当前这轮能正常用），只是不写盘；重启读到原文件即恢复。
   if (configWriteBlock) {
+    lastConfigPersist = { ok: false, reason: `启动时配置读取失败（${configWriteBlock.code}）`, at: Date.now() };
     configVersion += 1;    // 内存配置确实变了，工具可用性缓存要跟着失效
     console.error(`[config] 已跳过落盘：本次启动配置读取失败（${configWriteBlock.code}），` +
       '为免覆盖磁盘上的原有配置，这次保存只改内存。重启应用后恢复正常。');
@@ -1158,10 +1338,21 @@ export function updateConfig(patchOrFn) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   // r92（R78-6）：临时名带 pid —— 固定名 .tmp 在双开/两核心同数据目录时，
   // A 写一半被 B rename 走，落一个半新半旧的 config。
-  const tmp = `${CONFIG_FILE}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(currentConfig, null, 2), 'utf8');
-  fs.renameSync(tmp, CONFIG_FILE);
-  configVersion += 1;   // 写盘成功才算一次世代更替（见 getConfigVersion 注释）
+  // ⚠️ 2026-11-18 修：改用统一的 atomic-write。原实现是自己写的一份 tmp+rename，
+  //   没有 EPERM/EBUSY 短退避（Windows 上杀软/索引器独占 config.json 时很常见），
+  //   也没有失败时的临时文件清理，而且异常会直接抛给调用方 —— 表现为"保存失败但
+  //   内存已改"，重启后设置全部丢失。
+  //   2026-11-25 审修：落盘失败分支原先 return，漏掉 configVersion += 1，
+  //   致开关工具后粘滞窗 epoch（stabilizeToolset）最长 90s 不生效。世代号按
+  //   "本次内存配置是否改变"推进、与落盘成败无关，故两条分支都必须 +1。
+  if (!atomicWriteText(CONFIG_FILE, JSON.stringify(currentConfig, null, 2))) {
+    lastConfigPersist = { ok: false, reason: '磁盘写入被拒绝或文件被占用', at: Date.now() };
+    console.error('[config] 配置落盘失败（磁盘写入被拒绝或文件被占用），本次只改内存；请检查磁盘权限/空间');
+    configVersion += 1;   // 2026-11-25：内存配置已改，失败也要推进世代以失效粘滞窗
+    return currentConfig;
+  }
+  lastConfigPersist = { ok: true, reason: '', at: Date.now() };
+  configVersion += 1;   // 写盘成功同样是一次世代更替（见 getConfigVersion 注释）
   return currentConfig;
 }
 
@@ -1234,13 +1425,16 @@ export function storeConfigForChat(chatKey) {
   // undefined 返回 100（最贵的 4 档），配置残缺反而触发最高成本 —— 这是反直觉的
   // 失败模式。改为：缺失点先回退到全局滑条（用户明确设过的取值），全局滑条也缺失
   // 时再回退到 0（最保守的 1 档）。原则："配置残缺宁可少回，不可爆成本"。
+  // 老配置没有 contextSliderPos（只有 contextTier/randomPercent）时，必须从
+  // 旧档位反推。clampSliderPos(undefined) 会返回 100（4 档/每条都回）——
+  // 那等于"配置残缺反而触发最高成本"，实测老配置 1 档升级后会变成 4 档。
   const fallbackPos = Number.isFinite(Number(store.contextSliderPos))
     ? clampSliderPos(store.contextSliderPos)
-    : 0;
+    : (Number.isFinite(Number(store.contextTier)) ? tierToSlider(store.contextTier, store.randomPercent) : 0);
   const safePeak = (v) => (v !== undefined && v !== null) ? clampSliderPos(v) : fallbackPos;
   const safeValley = (v) => (v !== undefined && v !== null) ? clampSliderPos(v) : fallbackPos;
 
-  let pos = clampSliderPos(store.contextSliderPos);
+  let pos = fallbackPos;
   if (peakOn) {
     if (isGroup && store.unifiedTier === false) {
       const gp = store.groupPeakPos?.[id];
@@ -1306,10 +1500,14 @@ export function commandMuteTier(chatKey, at = Date.now()) {
 export function isChatAllowed(kind, id, cfg = getConfig()) {
   const s = String(id);
   const k = String(kind);
-  const denyList = cfg.deny?.[k] ?? cfg.deny?.[`${k}s`] ?? [];
-  if (denyList.map(String).includes(s)) return false;
-  const allowList = cfg.allow?.[k] ?? cfg.allow?.[`${k}s`] ?? [];
-  if (allowList.length > 0) return allowList.map(String).includes(s);
+  // 2026-11-27 BUGHUNT-R2 BUG-2：配置被手工编辑成非数组（如 allow.group="oops"）
+  // 时，原来的 .map() 直接抛 TypeError —— 而这是白名单唯一判定点，一抛所有
+  // 群/私聊消息处理全崩。统一规范化为数组；非数组值视为空名单（保守）。
+  const asList = (v) => (Array.isArray(v) ? v : []).map(String);
+  const denyList = asList(cfg.deny?.[k] ?? cfg.deny?.[`${k}s`]);
+  if (denyList.includes(s)) return false;
+  const allowList = asList(cfg.allow?.[k] ?? cfg.allow?.[`${k}s`]);
+  if (allowList.length > 0) return allowList.includes(s);
   return cfg.allowAllWhenEmpty === true;
 }
 

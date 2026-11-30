@@ -83,7 +83,8 @@ test('系统提示里不写名字（名字是运行时事实，用户随时能�
   // ③ 但必须给替代锚点，否则模型不知道"我是谁"
   assert.match(LITERALS, /身份、称呼与说话方式以【角色设定】为准/);
   // ④ {botName} 占位符仍要保留：那是 systemPromptOverride 模板给用户自己用的
-  assert.match(LITERALS, /replaceAll\('\{botName\}'/);
+  // 2026-11-27 W1 BUG-3：链式 replaceAll 改为单次正则 + 值表，占位符本身仍保留
+  assert.match(LITERALS, /'\{botName\}':/);
 });
 
 test('systemPromptOverride 分支也要带平台约束与汇报禁令', () => {

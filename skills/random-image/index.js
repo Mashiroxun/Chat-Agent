@@ -1,9 +1,10 @@
-﻿// 二次元随机图片（LLM 型）—— 注册工具供模型调用。
+// 二次元随机图片（LLM 型）—— 注册工具供模型调用。
 //
 // 定位说明：本模块在 skills/ 下，属于 **LLM 型**（由模型决定何时发图），
 // 所以必须有 registerTool；只提供 image.random 能力是没人消费的（核心不认这个能力名）。
 // 能力仍然保留：别的模块想复用取图逻辑时可以软依赖它。
 import fs from 'node:fs';
+import path from 'node:path';
 import { runSetuRequest } from './setu.js';
 
 let getConfig = () => ({
@@ -32,15 +33,27 @@ function normalizedConfig() {
   };
 }
 
-/** 把取图结果转成"能交给 ctx.sender.sendImage 的形式"。 */
+/** 把取图结果转成"能交给 ctx.sender.sendImage 的形式"（返回 { dataUrl } 或 { file }）。 */
 async function toSendable(image) {
-  const src = String(image?.file || image?.payload || '').trim();
+  // 兼容两条产出链：内部 provider result 返回 {url}（:115），
+  // 而 setu.js 的直接结果用 {file}/{payload}。任一命中都能发图。
+  const src = String(image?.file || image?.payload || image?.url || '').trim();
   if (!src) return null;
-  if (src.startsWith('base64://') || /^https?:/i.test(src)) return src;
-  // 本地临时文件：读成 base64，避免依赖 OneBot 端能不能解析本机路径
+  if (src.startsWith('base64://') || /^https?:/i.test(src)) return { dataUrl: src };
+  // ⚠️ 2026-11-23 修（P2）：本地大图不再一律转 base64。
+  //   4MB 图转 base64 是 ~5.3MB 请求体；SnowLuma 对 ~3MB base64 会 ECONNRESET
+  //   （setu.js 注释里有实测）。超过 2MB 时交给协议端读本机 file://（同机部署
+  //   是常态），小图仍走 base64，保持"协议端能不能解析本机路径"的兼容性。
+  // ⚠️ 2026-11-24 修（P3）：大图改传 { file: 路径 } 而不是把 file:// 塞进 dataUrl ——
+  //   sender 的分级兜底（路径被拒 → 读回转 base64 → dataUrl 备份）只在 img.file
+  //   存在时启用；原先跨机部署下协议端拒绝 file:// 引用时 >2MB 图必败、≤2MB 反而能发。
+  try {
+    const st = await fs.promises.stat(src);
+    if (st.size > 2 * 1024 * 1024) return { file: src };
+  } catch { /* 文件读不到就走下面的读取，失败返回 null */ }
   try {
     const buf = await fs.promises.readFile(src);
-    return `base64://${buf.toString('base64')}`;
+    return { dataUrl: `base64://${buf.toString('base64')}` };
   } catch {
     return null;
   }
@@ -73,7 +86,7 @@ export function setup(api) {
         );
 
         if (!skillApi?.capability) return { content: '内部错误：能力接口不可用', isError: true };
-        const r = await skillApi.capability('image.random', { count: want, tags: String(args?.keyword || '').trim() });
+        const r = await skillApi.capability('image.random', { count: want, tags: String(args?.keyword || '').trim(), chatKey: ctx.chatKey });
         if (!r?.ok || !(r.images || []).length) {
           return { content: `没取到图：${r?.error || '未知原因'}`, isError: true };
         }
@@ -81,10 +94,10 @@ export function setup(api) {
         let sent = 0;
         const errors = [];
         for (const image of r.images) {
-          const dataUrl = await toSendable(image);
-          if (!dataUrl) { errors.push('图片读取失败'); continue; }
+          const sendable = await toSendable(image);
+          if (!sendable) { errors.push('图片读取失败'); continue; }
           try {
-            await ctx.sender.sendImage(ctx.chatKey, { dataUrl }, { note: args?.keyword || '' });
+            await ctx.sender.sendImage(ctx.chatKey, sendable, { note: args?.keyword || '' });
             sent += 1;
             ctx.session?.sent?.push({ type: 'image', text: `[随机图${args?.keyword ? `:${String(args.keyword).slice(0, 20)}` : ''}]`, at: new Date().toLocaleTimeString('zh-CN', { hour12: false }) });
           } catch (error) {
@@ -104,15 +117,27 @@ export function setup(api) {
 
 // 能力保留：别的模块/技能想复用取图逻辑时可软依赖
 export const providers = {
-  'image.random': async ({ count, tags } = {}) => {
+  'image.random': async ({ count, tags, chatKey } = {}) => {
     const cfg = normalizedConfig();
     const wanted = cfg.send.nsfwAllowed ? 'nsfw' : 'sfw';
     const result = await runSetuRequest({
       cfg: { ...cfg, send: { ...cfg.send, count: Math.min(cfg.send.count, Math.max(1, Math.trunc(Number(count) || cfg.send.count))) } },
-      chatKey: '', requested: wanted, keyword: String(tags || '').trim()
+      // 2026-11-18 修（P2）：这里原来写死空串，导致会话级黑白名单 / NSFW 白名单在
+      // 工具路径下全部失效（空 chatKey 被当成"私聊、无 id"，白名单语义默认放行）。
+      chatKey: String(chatKey || ''), requested: wanted, keyword: String(tags || '').trim()
     });
     if (result?.outcome !== 'ok') return { ok: false, images: [], error: result?.message || result?.outcome || 'image unavailable' };
-    return { ok: true, images: (result.images || []).map((image) => ({ url: image.file || image.payload })) };
+    // 2026-11-28 修（审查 P3）：`url` 字段装的是**本地绝对路径**（image.file）——
+    // 按字段名语义消费的新调用方会把它当网络地址用。保留 url（现有消费方
+    // toSendable 兼容这条链）并补一个语义正确的 localPath 字段。
+    return {
+      ok: true,
+      images: (result.images || []).map((image) => ({
+        url: image.file || image.payload,
+        localPath: image.file || '',
+        payload: image.payload || undefined
+      }))
+    };
   }
 };
 

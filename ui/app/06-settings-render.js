@@ -238,10 +238,22 @@ function renderSettingsSidebar() {
       // 切区块 = 整页表单重建：先把防抖窗口内挂起的保存发出，
       // 否则刚输入的内容直接被重渲染吹掉（与切页签同一条防线）。
       flushSettingsSaves();
-      state.settingsSection = el.dataset.section;
-      // 只切换 active 类（不重建侧栏）→ 指示条平滑滑动、悬停态不闪断
+      // 2026-11-20 复审（P2）：先给点击反馈（高亮 + 指示条滑动），再决定是否推迟
+      // 重建。推迟最长 2.5s，如果连高亮都不动，用户体感就是"点了没反应"。
+      // state.settingsSection 仍然等真正重建时才写（applySettingsSection）。
       sidebar.querySelectorAll('.settings-menu-item').forEach((b) => b.classList.toggle('active', b === el));
       moveMenuInd(sidebar, true);
+      // ⚠️ 2026-11-20 修（P0）：flush 时若已有一次保存**在途**，这笔新改动只能
+      //    排到它后面（07 的 saveQueued）。此刻立刻重建 DOM 的话，排队那次保存
+      //    面对的已经是新分区的表单 —— 旧分区最后几下输入静默消失。
+      //    记下目标分区，等 07 在在途保存结束、补存一次之后再切。
+      if (typeof settingsSavePending === 'function' && settingsSavePending()) {
+        deferSettingsSwitch(el.dataset.section);
+        return;
+      }
+      state.settingsSection = el.dataset.section;
+      // 只切换 active 类（不重建侧栏）→ 指示条平滑滑动、悬停态不闪断
+      // （已在上面提前做过，这里是正常路径的收尾说明）
       // R123：① 先挂入场动画的欠条 —— 由下面"真正完成重建"的那一次 renderSettings
       //   兑现并播放（见其后的 if (pendingSwitchAnim)）。绝不在 click 里立刻播：
       //   一旦重建被推迟，动画就播在旧内容上，旧分区会半透明地"回来一下"再被
@@ -250,9 +262,10 @@ function renderSettingsSidebar() {
       // R123：② 越过"自动保存在途"守卫，当场重建。
       //   不越过的话，flushSettingsSaves() 起的这次保存会把重建推迟到 POST 返回后
       //   （实测 DOM 在 +23ms 才掉包，后端忙时更久），换区变成"等网络"。
-      //   安全性：saveConfig（08:1639）是**同步把表单读完**再 POST 的 ——
-      //   flush 之后 DOM 已不再被保存流程需要；而新分区的字段不属于这次保存要
-      //   写回的范围（响应写的是旧分区的字段），不会被陈旧 state.config 覆盖。
+      //   安全性（2026-11-20 复核）：能走到这里说明**没有排队的补存** —— 要么这一次
+      //   flush 刚刚同步读完表单才发的 POST，要么在途那次保存早已读完；两种情况下
+      //   DOM 都不再被保存流程需要。新分区的字段不属于这次保存要写回的范围，
+      //   不会被陈旧 state.config 覆盖。
       settingsSwitchBypass = true;
       try {
         renderSettings();
@@ -273,6 +286,61 @@ function renderSettingsSidebar() {
  *  完成后会重建侧栏，指示条瞬移，滑动动画被打断。 */
 let menuIndPrevTop = null;
 let settingsSwitchAnim = null;   // R107：分区切换入场动画的句柄，连点时先 cancel 上一条
+
+/**
+ * 程序化切换设置分区（搜索直达 / 健康卡 / 其它页跳转共用）。
+ * 2026-11-18 修（P2）：直接改 state.settingsSection + renderSettings() 会被
+ * "自动保存在途"守卫挡下 —— 左栏已高亮新分区、右栏还停在旧分区，高亮的
+ * 重试预算（约 480ms）用完就变成"搜了没反应"。
+ */
+function switchSettingsSection(id) {
+  if (!id || state.settingsSection === id) return;
+  flushSettingsSaves();
+  // 同侧栏点击：有"排队的补存"时等它落地再重建（见 07 的 saveQueued 注释）
+  if (typeof settingsSavePending === 'function' && settingsSavePending()) {
+    deferSettingsSwitch(id);
+    return;
+  }
+  applySettingsSection(id);
+}
+
+/** 真正执行分区切换（副作用：重建侧栏 + 整页表单）。 */
+function applySettingsSection(id) {
+  state.settingsSection = id;
+  renderSettingsSidebar();
+  pendingSwitchAnim = true;
+  settingsSwitchBypass = true;
+  try { renderSettings(); } finally { settingsSwitchBypass = false; }
+  if (typeof settingsGuard !== 'undefined' && settingsGuard) settingsGuard.needRerender = false;
+}
+
+/** 在途保存结束、补存已发出后，由 07 调用：兑现被推迟的分区切换。 */
+let deferredSettingsSection = null;
+let deferredSwitchTimer = null;
+function cancelDeferredSwitchTimer() {
+  if (deferredSwitchTimer) { clearTimeout(deferredSwitchTimer); deferredSwitchTimer = null; }
+}
+function deferSettingsSwitch(id) {
+  deferredSettingsSection = id;
+  // 兜底：配置保存的 POST 没有超时，后端若挂死，不能让"切分区"永远没反应。
+  // 2.5 秒后强制切过去（此时旧分区的值仍可能丢，但总比界面死住好；
+  // 正常情况几十毫秒就兑现了，这条永远轮不到）。
+  cancelDeferredSwitchTimer();
+  deferredSwitchTimer = setTimeout(function () {
+    deferredSwitchTimer = null;
+    if (deferredSettingsSection === id) runDeferredSettingsSwitch();
+  }, 2500);
+}
+function runDeferredSettingsSwitch() {
+  cancelDeferredSwitchTimer();
+  const id = deferredSettingsSection;
+  deferredSettingsSection = null;
+  if (!id || state.settingsSection === id) return;
+  // ⚠️ 2026-11-20 复审（P2）：用户已经离开设置页时不要重建隐藏的表单
+  //    （会白跑一次 render + 播 240ms 动画，状态栏/轮询也会被无谓触发）。
+  if (state.tab !== 'settings') return;
+  applySettingsSection(id);
+}
 
 /* R123：切分区的两条新契约 ——
      settingsSwitchBypass：允许这一次 renderSettings 越过"自动保存在途"守卫。
@@ -642,7 +710,7 @@ const SETTINGS_CARD_HELP = {
     title: '前缀缓存',
     body: `<p>每次新会话的第一次请求，都要为「工具清单 + 系统提示」这段固定前缀付全价。</p>
       <p>打开保活后，程序会定期用这段前缀发一次极短请求，让服务商把它留在缓存里，之后新会话的第一次调用就能命中缓存。</p>
-      <p>代价是后台定期联网：单次很便宜但不是零。默认关闭，<b>不确定就别开</b> —— 间隔调错反而会多花钱。</p>`
+      <p>代价是后台定期联网：单次很便宜但不是零。<b>当前默认开启</b>（可在下方随时关闭）；若不需要后台联网，请把开关关掉 —— 间隔调错反而会多花钱。</p>`
   },
   'settings-search': {
     title: '搜索服务',
@@ -912,7 +980,7 @@ function renderModelCostSection(c) {
       请求，让服务商把它留在缓存里，之后新会话的第一次调用即可命中。
     </div>
     <div class="checkbox-row"><input type="checkbox" class="sw" id="cfg-cachewarm" ${c.cacheWarm?.enabled === true ? 'checked' : ''} />
-      <label for="cfg-cachewarm">开启前缀缓存保活（会在后台定期联网，默认关闭）</label></div>
+      <label for="cfg-cachewarm">开启前缀缓存保活（会在后台定期联网，默认开启）</label></div>
     <div id="cachewarm-sub" class="fold-sub${c.cacheWarm?.enabled === true ? '' : ' folded'}"><div class="fold-sub-inner">
       <div class="field" style="margin-top:6px;max-width:280px"><label>保活间隔（分钟）</label>
         <input type="number" id="cfg-cachewarm-interval" min="1" max="1440" value="${Number(c.cacheWarm?.intervalMin) || 10}" />
@@ -1095,7 +1163,7 @@ function renderPersonaSection(c) {
   const PARTICIPATION_LABEL = { low: '安静型', medium: '普通群友', high: '活跃型' };
   const roleText = String(c.persona.roleText || '').trim();
   const rolePreview = roleText
-    ? esc(roleText.length > 96 ? `${roleText.slice(0, 96)}…` : roleText)
+    ? esc(Array.from(roleText).length > 96 ? `${clipChars(roleText, 96)}…` : roleText)
     : '（未设置角色设定，机器人会用内置默认提示词）';
   // 2026-10-16：两个"覆盖全局人设"的隐形层，摘要卡必须显式报出来 ——
   // 否则用户切换全局人设后在这两种场景下看到旧行为，会以为切换坏了：
@@ -1417,6 +1485,12 @@ function openPerChatPersonaModal(chatKey) {
 
   overlay.querySelector('#pcp-cancel').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#pcp-clear').addEventListener('click', async () => {
+    // 2026-11-25 修（P2）：清空独立人设是永久删除整段人设，补 danger 二次确认。
+    if (!await qaConfirm({
+      danger: true,
+      confirmText: '清空独立人设',
+      message: '确定清空这个会话的独立人设？\n\n该会话会回落到全局人设，已填写的角色设定/参与度/额外规矩/系统提示都会删除，不可撤销。'
+    })) return;
     try { await saveToMap(null); } catch { return; }
     closeModelModal(overlay);
     renderSettings();   // 只刷人设区块（按钮上的 ● 标记），不整页重拉 7 个接口
@@ -1427,6 +1501,11 @@ function openPerChatPersonaModal(chatKey) {
     const customRules = overlay.querySelector('#pcp-customrules').value.trim();
     const sysPrompt = overlay.querySelector('#pcp-sysprompt').value.trim();
     if (!roleText && !participation && !customRules && !sysPrompt) {
+      if (!await qaConfirm({
+        danger: true,
+        confirmText: '清空并保存',
+        message: '四个字段都是空的，保存会清除这个会话的独立人设。确定继续？'
+      })) return;
       try { await saveToMap(null); } catch { return; }   // 全空 = 清除独立人设
     } else {
       const entry = {};
@@ -1656,8 +1735,8 @@ function renderDesktopSection(c) {
         <input type="text" id="cfg-bgcolor-hex" value="${esc(c.ui?.bgColor || '')}" placeholder="#0e1013（留空=跟随主题）" style="width:180px" />
       </div>
     </div>
-    <div class="field"><label>底色不透明度：<b id="framealpha-val">${clampInt(c.ui?.frameAlpha, 30, 100, 100)}</b>%</label>
-      <input type="range" id="cfg-framealpha" min="30" max="100" step="1" value="${clampInt(c.ui?.frameAlpha, 30, 100, 100)}" style="width:260px" />
+    <div class="field"><label>底色不透明度：<b id="framealpha-val">${clampInt(c.ui?.frameAlpha, 0, 100, 100)}</b>%</label>
+      <input type="range" id="cfg-framealpha" min="0" max="100" step="1" value="${clampInt(c.ui?.frameAlpha, 0, 100, 100)}" style="width:260px" />
       <div class="hint">调低后窗口底色变半透明：设了背景图就能透出图片。⚠️ 没有背景图时<b>不会</b>透出桌面 —— 主窗口按不透明窗口建（为了避开"透明窗口只显示第一帧就冻结"那条已知问题，见 electron/main.js 的 R46 记录），桌面透不上来。想看到桌面请用下面的「整窗不透明度」。</div>
     </div>
     <div class="field"><label>整窗不透明度：<b id="winopacity-val">${clampInt(c.ui?.winOpacity, 30, 100, 100)}</b>%</label>
@@ -1736,14 +1815,22 @@ function renderDesktopSection(c) {
     <div class="checkbox-row"><input type="checkbox" class="sw" id="cfg-closetray" ${c.server?.closeToTray !== false ? 'checked' : ''} />
       <label for="cfg-closetray">点关闭时最小化到托盘</label></div>
 
-    <!-- P1（2026-11-16）：控制台令牌首次启动自动生成并落盘，空 token 不再全放行。 -->
-    <div class="field" style="margin-top:10px"><label>控制台访问令牌</label>
+    <!-- P1（2026-11-16）：控制台令牌首次启动自动生成并落盘，空 token 不再全放行。
+         2026-11-18：改成普通人看得懂的表述 + 默认打码（避免随手截图把钥匙发出去）。 -->
+    <div class="field" style="margin-top:10px">
+      <label>控制台访问令牌 <span class="hint" style="font-weight:400">（高级，平时不用管）</span></label>
+      <div class="hint" style="margin:-2px 0 8px">这是本机控制台的「钥匙」：只在你用脚本或别的程序调用这个软件时才用得上。没有它，别的程序就没法读你的配置、替你发消息或清数据。</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <input type="text" id="cfg-console-token" readonly value="${esc(c.server?.token || '')}" style="flex:1;min-width:240px;font-family:ui-monospace,Consolas,monospace" />
+        <input type="password" id="cfg-console-token" readonly value="${esc(c.server?.token || '')}" style="flex:1;min-width:240px;font-family:ui-monospace,Consolas,monospace" />
+        <button class="btn btn-small" id="cfg-console-token-show" type="button">显示</button>
         <button class="btn btn-small" id="cfg-console-token-copy" type="button">复制</button>
-        <button class="btn btn-small" id="cfg-console-token-rotate" type="button">重新生成</button>
+        <button class="btn btn-small" id="cfg-console-token-rotate" type="button">换一把</button>
       </div>
-      <div class="hint">本机脚本调用写接口请在请求头带 <code>x-console-token: &lt;令牌&gt;</code>（或 GET 参数 <code>?token=</code>）；浏览器打开控制台用 <code>http://127.0.0.1:&lt;端口&gt;/?token=&lt;令牌&gt;</code>。令牌另存一份在 <code>&lt;数据目录&gt;/console-token</code>；点「重新生成」后旧令牌立即失效。</div>
+      <div class="hint" style="color:#e5534b">⚠️ 别截图、也别发给别人 —— 拿到它的人可以在你这台电脑上操作这个软件。</div>
+      <details style="margin-top:6px">
+        <summary class="hint" style="cursor:pointer">给脚本 / 开发者看：怎么带这把钥匙</summary>
+        <div class="hint">请求头带 <code>x-console-token: &lt;令牌&gt;</code>（GET 也可以用 <code>?token=&lt;令牌&gt;</code>）；用浏览器打开控制台则访问 <code>http://127.0.0.1:&lt;端口&gt;/?token=&lt;令牌&gt;</code>。令牌另存一份在 <code>&lt;数据目录&gt;/console-token</code>。点「换一把」后旧令牌立即失效。</div>
+      </details>
     </div>
 
     <!-- ── 桌面悬浮小窗（2026-10-20）──
@@ -1852,12 +1939,14 @@ function renderOnebotSection(c) {
         <div style="display:flex;gap:8px">
           <input type="password" id="cfg-obtoken" value="${esc(proto.hasAccessToken ? '******' : '')}" placeholder="协议端没设令牌就留空" autocomplete="new-password" style="flex:1" />
           <button class="btn btn-small" id="cfg-obtoken-toggle" type="button">显示</button>
+          <button class="btn btn-small" id="cfg-obtoken-clear" type="button" title="清除已保存的 WS 令牌">清除</button>
         </div>
         <div class="hint" style="margin-top:4px">连接密码，防止别的程序连你的机器人。要和协议端里填的一致。<b>注意：令牌在此修改只会保存，不会立即重连；需到「工具 → 连接」页点「保存并重连」才生效。</b></div></div>
       <div class="field"><label>HTTP 令牌（与 WS 不同时才填）</label>
         <div style="display:flex;gap:8px">
           <input type="password" id="cfg-obhttptoken" value="${esc(proto.hasHttpAccessToken ? '******' : '')}" placeholder="留空 = 与 WS 令牌相同" autocomplete="new-password" style="flex:1" />
           <button class="btn btn-small" id="cfg-obhttptoken-toggle" type="button">显示</button>
+          <button class="btn btn-small" id="cfg-obhttptoken-clear" type="button" title="清除已保存的 HTTP 令牌">清除</button>
         </div>
         <div class="hint" style="margin-top:4px">同上；两个令牌相同就填一样的。<b>注意：令牌在此修改只会保存，不会立即重连；需到「工具 → 连接」页点「保存并重连」才生效。</b></div></div>
     </div>
@@ -2080,7 +2169,7 @@ function openPluginPanel(url, title) {
       <button class="icon-btn" id="ppanel-x" title="关闭" aria-label="关闭">✕</button>
     </div>
     <div class="plugin-panel__body">
-      <iframe class="plugin-panel__frame" src="${esc(src)}" referrerpolicy="no-referrer" title="${esc(title || '插件页面')}"></iframe>
+      <iframe class="plugin-panel__frame" src="${esc(withConsoleToken(src))}" referrerpolicy="no-referrer" title="${esc(title || '插件页面')}"></iframe>
       <div class="plugin-panel__fallback" hidden>
         <div class="plugin-panel__fallback-title">页面没能加载出来</div>
         <div class="plugin-panel__fallback-body">
@@ -2095,6 +2184,14 @@ function openPluginPanel(url, title) {
   // 而下面那层技能设置弹窗还开着，键盘用户得从头 Tab 一遍才能回到原处。
   const prevFocus = document.activeElement;
   document.body.appendChild(layer);
+  // 外部浏览器：iframe 内的相对 API 请求也要带令牌（Electron 由主进程注入，不碰）。
+  const panelFrame = layer.querySelector('.plugin-panel__frame');
+  if (panelFrame) {
+    panelFrame.addEventListener('load', () => patchConsoleIframe(panelFrame));
+    if (panelFrame.contentWindow) {
+      try { patchConsoleIframe(panelFrame); } catch { /* 还没导航完，load 时会再试 */ }
+    }
+  }
 
   let closed = false;
   // 关掉时要把探活定时器一起清掉，否则弹层已移除、回调还在跑（且会往已脱离的节点写）
@@ -2124,7 +2221,10 @@ function openPluginPanel(url, title) {
   // 它靠 `document.querySelector('.plugin-panel-overlay')` 判断上面还压着一层而让路，
   // 于是 Esc 只关这一层（见 openSkillSettings 里的 onEsc）。
   const onEsc = (e) => {
-    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); }
+    if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;   // 页面里的自绘下拉已经收起了，别连查看器一起关
+      e.preventDefault(); e.stopPropagation(); close();
+    }
   };
   document.addEventListener('keydown', onEsc, true);
 
@@ -2241,6 +2341,7 @@ function openHelpModalShell(title) {
   // Esc 挂 document 捕获阶段：焦点一旦 Tab 出弹窗，挂 overlay 上就再也收不到。
   const onEsc = (e) => {
     if (e.key !== 'Escape') return;
+    if (e.defaultPrevented) return;   // 下拉/输入法已消费
     e.preventDefault(); e.stopPropagation(); close();
   };
   document.addEventListener('keydown', onEsc, true);
@@ -2291,7 +2392,7 @@ function renderToolsHelpModal(kind, names = []) {
     const desc = meta?.description || '';
     const icon = meta?.icon || (isSkill ? '🔧' : '◆');
     return `<div class="thm-row">
-        <span class="thm-ico" aria-hidden="true">${icon}</span>
+        <span class="thm-ico" aria-hidden="true">${esc(icon)}</span>
         <div class="thm-main">
           <div class="thm-title">${title ? `${esc(title)}<code>${esc(id)}</code>` : `<code>${esc(id)}</code>`}</div>
           ${desc ? `<div class="thm-desc">${esc(desc)}</div>` : ''}
@@ -2355,7 +2456,33 @@ function openSkillSettings(skillId) {
   // ② Esc 监听挂在 overlay 自身 —— 焦点一旦 Tab 出弹窗就再也按不掉 Esc。
   const prevFocus = document.activeElement;   // 记住打开它的那个按钮
   let closed = false;
-  const close = () => {
+  let closing = false;   // 未保存确认框开着：挡住这期间的重复关闭
+  let saved = false;
+  // ⚠️ 2026-11-20 修（P1，与项目其它编辑型弹窗对齐）：Esc / × / 取消都是
+  //    "显式关闭"，但用户可能已经改了一半（尤其 secret）—— 旧实现无提示直接
+  //    移除，重开一片旧值。这里对比打开时的快照，脏了就确认一次再关。
+  const snapFields = () => Array.prototype.map.call(
+    overlay.querySelectorAll('[data-key]'),
+    (el) => (el.type === 'checkbox' ? (el.checked ? '1' : '0') : String(el.value))
+  ).join('\u0001');
+  const openedSnap = snapFields();
+  const close = async () => {
+    if (closed || closing) return;
+    if (!saved && snapFields() !== openedSnap) {
+      closing = true;
+      let ok = false;
+      try {
+        ok = await qaConfirm({
+          danger: true,
+          title: '放弃未保存的修改？',
+          message: '这个技能的设置里有改动还没保存。\n关闭后这些改动会丢失。',
+          confirmText: '放弃修改',
+          cancelText: '继续编辑'
+        });
+      } catch { ok = false; }
+      closing = false;
+      if (!ok) return;
+    }
     if (closed) return;
     closed = true;
     document.removeEventListener('keydown', onEsc, true);
@@ -2378,9 +2505,12 @@ function openSkillSettings(skillId) {
   //   14-chrome.js:727 的冒泡处理器执行，stopPropagation 后不会连带关掉全屏页。
   const onEsc = (e) => {
     if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;   // 弹窗里的自绘下拉已经消费了这次 Esc
       // 上面还压着一层插件页面弹层时让路：Esc 该先关那一层（它自己的处理器负责），
       // 否则一次 Esc 会连设置弹窗一起关掉 —— 而用户只是想从查看器退回来。
       if (document.querySelector('.plugin-panel-overlay')) return;
+      // 未保存确认框压在上面时同理：让 Esc 只关确认框，不然这里会再弹一个。
+      if (__topModalOverlay() !== overlay) return;
       e.preventDefault(); e.stopPropagation(); close();
     }
   };
@@ -2446,6 +2576,7 @@ function openSkillSettings(skillId) {
       // 而改动会同时影响状态徽章。重绘代价可忽略（每页最多十来张卡片）。
       renderModulePage('skill');
       renderModulePage('plugin');
+      saved = true;   // 已落盘：关窗时不再弹「放弃未保存的修改」
       close();
     } catch (err) {
       qaAlert(`保存失败：${err.message}`);
@@ -2768,7 +2899,15 @@ function setupCardDrag(scope, kind) {
    数据和屏幕上这份是不是同一份。变了才重渲染，没变就不动 DOM。 */
 function moduleStateFingerprint() {
   const list = Array.isArray(state.skills) ? state.skills : [];
-  const parts = list.map((s) => `${s.id}:${s.loaded ? 1 : 0}${s.enabled ? 1 : 0}${s.active ? 1 : 0}${(s.breaker && s.breaker.open) ? 'b' : ''}`);
+  // 2026-11-28 修（审查 P2）：卡片渲染还由 s.callability（"工具被关"徽章）与
+  // s.warnings（"⚠️ 有警告"徽章）驱动 —— 原指纹漏了这两个输入，改了工具开关
+  // / 出了新 lint 警告后进模块页，徽章显示旧值且不自愈。
+  const parts = list.map((s) => {
+    const cal = s.callability || {};
+    const warnCount = Array.isArray(s.warnings) ? s.warnings.length : 0;
+    return `${s.id}:${s.loaded ? 1 : 0}${s.enabled ? 1 : 0}${s.active ? 1 : 0}${(s.breaker && s.breaker.open) ? 'b' : ''}`
+      + `${cal.total ?? ''}/${cal.callables ?? ''}w${warnCount}`;
+  });
   const un = Array.isArray(state.uninstalledSkills) ? state.uninstalledSkills.length : 0;
   return parts.join('|') + '#' + un;
 }
@@ -2808,9 +2947,29 @@ async function loadModulePage(kind, { rescan = false, fresh = false } = {}) {
 
   const hasCache = Array.isArray(state.skills) && state.skills.length > 0;
 
+  // 工具中文名/说明也参与搜索（见 renderModulePage 的 toolTextById）。这个注册表
+  // 平常由设置页慢路径预取；用户直接切到「技能 / 插件」页时可能一次都没拉过 ——
+  // 缺了它搜索仍然可用，只是搜不到“那个发表情的插件”这类工具名。这里补一次。
+  const needTools = rescan || !(Array.isArray(state.toolRegistry) && state.toolRegistry.length);
+  const toolsP = needTools
+    ? api('/api/tools')
+      .then((d) => { state.toolRegistry = Array.isArray(d?.tools) ? d.tools : []; })
+      .catch(() => { /* 拿不到就退回按名称 / id / 说明 / 目录搜，不打断页面 */ })
+    : null;
+
   // ① 缓存命中：同步出页，后台对齐
   if (hasCache && !rescan && !fresh) {
     renderModulePage(kind);
+    if (toolsP) {
+      toolsP.then(() => {
+        if (state.tab !== meta.tab) return;                   // 人已经走了
+        if (!Array.isArray(state.toolRegistry) || !state.toolRegistry.length) return;
+        // 正在搜索时不要重画抢焦点 —— 工具名参与匹配要等下一次输入/重进页面。
+        const ae = document.activeElement;
+        if (ae && ae.classList && ae.classList.contains('mod-search-input')) return;
+        try { renderModulePage(kind); } catch (e) { console.warn('[module] 工具元数据到位后重画失败：', e && e.message); }
+      });
+    }
     // 技能页自己**不再**显示预览（右栏已撤，见 renderModulePage 顶部注释），
     // 但「设置 → 工具与技能」那份要的是最新数据 —— 所以还是刷，只是**不再 await**：
     // 它是纯后台预热，没有任何理由挡住这一帧。（加载慢时它的代价也就跟着消失了）
@@ -2820,6 +2979,10 @@ async function loadModulePage(kind, { rescan = false, fresh = false } = {}) {
       .then(() => {
         if (moduleStateFingerprint() === before) return;      // 数据没变：什么都不做
         if (state.tab !== meta.tab) return;                   // 人已经走了：不必重画
+        // 正在搜索框里打字：别把节点换掉（换掉就丢焦点/光标，输入被打断）。
+        // 新数据下一轮再对齐，不影响正确性。
+        const ae = document.activeElement;
+        if (ae && ae.classList && ae.classList.contains('mod-search-input')) return;
         try { renderModulePage(kind); } catch (e) { console.warn('[module] 后台对齐重渲染失败：', e && e.message); }
       })
       .catch(() => { /* 拿不到就用屏幕上这份，不打断 */ });
@@ -2841,8 +3004,13 @@ async function loadModulePage(kind, { rescan = false, fresh = false } = {}) {
     try { box.innerHTML = renderModuleSkeleton(meta); } catch { /* 骨架画不出来也不影响后续渲染 */ }
   }, 120);
   try {
-    if (rescan) await rescanSkills({ quiet: true });
-    else await loadSkillsStatus();
+    if (rescan) {
+      await rescanSkills({ quiet: true });
+      // 重扫之后才拉工具：新装模块的工具是在 rescan 里注册的，先拉会少名字。
+      if (toolsP) await toolsP;
+    } else {
+      await Promise.all([loadSkillsStatus(), toolsP]);
+    }
   } finally {
     settled = true;
     clearTimeout(skelTimer);
@@ -2871,6 +3039,10 @@ const MODULE_FILTER = { skill: 'all', plugin: 'all' };
    与 MODULE_FILTER（状态）是**两个独立维度**，同时生效（AND）。
    数据来自 /api/skills 每条上的 builtin 字段（后端按 builtin-modules.json 的目录名判定）。 */
 const MODULE_SOURCE = { skill: 'all', plugin: 'all' };
+/* 搜索框（2026-11-29）：装的技能/插件一多，靠状态/来源两排筛选仍然找不到。
+   只放内存态、不落配置；按名称 / id / 说明 / 目录 / 工具 id / 加载错误搜索，
+   多个关键词用空格分隔（AND）。 */
+const MODULE_QUERY = { skill: '', plugin: '' };
 
 /* r95：target / opts 是给「会话设置」页右栏复用的入口 —— 不传时行为与以前逐字相同。
    · target：渲染到哪个容器（默认仍是本页自己的 #skills-page / #plugins-page）。
@@ -2961,6 +3133,11 @@ function renderModulePage(kind, target, opts) {
     + '<circle cx="12" cy="12" r="3.2"/>'
     + '<path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>'
     + '</svg>';
+  // 文件夹图标（2026-11-26）：只在桌面壳有 openModuleDir 桥时出现。
+  // 与齿轮同一套线性风格（fill:none / stroke:currentColor 由 CSS 提供）。
+  const FOLDER_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">'
+    + '<path d="M3 6.75A1.75 1.75 0 0 1 4.75 5h3.9c.46 0 .9.18 1.23.51l1.24 1.24c.33.33.77.51 1.23.51h6.9A1.75 1.75 0 0 1 21 9.01v8.24A1.75 1.75 0 0 1 19.25 19H4.75A1.75 1.75 0 0 1 3 17.25z"/>'
+    + '</svg>';
   // 拖动手柄：两列三点，纯线条点阵（不用 ⠿ 文本字形，各平台字体不一致）
   const GRIP_SVG = '<svg viewBox="0 0 8 16" aria-hidden="true">'
     + '<circle class="dt" cx="2.2" cy="3.5" r="1.05"/>'
@@ -3027,6 +3204,11 @@ function renderModulePage(kind, target, opts) {
     // 图标按钮有自己的点击处理，不会误触旁边的滑块开关。
     const kindLabel = (s.kind || kind) === 'plugin' ? '插件' : '技能';
     const delBtn = `<button class="mcard-del" data-skill-id="${esc(s.id)}" data-skill-name="${esc(s.name)}" data-skill-kind="${esc(s.kind || kind || '')}" title="删除${kindLabel}（从磁盘移除整个文件夹，不可恢复）" aria-label="删除 ${esc(s.name)}">${TRASH_SVG}</button>`;
+    // 文件夹钮（2026-11-26）：直接打开这个模块自己的目录（skills/xxx、plugins/xxx），
+    // 省得先开整个 skills/ 再翻。只有桌面壳有这座桥；浏览器版没有文件管理器，不渲染。
+    const folderBtn = typeof window.qqaDesktop?.openModuleDir === 'function'
+      ? `<button class="mcard-folder" data-skill-id="${esc(s.id)}" data-skill-kind="${esc(s.kind || kind || '')}" data-skill-dir="${esc(s.dir || '')}" title="打开文件夹${s.dir ? `：${esc(s.dir)}` : ''}" aria-label="打开 ${esc(s.name)} 的文件夹">${FOLDER_SVG}</button>`
+      : '';
     // 「信任并重试」按钮（2026-10-07 新增）：仅在**因高危能力被拦**时出现。
     // 准入闸是为了保护用户，但用户自己写的插件常常确实需要 fs；
     // 没有这一键就只剩"手改 data/config.json"或"把闸门关掉"两个坏选择。
@@ -3062,7 +3244,7 @@ function renderModulePage(kind, target, opts) {
           <span class="mcard-state">${stateText}</span>
         </div>
         <div class="mcard-desc">${esc(s.description || '（没有写介绍）')}</div>
-        <div class="mcard-dir">${esc(s.dir || '')}</div>
+        <div class="mcard-dir" title="${esc(s.dir || '')}">${esc(s.dir || '')}</div>
       </div>
       <div class="mcard-acts">
         ${settingsBtn}
@@ -3071,6 +3253,7 @@ function renderModulePage(kind, target, opts) {
           <input type="checkbox" class="sw" data-skill-toggle="${esc(s.id)}" ${s.enabled ? 'checked' : ''} ${!loadedOk ? 'disabled' : ''} />
         </label>
       </div>
+      ${folderBtn}
       ${!loadedOk && s.loadError ? `<span class="mcard-err">${esc(String(s.loadError).slice(0, 120))}</span>` : ''}
       ${brk && loadedOk ? `<span class="mcard-err mcard-err-brk">工具连续失败 ${esc(String(brk.fails))} 次已熔断 —— 点「自动适配」让模型修</span>` : ''}
       ${calAllBlocked ? `<span class="mcard-err mcard-err-brk">它的 ${esc(String(cal.total))} 个工具当前全被拦在模型列表外：${esc((cal.blocked[0] || {}).reason || '原因未知')}（去 设置 → 工具与技能 开启）</span>` : ''}
@@ -3101,8 +3284,37 @@ function renderModulePage(kind, target, opts) {
   // 列出来的卡片对不上 —— 反馈的"数字显示逻辑有点问题"就是这里。
   const filter = MODULE_FILTER[kind] || 'all';
   const srcFilter = MODULE_SOURCE[kind] || 'all';
-  const bySrc = items.filter((s) => matchSrc(s, srcFilter));
-  const byState = items.filter((s) => matchState(s, filter));
+  // 显示用**原始值**、匹配用 trim 后的 token：
+  // 旧写法把 trim 后的值回填进输入框，用户停顿时尾随空格会被吃掉 ——
+  // 想输入「表情 禁用」会在暂停后变成「表情禁用」，多关键词搜索直接失效。
+  const rawQuery = String(MODULE_QUERY[kind] || '');
+  const query = rawQuery.trim();
+  const qTokens = rawQuery.toLowerCase().split(/\s+/).filter(Boolean);
+  // /api/tools 里的工具中文名/说明也纳入搜索：用户常常只记得“那个发表情的插件叫什么”。
+  // skillId 缺失时退回工具 id 的 `模块__工具` 前缀（旧版后端 / 缓存里的旧载荷也能用）。
+  const toolTextById = (() => {
+    const map = new Map();
+    const registry = Array.isArray(state.toolRegistry) ? state.toolRegistry : [];
+    for (const t of registry) {
+      const id = String(t?.skillId || String(t?.id || '').split('__')[0] || '');
+      if (!id) continue;
+      map.set(id, `${map.get(id) || ''} ${t.name || ''} ${t.description || ''}`);
+    }
+    return map;
+  })();
+  const matchQuery = (s) => {
+    if (!qTokens.length) return true;
+    const hay = [
+      s.id, s.name, s.description, s.dir, s.version, s.category,
+      s.builtin ? '内置' : '第三方', s.loadError, s.reason,
+      toolTextById.get(String(s.id || '')) || '',
+      ...(Array.isArray(s.toolIds) ? s.toolIds : [])
+    ].map((x) => String(x ?? '').toLowerCase()).join(' ');
+    return qTokens.every((t) => hay.includes(t));
+  };
+  const byQuery = items.filter(matchQuery);
+  const bySrc = byQuery.filter((s) => matchSrc(s, srcFilter));
+  const byState = byQuery.filter((s) => matchState(s, filter));
   const filterTabs = [
     { id: 'all', label: '全部', n: bySrc.length },
     { id: 'on', label: '生效', n: bySrc.filter((s) => stateOf(s) === 'on').length },
@@ -3124,14 +3336,26 @@ function renderModulePage(kind, target, opts) {
     { id: 'third', label: '第三方', n: byState.length - builtinCount }
   ];
   // 列表口径与计数用同一份谓词（来源先过、再过状态），保证"数字 = 卡片数"恒成立。
-  const shown = orderedFinal.filter((s) => matchSrc(s, srcFilter) && matchState(s, filter));
+  const shown = orderedFinal.filter((s) => matchQuery(s) && matchSrc(s, srcFilter) && matchState(s, filter));
   // 两组筛选条：状态一行、来源一行。挤在一行放不下（状态 4 档 + 来源 3 档），
   // 而且混在一起会让人以为"内置"也是一种状态 —— 分成两行、来源那行加个小标签。
-  const filterBar = `<div class="mod-filters" style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px">`
+  const searchHtml = `<div class="mod-search mod-search-inline">
+    <span class="mod-search-box">
+      <svg class="mod-search-ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.6-3.6"/></svg>
+      <input type="search" class="mod-search-input" value="${esc(rawQuery)}"
+        placeholder="搜索${kind === 'skill' ? '技能' : '插件'}：名称 / id / 说明 / 目录 / 工具"
+        aria-label="搜索${kind === 'skill' ? '技能' : '插件'}" autocomplete="off" spellcheck="false" />
+    </span>
+    ${query ? `<button type="button" class="btn btn-small" data-mod-search-clear="${esc(kind)}">清空</button>` : ''}
+    <span class="mod-search-count">${query ? `匹配 ${byQuery.length} / ${items.length}` : ''}</span>
+  </div>`;
+  // 搜索框放在状态筛选同一行的右侧：不额外占一整行，窄屏时自动换行。
+  const filterBar = `<div class="mod-filters" style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 8px;align-items:center">`
     + filterTabs.map((f) => `<button type="button" class="btn btn-small" data-mod-filter="${f.id}"`
       // 选中态用主题强调色（与「会话设置 → 扩展」的子页签同一套写法，避免新增一次性 CSS）
       + (f.id === filter ? ' style="background:var(--accent);color:#fff;border-color:var(--accent)"' : '')
       + `>${f.label} ${f.n}</button>`).join('')
+    + searchHtml
     + '</div>'
     + (hasBuiltinInfo
       ? `<div class="mod-filters" style="display:flex;gap:8px;flex-wrap:wrap;margin:0 0 12px;align-items:center">`
@@ -3143,7 +3367,7 @@ function renderModulePage(kind, target, opts) {
       : '');
   const grid = `
     <div class="module-grid">
-      ${shown.map(card).join('') || '<div class="empty-hint" style="grid-column:1/-1">这一档里没有条目。</div>'}
+      ${shown.map(card).join('') || `<div class="empty-hint" style="grid-column:1/-1">${query ? '没有匹配的条目，换个关键词试试。' : '这一档里没有条目。'}</div>`}
     </div>`;
 
   // 安装路径常驻一行（2026-10-27）：这句话原本在页头说明条里、后来被我一起收进了「?」弹窗，
@@ -3302,6 +3526,24 @@ function bindModulePageEvents(kind, scopeEl, opts) {
     }
   });
 
+  // 卡片上的文件夹钮：直接打开这个模块自己的目录（2026-11-26）。
+  // 与上面工具栏那颗共用 openModuleDir 桥，多传一个相对路径；路径校验在主进程。
+  scope.querySelectorAll('.mcard-folder').forEach((btn) => {
+    btn.addEventListener('click', async (e) => {
+      e.stopPropagation();   // 卡片左缘可拖拽，按钮上的点击不要冒泡成拖卡
+      const bridge = window.qqaDesktop?.openModuleDir;
+      if (typeof bridge !== 'function') return;
+      try {
+        const r = await bridge(btn.dataset.skillKind === 'plugin' ? 'plugin' : 'skill', btn.dataset.skillDir || '');
+        if (r && r.ok === false) {
+          qaAlert(`没能打开${r.dir ? ` ${r.dir}` : '文件夹'}${r.reason ? `：${r.reason}` : ''}`);
+        }
+      } catch (err) {
+        qaAlert(`打开文件夹失败：${err?.message || err}`);
+      }
+    });
+  });
+
   // 残留配置清理（只在技能页渲染，按钮也只在这一页出现）
   q('#skills-cleanup-btn')?.addEventListener('click', async () => {
     const btn = q('#skills-cleanup-btn');
@@ -3339,9 +3581,72 @@ function bindModulePageEvents(kind, scopeEl, opts) {
     if (back) back.click();
     setTimeout(() => { try { if (typeof switchTab === 'function') switchTab(tab); } catch (e) { /* 忽略 */ } }, 0);
   });
+  // 搜索框（2026-11-29）：防抖后重渲染，并把焦点/光标还给新输入框。
+  // 不每敲一个字就重排整页，也不让用户输入到一半焦点掉到 body。
+  const searchEl = q('.mod-search-input');
+  // 去抖定时器提到外层：点筛选 / 清空时先把在途输入落进 MODULE_QUERY，
+  // 否则「输入后 180ms 内点筛选」会触发两次重画，第二次还会把焦点抢回搜索框。
+  let searchTimer = null;
+  const flushSearchInput = () => {
+    if (!searchTimer || !searchEl) return;
+    clearTimeout(searchTimer);
+    searchTimer = null;
+    MODULE_QUERY[kind] = searchEl.value;
+  };
+  if (searchEl) {
+    // 中文输入法：composition 期间不能重画输入框 —— 节点一换，候选词和已输入的
+    // 内容都会丢。compositionend 后再按正常去抖提交（值此时已是最终文本）。
+    let composing = false;
+    const scheduleSearch = () => {
+      if (searchTimer) clearTimeout(searchTimer);
+      searchTimer = setTimeout(commitSearch, 180);
+    };
+    const commitSearch = () => {
+      searchTimer = null;
+      const value = searchEl.value;
+      MODULE_QUERY[kind] = value;
+      let caret = value.length;
+      try { caret = searchEl.selectionStart; } catch { /* 取不到就放末尾 */ }
+      rerender();
+      const next = q('.mod-search-input');
+      if (next) {
+        try { next.focus({ preventScroll: true }); } catch { try { next.focus(); } catch { /* ignore */ } }
+        try { next.setSelectionRange(caret, caret); } catch { /* type=search 某些环境不支持 */ }
+      }
+    };
+    searchEl.addEventListener('compositionstart', () => {
+      composing = true;
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    });
+    searchEl.addEventListener('compositionend', () => {
+      composing = false;
+      scheduleSearch();
+    });
+    searchEl.addEventListener('input', (e) => {
+      if (composing || e.isComposing) return;
+      scheduleSearch();
+    });
+    searchEl.addEventListener('keydown', (e) => {
+      if (composing) return;                 // Esc 先交给输入法取消候选
+      if (e.key !== 'Escape' || !searchEl.value) return;
+      e.preventDefault();
+      searchEl.value = '';
+      MODULE_QUERY[kind] = '';
+      if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+      commitSearch();
+    });
+  }
+  q(`[data-mod-search-clear="${kind}"]`)?.addEventListener('click', () => {
+    if (searchTimer) { clearTimeout(searchTimer); searchTimer = null; }
+    MODULE_QUERY[kind] = '';
+    rerender();
+    const next = q('.mod-search-input');
+    try { next?.focus?.({ preventScroll: true }); } catch { /* ignore */ }
+  });
   // 状态筛选（r94）：只切内存里的筛选态后重渲染本页，不重新拉数据、不发请求。
   scope.querySelectorAll('[data-mod-filter]').forEach((b) => {
     b.addEventListener('click', () => {
+      flushSearchInput();
       MODULE_FILTER[kind] = b.dataset.modFilter;
       rerender();
     });
@@ -3349,6 +3654,7 @@ function bindModulePageEvents(kind, scopeEl, opts) {
   // 来源筛选（内置 / 第三方）—— 与状态筛选独立，各自记各自的选中档
   scope.querySelectorAll('[data-mod-src]').forEach((b) => {
     b.addEventListener('click', () => {
+      flushSearchInput();
       MODULE_SOURCE[kind] = b.dataset.modSrc;
       rerender();
     });
@@ -3546,6 +3852,9 @@ function bindModulePageEvents(kind, scopeEl, opts) {
       await loadSkillsStatus();
       rerender();
     } catch (err) {
+      // 2026-11-25 修（P2）：失败要把勾选态拨回去，否则界面显示"已启用"、
+      //   实际后端没改，直到下次整页重渲染才自己弹回。
+      try { busyEl.checked = !next; } catch { /* ignore */ }
       qaAlert(`切换失败：${err.message}`);
     } finally {
       // 成功路径 rerender 会换掉 DOM，这里复位的是旧节点（无害）；
@@ -3619,7 +3928,8 @@ function buildToolCategoryHTML(cat) {
     const disabledByDep = (t.requiresVision && c.api?.vision === false) || (t.requiresSearch && c.webSearch?.enabled === false);
     // 功能名字 + 一句话概括
     const funcName = t.id.split(':').pop(); // 去掉插件前缀
-    const summary = t.description.split('。')[0] + '。'; // 第一句话
+    const desc = String(t.description || '').trim();
+    const summary = desc ? desc.split('。')[0] + '。' : '（无描述）'; // 第一句话
     // send_to 的开关就是「跨会话发送」本身（tools.crossChatSend）：
     // 开关收编进消息发送分类，用户在工具卡上直接控制，不再单独设全局勾选框。
     const isSendTo = t.id === 'send_to';
@@ -3640,7 +3950,7 @@ function buildToolCategoryHTML(cat) {
                 <input type="checkbox" class="tool-checkbox sw" data-tool-id="${t.id}" ${isSendTo ? 'data-cross-chat="1"' : ''} ${checked ? 'checked' : ''} ${(!catEnabled || (disabledByDep && !isSendTo)) ? 'disabled' : ''} />
               </label>
             </span>
-            <span class="tool-icon">${t.icon}</span>
+            <span class="tool-icon">${esc(t.icon)}</span>
             <div class="tool-title">
               <div class="tool-name">${esc(funcName)}</div>
               <div class="tool-summary">${esc(summary)}</div>
@@ -3657,15 +3967,15 @@ function buildToolCategoryHTML(cat) {
   }).join('') : '';
 
   return `
-      <div class="tool-category ${isExpanded ? 'expanded' : 'collapsed'}" data-category="${cat}">
-        <div class="tool-category-header" data-category="${cat}">
+      <div class="tool-category ${isExpanded ? 'expanded' : 'collapsed'}" data-category="${esc(cat)}">
+        <div class="tool-category-header" data-category="${esc(cat)}">
           <span class="tool-category-arrow">${isExpanded ? '▼' : '▶'}</span>
           <!-- R76：不要在这里写 inline onclick —— CSP script-src 'self' 会把它拦下
                （日志里 4 条 Refused to execute inline event handler 就是它），
                且 07-settings-events.js 的委托监听已做了同样的阻止冒泡。 -->
           <label class="tool-category-toggle">
-            <input type="checkbox" class="category-checkbox sw" data-category="${cat}" ${catEnabled ? 'checked' : ''} />
-            <span class="tool-category-name">${TOOL_CATEGORY_NAMES[cat] || cat}</span>
+            <input type="checkbox" class="category-checkbox sw" data-category="${esc(cat)}" ${catEnabled ? 'checked' : ''} />
+            <span class="tool-category-name">${esc(TOOL_CATEGORY_NAMES[cat] || cat)}</span>
             <span class="tool-category-count">${catTools.length} 个工具</span>
           </label>
         </div>
@@ -3778,8 +4088,13 @@ function renderPromptPreviewText() {
  * 自动保存有 600ms 防抖 —— 直接刷看到的是旧状态。所以本函数可带 overrides
  * （与配置同结构的临时补丁）：请求发给 /api/prompt-preview，后端先深合并补丁
  * 再组装（不落盘），预览即刻反映刚点的开关，不用等自动保存落地。
+ *
+ * 2026-11-23 修（P2）：快速连点工具开关会并发多个预览请求，慢的旧响应回来后
+ * 会覆盖新状态（页面显示的还是上一次开关组合）。给每次请求编号，只认最新一代。
  */
+let promptPreviewSeq = 0;
 async function refreshPromptPreview(overrides = null) {
+  const seq = ++promptPreviewSeq;
   try {
     // 空对象不附 body（GET 语义）——没有补丁就按后端活配置组装
     const hasOverrides = overrides && Object.keys(overrides).length > 0;
@@ -3787,10 +4102,13 @@ async function refreshPromptPreview(overrides = null) {
       method: 'POST',
       body: JSON.stringify(overrides)
     } : {});
+    if (seq !== promptPreviewSeq) return;   // 已有更新的请求，丢弃旧结果
     state.promptPreview = d;
   } catch {
+    if (seq !== promptPreviewSeq) return;
     state.promptPreview = null;
   }
+  if (seq !== promptPreviewSeq) return;
   // 两处预览 DOM（设置-工具页 / 技能页右侧）都原地换文本，不整页重渲染
   $$('.prompt-preview-content').forEach((pre) => {
     pre.textContent = renderPromptPreviewText();

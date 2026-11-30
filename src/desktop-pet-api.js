@@ -44,6 +44,12 @@ export async function handleDesktopPetRequest({ req, res, url, readBody, json, d
     else if (pathname === '/api/desktop-pet/compat-mode') {
       if (typeof desktopHost?.enableCompatMode !== 'function') throw new Error('当前桌面程序不支持自动切换兼容模式');
       out = await desktopHost.enableCompatMode();
+    }
+    // 2026-11-23：渲染进程二次崩溃后 host 已关闭，本会话内原来的唯一出路是重启。
+    // 这个接口用最近一次启动参数重建桌宠窗口（含 IPC/定时器）。
+    else if (pathname === '/api/desktop-pet/reopen') {
+      if (typeof desktopHost?.reopen !== 'function') throw new Error('当前桌面程序不支持重新打开桌宠');
+      out = await desktopHost.reopen();
     } else { json(res, 404, { ok: false, error: '桌宠接口不存在' }); return true; }
     json(res, 200, out);
   } catch (error) {

@@ -4,16 +4,17 @@ import http from 'node:http';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getConfig, updateConfig, getConsoleToken, rotateConsoleToken, ROOT, DATA_DIR, isChatAllowed, setConfigProvider } from './config.js';
+import { getConfig, updateConfig, getConsoleToken, rotateConsoleToken, getConfigWriteBlock, getLastConfigPersist, ROOT, DATA_DIR, isChatAllowed, setConfigProvider, asIdArray } from './config.js';
+import { withinWindow } from './elapsed.js';
 // 版本迁移：处理跨版本升级后残留的旧插件目录/配置引用（详见该文件头部注释）。
 // 必须在 reloadSkills 之前跑 —— 插件扫描读的就是 config.trustedPlugins。
 import { runUpgrades } from './upgrade.js';
 // QQ 版本 vs 协议端声明的只读核对（r132）：面向大众分发后用户 QQ 版本各异，
 // 版本错开时登录被拒/接口异常且排查方向极易跑偏 —— 状态接口和启动日志里必须能看见。
-import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes, fetchForwardNodes, pickQuoteMid } from './onebot.js';
+import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNodes, fetchForwardNodes, pickQuoteMid, cqStringToSegments } from './onebot.js';
 // 协议端配置探测（2026-10-24）：令牌是 SnowLuma 按账号随机生成的，让新用户
 // 从 WebUI 手抄两串 43 位字符串是首次配置最容易失败的一步 —— 这里直接读它的
 // 配置文件把端点与令牌填好。只读，且令牌不出进程（对外的 publicView 会删掉）。
@@ -124,12 +125,52 @@ function localVersion() {
  *    用户收不到任何更新提示。按 max(len) 走：两侧都是三段时行为与原来完全一致，
  *    四段版本也不会再漏判。
  */
-function compareSemver(a, b) {
-  const pa = String(a).split('.').map((x) => parseInt(x, 10) || 0);
-  const pb = String(b).split('.').map((x) => parseInt(x, 10) || 0);
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    if ((pa[i] || 0) > (pb[i] || 0)) return 1;
-    if ((pa[i] || 0) < (pb[i] || 0)) return -1;
+/**
+ * 版本号比较（2026-11-27 BUGHUNT-U2 BUG-2）。
+ * 旧实现直接 split('.') 后 parseInt，会把预发布后缀 `-beta.1` 里的 `1`
+ * 当成第 5 个版本段 —— `0.4.9.6` 被判成比 `0.4.9.6-beta.1` 更旧，
+ * beta 用户永远升不到 stable，stable 反被提示装 RC。
+ * 现在按 SemVer 语义：先比主版本号（忽略 +build 元信息），预发布版**低于**
+ * 对应正式版；两个预发布版按点分标识逐段比较（数字段按数值，字母段按字典序）。
+ */
+export function compareSemver(a, b) {
+  const parse = (v) => {
+    const s = String(v ?? '').trim().replace(/^v/i, '');
+    const [coreWithPre, build] = s.split('+');
+    const [core, pre] = coreWithPre.split('-');
+    const nums = String(core || '').split('.').map((x) => parseInt(x, 10) || 0);
+    const preParts = pre == null || pre === ''
+      ? null
+      : String(pre).split('.').map((x) => (/^\d+$/.test(x) ? { n: Number(x), s: x } : { n: null, s: x }));
+    return { nums, preParts, build };
+  };
+  const pa = parse(a), pb = parse(b);
+  const len = Math.max(pa.nums.length, pb.nums.length);
+  for (let i = 0; i < len; i++) {
+    const x = pa.nums[i] || 0, y = pb.nums[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  // 主版本号相同：无预发布 > 有预发布；都有则逐段比
+  if (!pa.preParts && !pb.preParts) return 0;
+  if (!pa.preParts) return 1;
+  if (!pb.preParts) return -1;
+  const plen = Math.max(pa.preParts.length, pb.preParts.length);
+  for (let i = 0; i < plen; i++) {
+    const x = pa.preParts[i], y = pb.preParts[i];
+    // SemVer：预发布段更短的那个**更低**（1.0.0-beta < 1.0.0-beta.2）。
+    // 2026-11-28 修（P2）：旧实现反了，导致 beta 被判断成比 beta.2 新，
+    // 自更新会把更旧的预发布版当“有更新”装上去（降级）。
+    if (!x) return -1;
+    if (!y) return 1;
+    if (x.n !== null && y.n !== null) {
+      if (x.n > y.n) return 1;
+      if (x.n < y.n) return -1;
+    } else {
+      const c = String(x.s).localeCompare(String(y.s));
+      if (c > 0) return 1;
+      if (c < 0) return -1;
+    }
   }
   return 0;
 }
@@ -138,6 +179,26 @@ function compareSemver(a, b) {
    用于识别"调用方传入的 log 是不是上一次 createApp 留下的 appLog"，
    防止监听器链式递归（见 createApp 内的递归护栏注释）。 */
 const appLogFns = new WeakSet();
+
+/**
+ * 合并转发展开后与**外层正文**合并。
+ *
+ * ⚠️ 2026-11-23 修（P2）：旧实现是 `text = ex.text` —— 一条"看这个 + 合并转发"
+ *   或"@机器人 + 合并转发"的消息，外层那句"看这个/@机器人"会被展开内容整体覆盖，
+ *   模型只看到转发里别人的聊天记录，不知道用户想让它干什么。
+ * 只有"整条消息就是一条转发"（正文恰好是占位符）时才直接替换。
+ */
+export function mergeForwardText(outer, expanded) {
+  const text = String(outer ?? '').trim();
+  if (!text) return expanded;
+  if (/^\[合并转发聊天记录\]$/.test(text)) return expanded;
+  // 2026-11-25 静态全量扫描修复：替换值 expanded 来自用户转发的聊天内容，
+  // 若含 $& / $' / $` / $$ 会被 String.replace 当成替换模式展开，污染送入 LLM
+  // 的正文（实测"借款 $& 已还"变成"借款 [合并转发聊天记录] 已还"）。
+  // 同类 bug 已在 skills/schedule/index.js 修过，这里漏修。改函数式替换。
+  if (text.includes('[合并转发聊天记录]')) return text.replace('[合并转发聊天记录]', () => expanded);
+  return `${text}\n${expanded}`;
+}
 
 export function createApp({ log = console.log, desktopPetHost = null, components = {}, composition = null, lifecycle: injectedLifecycle = null } = {}) {
   // 启动组合生命周期（0.4.9.3）：覆盖层组件可以登记清理函数，stop() 时逆序执行。
@@ -222,7 +283,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       let fn = null;
       try { fn = skillManager.getCapabilityProviders(cap, {})[0]?.fn || null; } catch { fn = null; }
       if (!fn) return { ok: false, available: false, error: '「开发工单」插件未启用（顶部「插件」页 → dev-orders）' };
-      try { return { available: true, ...fn(args) }; }
+      try {
+        const out = fn(args);
+        // BUGHUNT-V3 BUG-5：{...Promise} 得不到任何自有属性，会静默返回
+        // {available:true} 丢掉全部业务字段。dev.* 能力是同步契约，拒绝 thenable。
+        if (out && typeof out.then === 'function') {
+          return { ok: false, available: true, error: '开发工单能力必须同步返回，不能用 async' };
+        }
+        return { available: true, ...out };
+      }
       catch (error) { return { ok: false, available: true, error: String(error?.message || error) }; }
     };
     return {
@@ -285,8 +354,10 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   logger.mirrorConsole = false;
   // 后续内部调用统一指向 appLog（关键事件落盘 + 走调用方 log）
   log = appLog;
-  // 启动时清理过期日志文件
+  // 启动时清理过期日志文件；此后每小时自动清一次 —— 只启动清一次对连跑数周的
+  // 实例无效（256MB 截断保护和 KEEP_DAYS 都会失效）。
   logger.prune();
+  logger.startAutoPrune();
 
   // ── 进程单实例锁（防止桌面端 + headless 双开导致重复回复群消息）──
   // 与 Electron 的 requestSingleInstanceLock 互补：那只管 Electron 进程之间，
@@ -314,7 +385,13 @@ export function createApp({ log = console.log, desktopPetHost = null, components
    * "端口写坏了"只应该等于"没开"，绝不该等于"功能全废"。
    */
   let pluginWatcher = null;        // 开发模式热重载 watcher（stop() 时要 close，否则句柄泄漏）
+  // 2026-11-24 修（P3）：boot 期 reloadSkills 可超过 start() 的 5s 宽限在后台
+  //   继续，若 stop() 恰好此时发生，reloadSkills 走到建 watcher 那步会新建
+  //   一个没人 close 的 fs.watch（退出后仍触发重载）。用代次号拦住。
+  let skillsGen = 0;
   let obPortPollTimer = null;      // OneBot WS 端口就绪轮询（stop() 时要 clear，start() 里赋值）
+  let obStopping = false;          // 2026-11-19（第十二轮 P3）：stop() 期间阻止在途轮询复活 WS 连接
+  let unsubscribeAuthError = null; // 2026-11-19（第十二轮 P3）：onAuthError 订阅，stop() 时退订
   let diskPatrolTimer = null;      // 数据盘空间巡检（stop() 时要 clear，start() 里赋值）
   // 事件出口（0.4.9.3）：core.events 可以接管，但**第三个参数是原实现 next**。
   //   · 想旁路观察（记日志/镜像/统计）：调 next(type, payload) 再返回
@@ -329,11 +406,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 说明：这里曾经先走一个进程内事件总线（createEventBus），但全项目**没有任何订阅者**，
     // 属于纯空转；更糟的是它给人"存在进程内订阅者"的错觉。真正的消费者只有 SSE。
     let line = null;
-    if (type === 'session-update' && payload?.sessionId) {
+    // 生产者（orchestrator）历史上一直传字符串 session.id；旧实现只认
+    // payload.sessionId，于是每个 session-update 都退化成 `data: "sess_x"`，
+    // 前端读 data.sessionId 得到 undefined 直接丢弃 —— 运行中详情全部不刷新。
+    const sid = typeof payload === 'string' ? payload : payload?.sessionId;
+    if (type === 'session-update' && sid) {
       try {
         // peek：只序列化、不修改，不需要 get() 那份全量 structuredClone
         // （运行中的会话每次更新都广播，克隆大会话会拖慢事件投递）
-        const s = sessions?.peek(payload.sessionId);
+        const s = sessions?.peek(sid);
         if (s) {
           line = `event: ${type}\ndata: ${JSON.stringify({
             sessionId: s.id,
@@ -365,6 +446,17 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       // 同步异常 + 已经不可写的连接都要清理，否则集合只增不减、每次都白写
       if (res.writableEnded || res.destroyed) { sseClients.delete(res); continue; }
       try {
+        // 2026-11-26 终审（P3）：慢消费者防护。`res.write()` 返回 false 表示缓冲已满，
+        //   旧实现完全忽略返回值 —— 32 条连接的上限只限**连接数**，不限单连接积压。
+        //   一个卡住不读的客户端（渲染进程停在断点、标签页被挂起、调试器暂停）会让
+        //   Node 在用户态无界缓存事件，进程内存随事件量线性增长，且不会自愈。
+        //   这里对积压超过 8MB 的连接直接断开：前端 SSE 重连后会重新拉一次全量状态，
+        //   丢中间事件不会造成状态错乱（断线重连本来就是这个协议的设计前提）。
+        if (res.writableLength > 8 * 1024 * 1024) {
+          sseClients.delete(res);
+          try { res.destroy(); } catch { /* ignore */ }
+          continue;
+        }
         res.write(line);
       } catch {
         sseClients.delete(res);
@@ -406,11 +498,76 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     } catch { /* ignore */ }
     return 3001;
   }
+  // 同一会话的入站事件串行化（2026-11-18 修，P2）：
+  //   segmentsToText 会 await OneBot 拉引用 / 语音 / 合并转发（最长 4~15 秒），
+  //   期间后到的普通文本可能先 appendIncoming → 历史顺序颠倒（recent() 与
+  //   slice(-300) 都按插入序，不按 ts 排序）。
+  const ingestQueues = new Map();
+
+  // 2026-11-27 BUGHUNT-T2 BUG-1：入站事件按 message_id 去重。
+  // OneBot 协议端断线重连后补发未确认事件（at-least-once 投递），同一 mid 会
+  // 被送两次 —— 此前会重复入库、重复触发 onMessage 插件钩子、撤回只命中第一条。
+  // 有容量上限 + 时间窗，避免长驻进程无界增长（资源方向刚审过这一项）。
+  const SEEN_MID_WINDOW_MS = 5 * 60 * 1000;   // 5 分钟覆盖重连补发窗口
+  const SEEN_MID_MAX = 4096;
+  const seenMessageIds = new Map();            // mid -> 首次见到时刻
+  function inboundKeyOf(event) {
+    if (!event || event.post_type !== 'message' || event.message_id == null) return '';
+    // 2026-11-28 修（P1）：message_id 只在一个会话内唯一，跨群/跨私聊会撞号。
+    //   旧实现只用 mid 做键，群 A 的 #1234 会让群 B 同号消息在 5 分钟内被当成重复丢弃。
+    //   与 store/image-cache 的键口径一致：chatKey + mid。
+    const chat = event.group_id != null
+      ? `group:${event.group_id}`
+      : `private:${event.user_id ?? event.sender?.user_id ?? ''}`;
+    return `${chat}:${event.message_id}`;
+  }
+  function isDuplicateInbound(event) {
+    const key = inboundKeyOf(event);
+    if (!key) return false;
+    const now = Date.now();
+    const at = seenMessageIds.get(key);
+    // 淘汰过期项（只在需要时扫描，避免每次都遍历）
+    if (seenMessageIds.size >= SEEN_MID_MAX) {
+      for (const [k, t] of seenMessageIds) {
+        if (now - t > SEEN_MID_WINDOW_MS) seenMessageIds.delete(k);
+      }
+      // 仍满（极端流量）→ 丢最老的一条，保证有界
+      while (seenMessageIds.size >= SEEN_MID_MAX) {
+        const oldest = seenMessageIds.keys().next().value;
+        if (oldest === undefined) break;
+        seenMessageIds.delete(oldest);
+      }
+    }
+    if (at !== undefined && now - at <= SEEN_MID_WINDOW_MS) return true;
+    seenMessageIds.set(key, now);
+    return false;
+  }
+  // 入库失败时撤销"已见过"标记：否则协议端重发这条消息会被 5 分钟窗口直接吞掉。
+  function forgetInbound(event) {
+    const key = inboundKeyOf(event);
+    if (key) seenMessageIds.delete(key);
+  }
+
+  function ingestQueueKey(event) {
+    if (!event || typeof event !== 'object') return 'misc';
+    if (event.group_id != null) return `group:${event.group_id}`;
+    if (event.user_id != null) return `private:${event.user_id}`;
+    return 'misc';
+  }
   const onebot = factories['transport']({
     cfg,
     log,
     lifecycle,
-    onEvent: (event) => handleOneBotEvent(event).catch((error) => log('[ingest] 处理事件出错:', error?.message ?? error)),
+    onEvent: (event) => {
+      const qk = ingestQueueKey(event);
+      const prev = ingestQueues.get(qk) || Promise.resolve();
+      const next = prev
+        .then(() => handleOneBotEvent(event))
+        .catch((error) => log('[ingest] 处理事件出错:', error?.message ?? error));
+      ingestQueues.set(qk, next);
+      next.finally(() => { if (ingestQueues.get(qk) === next) ingestQueues.delete(qk); });
+      return next;
+    },
   });
   setOnebotClient(onebot);
   const sender = factories['core.send']({ cfg, log, onebot, store, components, lifecycle });
@@ -577,9 +734,37 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     return null;
   }
 
-  async function resolveReply(messageId) {
+  /**
+   * 被引用的消息是否明显不属于当前会话。
+   * 2026-11-28 修（P2）：message_id 跨群会撞号，resolveReply 之前直接 getMsg 就
+   * 把正文/发言人拼进当前会话的引用块 —— 群 A 里可能引用到群 B 的内容。
+   * 只在协议端给出了归属字段、且明确对不上时才拒绝（字段缺失时保持旧行为，
+   * 避免把某些协议端的正常引用误杀）。
+   */
+  function quoteOwnershipMismatch(msg, kind, id) {
+    if (!msg || typeof msg !== 'object') return false;
+    const gid = msg.group_id ?? msg.groupId;
+    // 0 视为“没有群”：部分协议端给私聊消息也带 group_id: 0。
+    const gidNum = Number(gid);
+    const hasGroup = gid !== undefined && gid !== null && gid !== ''
+      && (Number.isFinite(gidNum) ? gidNum > 0 : true);
+    if (kind === 'group') {
+      if (!hasGroup) return false;
+      return String(gid) !== String(id);
+    }
+    if (kind === 'private') {
+      if (hasGroup) return true;
+      const uid = msg.user_id ?? msg.sender?.user_id ?? msg.sender?.uin;
+      if (uid === undefined || uid === null || uid === '') return false;
+      return String(uid) !== String(id);
+    }
+    return false;
+  }
+
+  async function resolveReply(messageId, kind = '', id = '') {
     try {
       const msg = await onebot.getMsg(messageId);
+      if (quoteOwnershipMismatch(msg, kind, id)) return null;
       const senderName = msg?.sender?.card || msg?.sender?.nickname || '';
       let text = '';
       let quoteCap = 120;
@@ -605,7 +790,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
             // 引用块是拼在一行里的（`[引用 名字(QQ:x)：正文]`），换行会把整条消息的行结构拆散，
             // 所以展开出来的多条节点压成一行，用「 / 」隔开。
             if (ex?.text) {
-              text = ex.text.replace(/\s*\n\s*/g, ' / ');
+              text = mergeForwardText(text, ex.text).replace(/\s*\n\s*/g, ' / ');
               quoteCap = 300;
               // 08:05 又踩一次：内容截到 300 字以后，模型看到「共 6 条」还想看全，
               // 但它手上只有**引用者**那条的 #数字，拿去展开必然"不是合并转发"。
@@ -634,7 +819,14 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const cfgNow = getConfig();
     if (!allowed(kind, id, cfgNow)) return; // 白名单外的聊天完全不记录
 
-    const segments = Array.isArray(event.message) ? event.message : null;
+    // 2026-11-28 修（P2）：message_format=string 的协议端把图片/@/表情都塞在
+    //   CQ 码字符串里。旧实现只认数组，字符串事件会整条当纯文本存：
+    //   图片不进缓存、模型看到的是字面量 [CQ:image,file=...]。这里统一解析成段。
+    const segments = Array.isArray(event.message)
+      ? event.message
+      : (typeof event.message === 'string' && event.message
+        ? cqStringToSegments(event.message)
+        : null);
     const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
     const senderName = String(event.sender?.card || event.sender?.nickname || senderId || '');
 
@@ -643,7 +835,10 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 也跟着进来了。只用 isAtMe(text) 判的话，禁言期群友随手转发一条含 @ 的聊天记录
     // 就会被当成"被艾特"而开口说话（0.4.9.0 实测反馈）。
     // null = 没有段结构（CQ 字符串入站），下游退回文本判定。
-    const selfQq = String(onebot.selfId ?? '').trim();
+    // 与同文件 :874/:945/:992 统一口径：事件自带 self_id 是"这次是谁的视角"
+    // 的权威值，onebot.selfId 来自连接期 get_login_info，慢启动/切号时空窗或串号
+    // 会让 @ 判定错（误唤醒/叫不醒）。false 是权威结论，下游不会回退文本判定。
+    const selfQq = String(event.self_id ?? '') || String(onebot.selfId ?? '').trim();
     const atSelf = segments
       ? segments.some((s) => String(s?.type ?? '') === 'at' && String(s?.data?.qq ?? '') === selfQq)
       : null;
@@ -654,14 +849,14 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     if (senderId) {
       const globalBlocked = isGloballyBlocked(senderId);
       if (globalBlocked) return;
-      if (kind === 'group' && (cfgNow.blocklist?.[id] || []).some((x) => String(x) === senderId)) return;
+      if (kind === 'group' && asIdArray(cfgNow.blocklist?.[id]).some((x) => String(x) === senderId)) return;
     }
     const media = segments ? extractMediaFromSegments(segments) : [];
 
     let text;
     if (segments) {
       text = await segmentsToText(segments, {
-        resolveReply: (mid) => resolveReply(mid),
+        resolveReply: (mid) => resolveReply(mid, kind, id),
         resolveAtName: (qq) => kind === 'group' ? resolveAtName(id, qq) : null,
         // 语音转写（`media.transcribe`）要用它去 get_record 取音频
         onebot
@@ -690,7 +885,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         const nodes = await fetchForwardNodes(onebot, event.message_id, segments);
         const ex = await expandForwardNodes(nodes);
         if (ex && ex.text) {
-          text = ex.text;
+          text = mergeForwardText(text, ex.text);
           if (ex.media?.length) media.push(...ex.media);
         }
       } catch (e) {
@@ -876,7 +1071,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 屏蔽名单对拍一拍同样生效（操作者是被屏蔽群员则丢弃）：全局优先，其次按群
     if (operatorId) {
       if (isGloballyBlocked(operatorId)) return;
-      if (isGroup && (cfgNow.blocklist?.[id] || []).some((x) => String(x) === operatorId)) return;
+      if (isGroup && asIdArray(cfgNow.blocklist?.[id]).some((x) => String(x) === operatorId)) return;
     }
     const targetId = String(event.target_id ?? event.user_id ?? '');
     const selfId = evSelfId;
@@ -944,8 +1139,17 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       // 发言会被当群友消息入库、真群友的消息反被丢弃（与拍一拍同一根因）。
       const evSelfId = String(event.self_id ?? '') || onebot.selfId;
       if (String(event.user_id ?? event.sender?.user_id ?? '') === evSelfId) return;
-      if (event.message_type === 'group' && event.group_id != null) return ingestMessage('group', String(event.group_id), event);
-      if (event.message_type === 'private' && event.user_id != null) return ingestMessage('private', String(event.user_id), event);
+      // BUGHUNT-T2 BUG-1：重连补发的同 mid 事件直接丢弃，不入库、不触发插件钩子
+      if (isDuplicateInbound(event)) return;
+      // 2026-11-28 修（P3）：入库失败要撤销“已见过”标记，否则协议端重发同一条
+      // 会被 5 分钟窗口吞掉，这条消息永久丢失（没入库、也没重试机会）。
+      try {
+        if (event.message_type === 'group' && event.group_id != null) return await ingestMessage('group', String(event.group_id), event);
+        if (event.message_type === 'private' && event.user_id != null) return await ingestMessage('private', String(event.user_id), event);
+      } catch (error) {
+        forgetInbound(event);
+        throw error;
+      }
       return;
     }
     if (event.post_type === 'notice' && event.notice_type === 'notify' && event.sub_type === 'poke') {
@@ -991,8 +1195,13 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   function handleGroupBan(event) {
     const evSelfId = String(event.self_id ?? '') || onebot.selfId;
     const userId = String(event.user_id ?? '');
-    if (userId && userId !== evSelfId) {
-      logger.debug('app', `群 ${event.group_id} 的禁言通知与机器人无关（user_id=${userId}），忽略`);
+    // ⚠️ 2026-11-23 修（P3）：user_id 缺失时不能 fail-open 当成“机器人被禁言”。
+    // 某些协议端/通知类型不带 user_id；旧判断 `if (userId && userId !== evSelfId)`
+    // 会让一次无 user_id 的群友禁言通知把整个群静默数小时/数天。两者都为空时
+    // 相等判断也会放行，所以必须先判空。拿不到归属就忽略，
+    // 禁言状态由 ban-state 的发送失败/查询兜底。
+    if (!userId || userId !== evSelfId) {
+      logger.debug('app', `群 ${event.group_id} 的禁言通知与机器人无关（user_id=${userId || '(缺失)'}），忽略`);
       return;
     }
     const chatKey = `group:${String(event.group_id)}`;
@@ -1044,11 +1253,19 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     handleHttp(req, res).catch((error) => {
       log('[http] 处理出错:', error?.message ?? error);
       try {
-        res.writeHead(500, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: String(error?.message ?? error) }));
+        // 2026-11-18 修：原始 message 可能带绝对路径 / 内部模块名，
+        // 而这条 catch 在 /api 的鉴权 try 之外 —— 细节只进日志，响应给固定文案。
+        res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '服务器内部错误' }));
       } catch { /* ignore */ }
     });
   });
+
+  // 2026-11-18 修（P2）：补请求侧超时/连接上限。原来 Node 默认 requestTimeout=300s，
+  // 本机进程可以开 N 条连接以极低速率灌满 body，把 socket 占住 5 分钟。
+  // SSE（/api/events）是**响应**侧长连接，不受这两个值影响。
+  server.requestTimeout = 30_000;
+  server.headersTimeout = 20_000;
 
   function json(res, code, data) {
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
@@ -1148,12 +1365,24 @@ export function createApp({ log = console.log, desktopPetHost = null, components
    * 一次性警告 —— 不改变行为，只给信号。
    */
   let urlTokenWarned = false;
+  // 常量时间比较（2026-11-17）：令牌比对从 `===` 换成 timingSafeEqual ——
+  // 服务只绑回环，实际可利用性低，但代价近零；长度不同时也做一次等长假比较，
+  // 不让比较耗时成为侧信道。所有令牌判断点（header / query / 渲染进程凭据）统一走它。
+  function tokenEquals(a, b) {
+    const ba = Buffer.from(String(a ?? ''), 'utf8');
+    const bb = Buffer.from(String(b ?? ''), 'utf8');
+    if (ba.length !== bb.length) {
+      timingSafeEqual(ba, ba);   // 恒定耗时的假比较
+      return false;
+    }
+    return ba.length > 0 && timingSafeEqual(ba, bb);
+  }
   function consoleTokenMatches(req, token) {
     if (!token) return false;
-    if (req.headers['x-console-token'] === token) return true;
+    if (tokenEquals(req.headers['x-console-token'], token)) return true;
     let url;
     try { url = new URL(req.url, 'http://127.0.0.1'); } catch { return false; }
-    if (url.searchParams.get('token') !== token) return false;
+    if (!tokenEquals(url.searchParams.get('token'), token)) return false;
     if (!urlTokenWarned) {
       urlTokenWarned = true;
       logger.warn('server', '检测到用 ?token= 传控制台令牌：URL 会留在浏览器历史与代理日志里，建议改用 x-console-token 请求头');
@@ -1189,7 +1418,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       if (token && consoleTokenMatches(req, token)) return true;
       // 渲染进程凭据（主进程 webRequest 注入，每启动随机、不落盘不进 DOM），
       // 桌宠等本机上下文走它 —— 与 keyEndpointAllowed ① 同口径。
-      if (rendererAuthToken && req.headers['x-console-token'] === rendererAuthToken) return true;
+      if (rendererAuthToken && tokenEquals(req.headers['x-console-token'], rendererAuthToken)) return true;
     } catch { /* URL 解析失败按无凭据处理 */ }
     return false;
   }
@@ -1210,33 +1439,46 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const token = getConsoleToken();
     if (!token) return false;
     return consoleTokenMatches(req, token)
-      || req.headers['x-console-token'] === rendererAuthToken;
+      || tokenEquals(req.headers['x-console-token'], rendererAuthToken);
   }
 
   // ── 配置脱敏 ────────────────────────────────────────────────────────────
-  // 凡是字段名命中这些模式的，值一律替换为空串（保留"有/无"的 hasXxx 标记）。
+  // 凡是字段名命中这些模式的，值一律删除（保留"有/无"的 hasXxx 标记）。
   // 覆盖：apiKey / api_key / accessToken / httpAccessToken / token / secret / password / cookie …
   // ⚠️ cookie 必须在内：media-download 插件的 bilibiliCookie / douyinCookie
   //    是登录凭据，曾经 pattern 不认导致 /api/config 明文返回。
-  const SECRET_KEY_PATTERN = /(apikey|api_key|accesstoken|access_token|communitykey|cookie|secret|password|privatekey|private_key)/i;
+  // 2026-11-26 修（白板第七轮）：旧 pattern 只认 accessToken / access_token，
+  //    独立的 token、serverToken、botToken、webhookToken 一律明文回给 /api/config。
+  //    补入 token 词根；必须按「完整路径」豁免 server.token，见下方说明。
+  const SECRET_KEY_PATTERN =
+    /(apikey|api_key|accesstoken|access_token|token|communitykey|cookie|secret|password|privatekey|private_key)/i;
   // 形如 apiKeyFrom 的字段存的是"密钥来源标识"（如 manual），不是密钥本身，不要脱敏
   const SECRET_KEY_EXCLUDE = /from$/i;
+  // 唯一豁免：设置页「控制台令牌」只读输入框直接展示 config.server.token，
+  // 且它本身就是外部浏览器访问 /api/config 的凭据（见 keyEndpointAllowed）。
+  // ⚠️ 必须按完整路径豁免，不能只按 key 名豁免 —— 否则任何叫 token 的字段都不再脱敏。
+  const SECRET_PATH_ALLOW = /^server\.token$/;
 
   function sanitizeConfig(cfg) {
     const out = JSON.parse(JSON.stringify(cfg ?? {}));
     const seen = new WeakSet();
 
-    const walk = (node) => {
+    const walk = (node, prefix = '') => {
       if (!node || typeof node !== 'object' || seen.has(node)) return;
       seen.add(node);
       for (const key of Object.keys(node)) {
         const value = node[key];
-        if (value && typeof value === 'object') { walk(value); continue; }
+        const path = prefix ? `${prefix}.${key}` : key;
+        if (value && typeof value === 'object') { walk(value, path); continue; }
         if (SECRET_KEY_EXCLUDE.test(key)) continue;
         // 已生成的 hasXxx 布尔标记本身也会被 apikey 模式匹配到，
         // 不排除就会连锁生成 hasHasXxx
         if (/^has/i.test(key) && typeof value === 'boolean') continue;
-        if (SECRET_KEY_PATTERN.test(key)) {
+        // 2026-11-27 BUGHUNT-W2 BUG-3：此前用拼接字符串 `path` 匹配豁免，
+        // 顶层键名字面量 "server.token" 会拼出同样的字符串被误判豁免 → 明文回传。
+        // 按层级判断：只有 prefix='server' 且 key='token' 才是真豁免。
+        const isConsoleToken = prefix === 'server' && key === 'token';
+        if (!isConsoleToken && SECRET_KEY_PATTERN.test(key)) {
           // ⚠️ 必须"删除字段"而不是"置为空串"。
           // 前端保存设置时会把整个 config 展开成 patch 回传（...c.webSearch?.deepseek），
           // 若这里留一个空串，deepMerge 会拿空串覆盖掉服务端保存的真 Key ——
@@ -1292,7 +1534,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     //    Origin ⇒ 控制台里所有密钥端点恒 403：协议端「控制台密码」永远是
     //    「读取失败（后端没有应答）」，设置页的「显示 API Key」同理。
     //    修前沙箱实测：带渲染进程凭据的请求 403（见 _luofix/t-verify-keyendpoint.mjs）。
-    if (rendererAuthToken && req.headers['x-console-token'] === rendererAuthToken) return true;
+    if (rendererAuthToken && tokenEquals(req.headers['x-console-token'], rendererAuthToken)) return true;
 
     // ② 控制台令牌（用户自配或首次启动自动生成；给外部脚本用，也可放 ?token=）。
     const token = getConsoleToken();
@@ -1358,7 +1600,11 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     lifecycle
   });
 
-  /** 把当前令牌单独落一份，方便外部脚本/运维读取（与 console-port 同目录）。 */
+  /** 把当前令牌单独落一份，方便外部脚本/运维读取（与 console-port 同目录）。
+   *  ⚠️ 2026-11-18 澄清口径：Windows 上 Node 的 `mode: 0o600` **不会**变成 ACL ——
+   *  同用户的任意进程都能直接读这个文件。这条令牌的边界是"挡跨用户 / 受限进程 /
+   *  浏览器里的恶意网页（CSRF）"，不是"挡同用户的任意程序"。真要更强隔离请用
+   *  Windows 凭据管理器或 DPAPI 存令牌。 */
   function writeConsoleTokenFile(token) {
     try {
       fs.writeFileSync(path.join(DATA_DIR, 'console-token'), `${token}\n`, { encoding: 'utf8', mode: 0o600 });
@@ -1375,6 +1621,13 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     if (pathname === '/api/events' && req.method === 'GET') {
       if (!authorize(req)) return json(res, 401, { error: '未授权' });
       if (!originAllowed(req)) return json(res, 403, { error: '请求来源不被信任' });
+      // 2026-11-18 修：限制并发 SSE 连接数。原来没有上限，本机进程可以一直开连接，
+      // 每条都常驻一个心跳定时器 + 一个 Set 条目。
+      if (sseClients.size >= 32) {
+        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8', 'retry-after': '5' });
+        res.end('Too many event streams');
+        return;
+      }
       res.writeHead(200, {
         'content-type': 'text/event-stream',
         'cache-control': 'no-cache',
@@ -1413,7 +1666,26 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       if (pathname === '/api/console-token/regenerate' && method === 'POST') {
         const token = rotateConsoleToken();
         writeConsoleTokenFile(token);
-        return json(res, 200, { token });
+        // 2026-11-26 修（P2）：轮换有**两个**持久化目标 —— config.json 与
+        // data/console-token，各自独立写、失败互不影响。旧实现无条件回 {token}，
+        // 但 updateConfig 在磁盘满/占用时只改内存并返回（不抛），于是内存和
+        // console-token 文件是新令牌、config.json 仍是旧令牌：当前进程能用，
+        // 重启后旧令牌复活 —— 用户以为已经吊销的凭据重新生效。
+        // 与 /api/config 同口径：把落盘结果如实回给界面。
+        const blocked = getConfigWriteBlock();
+        const persist = getLastConfigPersist();
+        const saveFailed = !blocked && persist && persist.ok === false;
+        return json(res, 200, {
+          token,
+          saved: !blocked && !saveFailed,
+          ...(blocked ? {
+            warning: `新令牌已在本进程生效，但没能写入配置（本次启动读取原配置失败：${blocked.code}）。`
+              + '重启后会退回旧令牌，请检查配置目录后重新生成一次。'
+          } : saveFailed ? {
+            warning: `新令牌已在本进程生效，但没能写入配置（${persist.reason || '磁盘写入失败'}）。`
+              + '重启后会退回旧令牌，请检查磁盘空间/权限或杀毒软件占用后重新生成一次。'
+          } : {})
+        });
       }
 
       // 桌宠接口：必须留在上面 authorize + originAllowed 之后 —— 它复用控制台
@@ -1456,6 +1728,18 @@ export function createApp({ log = console.log, desktopPetHost = null, components
 
     // 静态 UI
     if (req.method === 'GET') {
+      // 2026-11-19 修（第八轮 P3，DNS rebinding 纵深）：静态分支原来不校验 Host ——
+      // 攻击页把域名轮换解析到 127.0.0.1 时，浏览器发出的请求 Host 是攻击者域名，
+      // 能把本应用控制台 UI 整页装进恶意页面（实测 ui/ 目录全部为界面资产、无敏感
+      // 数据，故 P3；但"以本应用的面目示人"仍是完整的钓鱼布景）。与 /api 同一
+      // 回环 Host 判据 —— 本机浏览器访问的 Host 永远是 127.0.0.1/localhost/[::1]；
+      // 空 Host（HTTP/1.0 罕见客户端）不拦。
+      const hostHeader = String(req.headers.host ?? '');
+      if (hostHeader && !isLoopbackHostHeader(hostHeader)) {
+        res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Forbidden');
+        return;
+      }
       // 路径穿越防护：
       // 旧实现 file.replace(/\.\./g,'') 只删字面 ".." —— "/....//" 删完仍还原出 ".."，
       // 且 startsWith 校验在 path.join 之后做（顺序颠倒），形同虚设。
@@ -1514,6 +1798,27 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         const rest = clean.slice(2);
         const fromData = rest[0] === PANEL_DATA_SEGMENT;
         if (fromData) rest.shift();
+        // ⚠️ 2026-11-18 修（P1-9）：`@data` 映射到 <DATA_DIR>/plugin-data/<id>/，
+        //   里面有开发工单 transcript、自修复补丁、插件私有存储（bundle.js 明确说
+        //   account-pool 这类会把账号凭据放这里）。原来这条分支**只查 Origin**，
+        //   而无 Origin/Referer 的 GET 一律放行 → 本机任意进程都能直接下载。
+        //   面板 iframe 是同源子框架，主进程会给它的请求注入 x-console-token
+        //   （electron/main.js 的 installConsoleRequestAuth），所以加鉴权不影响面板；
+        //   外部浏览器用 ?token= 或 x-console-token 也能访问。
+        // 2026-11-19 修（第八轮 P3）：authorize 从 @data 分支扩到**整个
+        // plugin-panel 分支** —— 静态面板文件原来只查 originAllowed，本机无来源
+        // 进程可读插件面板文件（同机进程本就能读盘，故 P3；P1-9 已证明 token
+        // 注入对 iframe 的请求生效，这里同样不破坏面板）。
+        // 2026-11-28 修（P1）：静态面板文件（非 @data）允许无令牌读取 —— 它们随
+        //   插件一起分发，本来就在磁盘上，不是敏感数据；而 @data 里可能有工单/
+        //   私有存储，仍然必须带令牌。
+        //   这样面板 iframe 的 URL 不再需要 ?token=（面板 JS 能从 location.search
+        //   读到控制台令牌，进而读取 /api/api-key）。
+        if (fromData && !authorize(req)) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+          res.end('Forbidden');
+          return;
+        }
         const idOk = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(panelId);
         let root = null;
         if (idOk && rest.length) {
@@ -1652,6 +1957,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   }
 
   async function start() {
+    obStopping = false;   // 2026-11-19（第十二轮 P3）：重开时解除 stop 置位的守护
     // ── 版本迁移（必须排在插件扫描之前）──────────────────────────────────
     // 为什么排第一：老用户升级后，旧版被删掉的插件目录可能还在（免安装覆盖路径
     // 只写新文件、不删旧文件），而 config.trustedPlugins 里指向它的引用也还在
@@ -1812,6 +2118,30 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     };
     if (shouldAutoFill()) setTimeout(() => void runAutoFill('首次启动'), 0);
 
+    // 2026-11-19 修（第十二轮 P3）：onebot.js 定义了 onAuthError（注释明说"app.js 用它
+    //   触发令牌轮换"），但全仓从未有人注册订阅者 —— HTTP 401 时 #notifyAuthError 遍历
+    //   空 Set，注释承诺的"通知上层轮换"完全空转，令牌变更后机器人持续失声需人工介入。
+    //   这里补上订阅：401 时以 force 模式重读协议端配置并 setEndpoint 重连；60 秒节流
+    //   防止一次令牌错误触发 401 风暴反复 spawn 探测。失败一律不影响主流程。
+    let lastAuthRotateAt = 0;
+    // 同一 app 实例若被重复 start()，先退订上一次的回调，避免重复注册叠加。
+    try { unsubscribeAuthError?.(); } catch { /* ignore */ }
+    unsubscribeAuthError = onebot.onAuthError?.(() => {
+      // 2026-11-27：时钟回拨安全。旧写法 `Date.now() - last < 60_000` 在
+      // last 落到未来时恒真，401 会一直不触发令牌轮换（表现为持续失声）。
+      if (withinWindow(lastAuthRotateAt, 60_000)) return;
+      lastAuthRotateAt = Date.now();
+      void (async () => {
+        try {
+          const r = await autoFillProtocol({ force: true });
+          if (r?.applied) log('[onebot] HTTP 401：已重读协议端令牌并重连');
+          else log(`[onebot] HTTP 401：令牌轮换未生效（${r?.reason || '未找到新令牌'}）`);
+        } catch (error) {
+          log('[onebot] HTTP 401 令牌轮换失败（已忽略）：', error?.message ?? error);
+        }
+      })();
+    });
+
     // ── OneBot 端口就绪轮询（2026-09-19）────────────────────────────────────
     // WS 3001 只有「QQ 登录 → Hook 检出 → OneBot 实例拉起」后才监听。常见时序：
     // QQ Agent 先启动（此时 3001 未开）→ connectLoop 吃 ECONNREFUSED → 退避
@@ -1850,6 +2180,9 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         // 端口关过一次又开（协议端重启 / 换端口前的短暂关闭），说明手里这条 socket
         // 连的已经是上一代进程，边沿必须在**这里**消费掉，否则要等 TCP 自己超时
         // 才发现断线。reconnect 内部有连接代际互斥（onebot.js:143），不会双连。
+        // 2026-11-19（第十二轮 P3）：stop() 期间 clearInterval 中断不了已卡在 await 的
+        //   在途回调；这里在 await 恢复后、reconnect 前复核停止标志，避免复活 WS。
+        if (obStopping) return;
         if (obPortEdgePrimed && stillOpen && !obPortWasOpen) {
           // 协议端重启过（端口关→开）：旧 socket 连的已是上一代进程，立即重连
           // （reconnect 内部有连接代际互斥，不会双连）。
@@ -1866,13 +2199,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       //   ② QQ Agent 自己启动的 QQ 注入成功后，把 probe-login 读到的 uin 记下来
       //     （协议端自行管理账号注入）。
       const open = await isPortOpen('127.0.0.1', obWsPort);
+      if (obStopping) return;   // 2026-11-19（第十二轮 P3）：同上，await 恢复后复核停止标志
       obPortEdgePrimed = true;   // 未连接分支自己就在处理边沿，从此开始按边沿判定
       if (open && !obPortWasOpen && !onebot.connected) {
         // 端口从关到开：协议端就绪（QQ 登录完成 / 协议端刚拉起）。
         // 若这时还没配令牌（典型时序：先开 Agent，再去装/登录 SnowLuma），先试一次
         // 自动读取 —— 否则只会拿空令牌去撞 401，撞到用户自己去翻配置为止。
         // 30 秒冷却：协议端反复重启时，别每次都 spawn 一遍 PowerShell。
-        if (shouldAutoFill() && Date.now() - lastAutoFillAt > 30000) {
+        // 2026-11-27：用 withinWindow，未来时间戳不阻塞自动读取。
+        if (shouldAutoFill() && !withinWindow(lastAutoFillAt, 30000)) {
           // 探测成功会自己走 setEndpoint → reconnect；失败时下面这条 reconnect
           // 负责恢复，两条路径都有连接代际互斥兜底，不会双连。
           void runAutoFill('检测到协议端启动');
@@ -1894,7 +2229,16 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 连着但仍没有 selfInfo 就强制补一次并广播状态（长期运行的兜底，幂等）。
     setTimeout(() => {
       if (!onebot.connected || onebot.selfInfo) return;
+      // 2026-11-29 修（ASYNC-1）：get_login_info 在途期间用户可能切号/换端点，
+      // reconnect() 会清空 selfInfo 并换掉 socket（连接身份换代）。旧连接的查询结果
+      // 若在此刻回填，会覆盖新连接的空 selfInfo 并广播 connected:true，导致
+      // @判定 / 自消息过滤 / 状态接口全用错账号。与 onebot.js:#refreshSelfInfoLater()
+      // 同口径：记录 socket 代际，await 后复核，换代即放弃。
+      const sock = onebot.socket;
       onebot.call('get_login_info').then((info) => {
+        if (!onebot.connected) return;                    // 断线
+        if (onebot.socket !== sock) return;               // 连接已换代（切号/换端点）
+        if (onebot.selfInfo) return;                      // 新连接已拿到身份，不覆盖
         if (info) {
           onebot.selfInfo = info;
           emit('onebot-status', { connected: true, everConnected: true, error: '' });
@@ -1952,6 +2296,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   // 看不到新插件。这里把"重扫磁盘 + 激活 + 刷工具 + 重建 watcher"做成一个
   // 幂等函数，启动流程和手动重扫共用，行为完全一致。
   async function reloadSkills({ reason = 'manual', result: preloaded = null } = {}) {
+    const myGen = skillsGen;
     // ── 批量加载静默期（2026-10-23）───────────────────────────────────────
     // loadSkillRoot 是**串行**加载（并行 import 时两个 Skill 抢同一 id 顺序不
     // 确定），而每个插件的 setup() 在 import 期间就把工具注册进表。于是 N 个
@@ -1970,12 +2315,21 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       // （计时器/计数/通知）、工具集反复重建导致系统提示重建 → 前缀缓存断裂 ×N。
       // 手动/接口入口没有预载结果，照常全量扫。
       const result = preloaded || await loadPlugins({ log });
+      // 2026-11-28 修（P2）：loadPlugins 期间若 stop() 已执行（disposeAll 已跑），
+      //   这里再 registerHarness/activate 会把刚停掉的插件重新拉起来，留下计时器和
+      //   关停后的写盘。仅靠文件尾部的 watcher 检查太晚。
+      if (myGen !== skillsGen) return result;
       // 内置工具链（自检/修复/锻造台/开发工单）：不走插件目录，由核心直接注册。
       // 放在 loadPlugins 之后、激活循环之前 —— 它同样需要参与 activate 与工具刷新。
       try { registerHarness({ skillManager, log }); } catch (error) { log(`[harness] 注册失败：${error?.message ?? error}`); }
       for (const st of skillManager.list()) {
+        if (myGen !== skillsGen) return result;
         if (st.enabled && st.loaded) {
-          try { skillManager.activate(st.id); } catch (error) { log(`[skill] 激活 ${st.id} 失败：${error?.message ?? error}`); }
+          try {
+            // schedule 等需要后台 ticker 的扩展要拿到核心 reminders/sender；
+            // 只在工具 ctx 里注入会让它们重启后永远不启动。
+            skillManager.activate(st.id, { reminders, sender });
+          } catch (error) { log(`[skill] 激活 ${st.id} 失败：${error?.message ?? error}`); }
         }
       }
       try { orchestrator.refreshToolDefs(); } catch { /* 刷新失败不影响主流程 */ }
@@ -1986,6 +2340,8 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         || getConfig().extensions?.hotReload !== false;
       try { pluginWatcher?.close?.(); } catch { /* ignore */ }
       pluginWatcher = null;
+      // 2026-11-24 修（P3）：stop() 若在本轮 await 期间发生过，不再新建 watcher。
+      if (myGen !== skillsGen) return result;
       if (hotReloadOn) {
         // r92：新 watcher 继承一段静默期 —— 原实现重建后 quietUntil=0，而重扫
         // 自己会 import/触碰 skill 目录里的文件，晚到的事件会立刻再触发一轮
@@ -2013,6 +2369,12 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   }
 
   async function stop() {
+    // 2026-11-19（第十二轮 P3）：最先置停止标志（在任何 await 之前）—— clearInterval
+    //   不会中断已卡在 await 的轮询回调，靠这个标志让它们恢复后放弃 reconnect。
+    obStopping = true;
+    // 退订 HTTP 401 令牌轮换回调（第十二轮 P3）：退出后不再触发探测/重连。
+    try { unsubscribeAuthError?.(); } catch { /* ignore */ }
+    unsubscribeAuthError = null;
     // 启动组合资源（0.4.9.3）：先让覆盖层组件停掉自己登记的定时器/订阅/句柄。
     // 放在**最前面** —— 组件清理时可能还要访问 onebot / store，这些此时都还活着。
     // 清理失败绝不能阻断退出路径（单实例锁必须释放），所以整段包起来只记日志。
@@ -2022,6 +2384,8 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       log?.(`[composition] 资源清理失败：${error?.message ?? error}`);
     }
     // 先停掉热重载 watcher：否则 stop() 之后文件变动仍会触发重载 + 广播
+    // 2026-11-24：递增代次，阻止在途的 boot reloadSkills 事后新建 watcher。
+    skillsGen += 1;
     try { pluginWatcher?.close?.(); } catch { /* ignore */ }
     pluginWatcher = null;
     // r92：退订本次 createApp 挂的日志监听器（见上方 onLog 注释）
@@ -2068,6 +2432,9 @@ export function createApp({ log = console.log, desktopPetHost = null, components
 
   return {
     server, onebot, store, memory, sender, sessions, orchestrator, start, stop, emit, getConfig, updateConfig, getRendererAuthToken: () => rendererAuthToken, launchPortableQQ, stopPortableQQ, qqPortableStatus, reloadSkills,
+    // 协议端托管句柄：自愈重启/未捕获异常走 app.exit() 时不会经过 app.stop()，
+    // 主进程需要显式 dispose，避免把 SnowLuma 留成占端口的孤儿进程。
+    protocolLauncher,
     // 启动组合生命周期（0.4.9.3）：外部也能登记清理函数，或检查 signal
     lifecycle,
     // 2026-10-24：桌宠宿主（electron/desktop-pet.js）要反向调用这三个，但一直

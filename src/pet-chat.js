@@ -95,8 +95,14 @@ export function createPetChat({ log = null, deps = {} } = {}) {
   }
 
   function save() {
-    try { atomicWriteJson(stateFile, { v: STATE_VERSION, ...saved }); }
-    catch (error) { warn(`专属会话标识落盘失败：${String(error?.message ?? error)}`); }
+    // 2026-11-19 修（第十二轮 P3）：atomicWriteJson 契约是失败返回 false、不抛异常，
+    //   原 try/catch 是死代码、返回值被丢弃，写失败静默不持久化（重启后专属会话标识丢失）。
+    //   改为显式检查返回值；保留 try/catch 覆盖 JSON 序列化边界的意外抛出。
+    try {
+      if (atomicWriteJson(stateFile, { v: STATE_VERSION, ...saved }) === false) {
+        warn('专属会话标识落盘失败（磁盘写入被拒），重启后可能需要重新确定');
+      }
+    } catch (error) { warn(`专属会话标识落盘失败：${String(error?.message ?? error)}`); }
   }
 
   /**
@@ -256,7 +262,13 @@ export function createPetChat({ log = null, deps = {} } = {}) {
       while (captured.length > 200) captured.shift();
       // 把"这一句带了哪些文件"按存档条目 id 记住，界面把它画在自己的气泡下面
       // （存档里只有文件名和［图片］标记，没有字节，画不出原图）
-      if (list.length && result.entryId != null) sentFiles.set(Number(result.entryId), list);
+      if (list.length && result.entryId != null) {
+        sentFiles.set(Number(result.entryId), list);
+        // 2026-11-25 修（剩余 P3）：原实现只增不减，Map 生命周期与实例相同，
+        //   随"带附件的对话轮数"单调增长。与上方 captured（:262）的 200 条
+        //   上限同口径，按插入序淘汰最旧的一条。
+        if (sentFiles.size > 200) sentFiles.delete(sentFiles.keys().next().value);
+      }
       return { ok: true, items: result.items || [], entryId: result.entryId ?? null, state: await snapshot() };
     } catch (error) {
       const msg = String(error?.message ?? error);

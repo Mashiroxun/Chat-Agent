@@ -8,8 +8,8 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "b0acbbef96015aae",
-        "plugin.json": "789de031ef5038ec"
+        "index.js": "2b195653981147b7",
+        "plugin.json": "b7ff57d6021eb443"
       }
     },
     {
@@ -18,8 +18,8 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "75cf74ae277586cc",
-        "plugin.json": "70721cd634c44f91"
+        "index.js": "0a842089cd0ae3b5",
+        "plugin.json": "e734b7a7524e726d"
       }
     },
     {
@@ -28,7 +28,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "319c174534486914",
+        "index.js": "2b2d0901f5220571",
         "plugin.json": "7c68c2da72766749"
       }
     },
@@ -39,31 +39,31 @@
       "entry": "index.js",
       "files": {
         "docs/human-like-memory.html": "2e92580070a5633c",
-        "index.js": "601918753b2ca94a",
-        "lib/archive.js": "c2624125c80fd642",
-        "lib/budget.js": "e5a0b81efa94ae50",
-        "lib/cards.js": "05020b8cdea7e6a0",
-        "lib/conflict.js": "5f36c69bf3fc3976",
-        "lib/consolidate.js": "303706e74755e1f0",
-        "lib/crossturn.js": "8d935389ea61f224",
+        "index.js": "7fa5811b2b5dd7a8",
+        "lib/archive.js": "cea5cee631a6f074",
+        "lib/budget.js": "88cd4d19ce428ee6",
+        "lib/cards.js": "1e0268b865a687a7",
+        "lib/conflict.js": "6090edc6ebb71bf3",
+        "lib/consolidate.js": "c895004117ba9885",
+        "lib/crossturn.js": "ae90cd02d2d0585b",
         "lib/env.js": "4f84553caf87c6ac",
-        "lib/gist.js": "9cf50f13819ce8df",
-        "lib/inject.js": "ad4932c4a906e95f",
-        "lib/peek.js": "41d55a805056f4a3",
-        "lib/pending.js": "998e5e2d0c8258c3",
+        "lib/gist.js": "1ab9e8e2e5fe99b4",
+        "lib/inject.js": "53f23fe00f2d7f3e",
+        "lib/peek.js": "7074e36995ff981c",
+        "lib/pending.js": "4c1d069142a4f40e",
         "lib/recall.js": "6a76f256c75dfdd7",
-        "lib/stats.js": "b7831ac14538ebb6",
-        "lib/store.js": "59dddae75f2cb4ff",
+        "lib/stats.js": "57e4b2dcfea2f82b",
+        "lib/store.js": "b879c289bcb75d63",
         "lib/util.js": "322a49653ec977a6",
-        "plugin.json": "ebaaf92ab8c60699",
-        "README.md": "8e91a4cff50522d7",
+        "plugin.json": "19947ce75d359f83",
+        "README.md": "c1966d07635714fd",
         "tools/bench-soak.mjs": "007daefdfb9b72f4",
         "tools/bench-tokens.mjs": "c901bfdd71dfa79d",
         "tools/bench-unindex.mjs": "cc14456a480cd6bf",
-        "tools/curve-sim.html": "79f5d1e40d67e515",
+        "tools/curve-sim.html": "b9aa5501b090d2d3",
         "tools/repro-gist-hits.mjs": "75c10a882edd44ec",
         "tools/repro-rollup-overwrite.mjs": "44ffd0f052d84c26",
-        "tools/selftest.mjs": "95b215dda1cac73b"
+        "tools/selftest.mjs": "9a4ec691c40677f7"
       }
     },
     {
@@ -72,8 +72,8 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "b593a23bd9935878",
-        "plugin.json": "45e22ff63453959e"
+        "index.js": "23daecd33f02a7cf",
+        "plugin.json": "19338d8ef22bd673"
       }
     },
     {
@@ -82,11 +82,11 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "bili.js": "a68a310c009a7d95",
-        "douyin.js": "d14f60c7f6fa874d",
+        "bili.js": "2162c87356494c28",
+        "douyin.js": "d34663dc1e8b67dd",
         "index.js": "434402d8822704d1",
-        "media-common.js": "afc571933de5c77b",
-        "plugin.json": "656a6bfb3cd3f666"
+        "media-common.js": "8cb77293ff7a67e4",
+        "plugin.json": "fdd87b3f3563edf4"
       }
     },
     {
@@ -95,7 +95,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "a2ac0104b28ab451",
+        "index.js": "89802264a65db813",
         "plugin.json": "54bdbdc178b66949"
       }
     },
@@ -105,7 +105,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "43aa53c11ee4dea9",
+        "index.js": "93188ade2d73aff4",
         "plugin.json": "308939c4098267ef"
       }
     },
@@ -115,7 +115,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "faf848c4e13ae0ad",
+        "index.js": "e5d671d0bb203a1e",
         "plugin.json": "2c23269b7861f1fe"
       }
     },
@@ -125,7 +125,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "dialects.js": "d22022c3b843b18a",
+        "dialects.js": "9e8b5457c60416b7",
         "index.js": "f86f2c375b645eb4",
         "plugin.json": "854664e0d1849918"
       }
@@ -136,9 +136,9 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "frames.js": "8f51d945b44b0cbb",
-        "index.js": "a4044abd8753d871",
-        "plugin.json": "2214fbac910caff7"
+        "frames.js": "1f908dd9a0ce573d",
+        "index.js": "2c095610dd5e0c43",
+        "plugin.json": "9c1397d76888cf73"
       }
     },
     {
@@ -147,13 +147,13 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "839733c7337e9382",
-        "lib/manager.js": "9d840c658e3a4966",
-        "lib/stickers.js": "2a14e5876888f3c9",
+        "index.js": "4b56183e4634cc31",
+        "lib/manager.js": "87ca1a1260c7f0a9",
+        "lib/stickers.js": "7669f1767a3ad63a",
         "panel/viewer.css": "3004435cbea34a9b",
         "panel/viewer.html": "4255fbdb7ce0e459",
-        "panel/viewer.js": "066e7850bb2e6ce2",
-        "plugin.json": "cf55a8eeaee00a2a"
+        "panel/viewer.js": "2e88f9dbf476fee3",
+        "plugin.json": "1e002c8113271c5a"
       }
     },
     {
@@ -162,7 +162,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "7f7baa2fa0fbd1bf",
+        "index.js": "7894cd93a21c1839",
         "skill.json": "f844614ff1857931"
       }
     },
@@ -172,8 +172,8 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "b54886b2ae606c05",
-        "skill.json": "995da85bcd6d36b3"
+        "index.js": "59d251c742f3ba13",
+        "skill.json": "8ed238243c4b9cf9"
       }
     },
     {
@@ -182,8 +182,8 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "fcc47e4775808dc2",
-        "skill.json": "7ceef31e5c53767d"
+        "index.js": "0b48629449a64631",
+        "skill.json": "743ba44d80ff45b3"
       }
     },
     {
@@ -192,8 +192,8 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "024853ac9ba103cb",
-        "skill.json": "3f5c4b2ccfb59319"
+        "index.js": "05747fcb76f297c0",
+        "skill.json": "08333cbfcb466c14"
       }
     },
     {
@@ -202,9 +202,9 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "a433a5decf08e910",
-        "memes.js": "78a1e90e9345e3d6",
-        "skill.json": "f4055d198e2b0f59"
+        "index.js": "4dda8f238f882f62",
+        "memes.js": "0446e04bfec5bea0",
+        "skill.json": "7a80833bd9031e4e"
       }
     },
     {
@@ -213,7 +213,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "7b93d8a62c2a99a1",
+        "index.js": "f2d6666040d4d9cd",
         "skill.json": "2f56eae55c9ab232"
       }
     },
@@ -223,13 +223,13 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "config.js": "d1244be36ab8136a",
-        "downloader.js": "73e1c332e7473edc",
-        "filters.js": "74077af51d655770",
-        "index.js": "d8d97f8fb9bade4e",
-        "pixiv.js": "7ba194ee4fb490d9",
-        "setu.js": "3c1d8fdbed385ead",
-        "skill.json": "0cc082eeed97508f"
+        "config.js": "9aa39759e2cebf12",
+        "downloader.js": "40df09962308958e",
+        "filters.js": "5bb6b5d8d418aa40",
+        "index.js": "8b79d869670c8ae8",
+        "pixiv.js": "5aab591d3b255ca4",
+        "setu.js": "aa9384d3760ff14f",
+        "skill.json": "97d1b88bd2f54b3e"
       }
     },
     {
@@ -238,8 +238,8 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "71af38dd9a58915d",
-        "skill.json": "a9d4208cbe5e9adf"
+        "index.js": "28928a11ec1ae647",
+        "skill.json": "9cb26a900eff196d"
       }
     },
     {
@@ -248,11 +248,11 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "93031695e38540bd",
+        "index.js": "7b2d26d9512d20cf",
         "lib/model-store.js": "548967a9d7ff45d0",
-        "lib/service.js": "ab7702bdd26e4a3f",
-        "plugin.json": "07e21678763fa765",
-        "README.md": "fd4c65468ae19fcb"
+        "lib/service.js": "85575984af5a1757",
+        "plugin.json": "4b8276d1f7db05e3",
+        "README.md": "577efb9a183b70e0"
       }
     }
   ]

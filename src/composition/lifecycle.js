@@ -54,6 +54,7 @@ export function createCompositionLifecycle() {
     close() {
       if (closing) return closing;
       // 先把 promise 发布出去，避免 abort 监听或清理函数重入
+      // scan-ignore-next-line: unhandled-promise   （下面紧跟着挂了 .catch 兜底，拒绝仍然会传给 await 调用方）
       closing = Promise.resolve().then(async () => {
         const errors = [];
         while (effects.length) {
@@ -64,6 +65,10 @@ export function createCompositionLifecycle() {
         }
         if (errors.length) throw new AggregateError(errors, '组合资源清理失败');
       });
+      // 2026-11-18：兜底标记"已处理"。调用方仍然能 await 到这次拒绝（返回的
+      // promise 不变），但即使有人 fire-and-forget 地调 close()，也不会冒成
+      // unhandledRejection 把进程带走。
+      closing.catch(() => {});
       controller.abort(new Error('组合实例已停止'));
       return closing;
     },

@@ -11,6 +11,7 @@ import { assistantHistoryEntry } from '../reasoning-history.js';
 import { logger } from '../logger.js';
 import { skillManager } from '../skills/manager.js';
 import { toOpenAiTools, executeTool } from '../tools.js';
+import { expiredSince } from '../elapsed.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 
@@ -194,6 +195,7 @@ export function doctorRoutes(deps, shared) {
         if (!Object.keys(patch).length) return json(res, 400, { ok: false, error: '没有可写入的字段' });
 
         updateConfig({ doctorApi: patch });
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         const d = getConfig().doctorApi || {};
         return json(res, 200, {
           ok: true,
@@ -401,7 +403,27 @@ export function doctorRoutes(deps, shared) {
                 const argsRaw = call?.function?.arguments ?? '{}';
                 let args = {};
                 try { args = JSON.parse(argsRaw); } catch { args = { _raw: argsRaw }; }
-                const result = await executeTool(toolDefs, toolCtx, name, argsRaw);
+                // 2026-11-25 修（P2）：外层 180s 定时器只 abort LLM 调用，工具本身
+                // 是裸 await、没有 signal —— 任一工具阻塞时 ac.signal 虽已 abort，
+                // 当前 await 不返回，finally 的 clearTimeout 永远到不了，HTTP 请求
+                // 与定时器资源一直占用。给单次工具执行加超时兜底，超时后按错误结果
+                // 回填（而非挂死），下一轮开头的 aborted 检查会结束取证循环。
+                const TOOL_TIMEOUT_MS = 30000;
+                let timerHandle;
+                let result;
+                try {
+                  result = await Promise.race([
+                    Promise.resolve(executeTool(toolDefs, toolCtx, name, argsRaw)),
+                    new Promise((resolve) => {
+                      timerHandle = setTimeout(() => resolve({
+                        content: `工具 ${name} 执行超时（${TOOL_TIMEOUT_MS / 1000}s），已跳过该项取证。`,
+                        isError: true
+                      }), TOOL_TIMEOUT_MS);
+                    })
+                  ]);
+                } finally {
+                  if (timerHandle) clearTimeout(timerHandle);
+                }
                 const text = typeof result.content === 'string'
                   ? result.content
                   : (Array.isArray(result.content)
@@ -500,10 +522,27 @@ export function doctorRoutes(deps, shared) {
         // ③ 串行逐个审（串行 = 成本可控 + 可中途中断；并发会让费用和限流都不可控）
         const rawReplies = {};
         let reviewed = 0, failed = 0, aborted = false;
+        // 2026-11-28 修（审查 P1）：原来用 req.destroyed 判"客户端断开" ——
+        // IncomingMessage 是 autoDestroy 流，bodyOf() 读完 body 后 req.destroyed
+        // 恒为 true（forge.js:47 的注释解释了同一根因，探针与
+        // tests/iter2-forge-clientgone.test.mjs 都实证过）——于是每轮在第一个批的
+        // 判定处就 aborted=true 破出，一次 LLM 都不调，"模型逐个审"自 2026-11-18 起
+        // 完全失效（静默返回 reviewed:0）。改用 forge 同款事件标志：
+        // 只有 req 'aborted' / res 'close'（未正常结束）才算真断开。
+        const clientGone = (() => {
+          let gone = false;
+          if (req && typeof req.on === 'function') req.on('aborted', () => { gone = true; });
+          if (res && typeof res.on === 'function') res.on('close', () => { if (!res.writableEnded) gone = true; });
+          return () => gone || (!!res && res.writableEnded === false && !!res.destroyed);
+        })();
         const maxCalls = Math.max(1, Math.min(Number(body.maxCalls) || 60, 200));   // 硬上限
         const queue = prep.batches.slice(0, maxCalls);
+        // 2026-11-18 修（P2）：加总预算。原来只有单次 60s 超时 —— 60 次可跑 1 小时、
+        // maxCalls=200 可跑 3.3 小时，全程持续计费；唯一的刹车是"客户端断开"。
+        const budgetStart = Date.now();   // 2026-11-27 修（P3）：用起点 + expiredSince 判总预算，回拨不失效
         for (const batch of queue) {
-          if (req.destroyed || res.writableEnded) { aborted = true; break; }   // 客户端断开就停
+          if (clientGone()) { aborted = true; break; }   // 客户端断开就停
+          if (expiredSince(budgetStart, 10 * 60 * 1000)) { aborted = true; break; }  // 总预算用完就停（回拨也判超时）
           const ac = new AbortController();
           const timer = setTimeout(() => ac.abort(new Error('单文件审阅超时（60s）')), 60000);
           try {
@@ -541,7 +580,10 @@ export function doctorRoutes(deps, shared) {
               } catch { /* ignore */ }
               continue;
             }
-            rawReplies[batch.file] = text;
+            // 2026-11-19 修（第四轮 P2）：回包键从 batch.file 改为每批唯一的
+            // batch.key —— 同文件拆多批时 file 相同，后批覆盖前批，mergeVerdicts
+            // 再把同一份回复套到每一批上（真问题标成误报、误报标成真问题）。
+            rawReplies[batch.key || batch.file] = text;
             reviewed++;
             // 进度推送：UI 可实时看到审到哪了（不必干等全部审完）
             try { emit?.('doctor-triage', { file: batch.file, done: reviewed + failed, total: queue.length }); } catch { /* 推送失败不影响结果 */ }

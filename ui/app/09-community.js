@@ -35,6 +35,12 @@ function showUploadToast(title, url, { onClose } = {}) {
       <button class="ut-close" type="button" aria-label="关闭" title="关闭">×</button>
     </div>
     <a class="ut-link" href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`;
+  // 2026-11-19 修（首轮 P3）：href 过滤协议 —— esc() 防住属性逃逸但不防
+  // javascript: 伪协议。来源是可信后端的 /api/update-check，风险低，防御性收口：
+  // 只放行 http(s)，否则不渲染链接只显示纯文本。
+  if (!/^https?:\/\//i.test(String(url || ''))) {
+    el.querySelector('.ut-link').outerHTML = `<span class="ut-link">${esc(url)}</span>`;
+  }
   document.body.appendChild(el);
   el.querySelector('.ut-close').addEventListener('click', () => { el.remove(); onClose?.(); });
 }
@@ -1107,7 +1113,7 @@ function openInstallCodeModal() {
     const token = {};
     const task = (async () => {
       try {
-        const r = await api('/api/market/verify', { method: 'POST', body: JSON.stringify({ codes: [code] }) });
+        const r = await api('/api/market/verify', { method: 'POST', body: JSON.stringify({ codes: [code] }), timeoutMs: 20000 });
         const hit = (r.results || [])[0];
         const cur = findRow(rowId);
         if (!cur || cur.code !== code) return;   // 期间被删/改过，丢弃结果
@@ -1169,7 +1175,8 @@ function openInstallCodeModal() {
 
   // Enter 直接当"填完了"：旧实现压根没绑 Enter，粘贴完敲回车什么都不发生。
   rowsBox.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
+    // 中文输入法用 Enter 选候选词时不要当作"填完了"（会 blur、打断组字）
+    if (e.key !== 'Enter' || e.isComposing) return;
     const inp = e.target.closest?.('.ic-input');
     if (!inp) return;
     e.preventDefault();   // 别让回车冒泡成"提交/关闭弹窗"
@@ -1209,8 +1216,21 @@ function openInstallCodeModal() {
       statusBox.textContent = '正在校验口令…';
       await Promise.all(pendings.map((p) => Promise.resolve(p).catch(() => {})));
       btn.disabled = false;
+      // 校验期间用户可能已关窗：不再继续批量安装。
+      if (overlay._closingDone || !overlay.isConnected) return;
     }
-    const ready = codeRows.filter((r) => r.status === 'ok' && r.entry);
+    // 2026-11-25 修（P2）：同一口令填两行会重复下载；先按 code 去重。
+    const ready = [];
+    {
+      const seenCodes = new Set();
+      for (const r of codeRows) {
+        if (r.status !== 'ok' || !r.entry) continue;
+        const code = String(r.code || '');
+        if (!code || seenCodes.has(code)) continue;
+        seenCodes.add(code);
+        ready.push(r);
+      }
+    }
     if (!ready.length) {
       statusBox.textContent = '还没有成功对接的口令（先把口令填对，等它变绿带 ✅）。';
       return;
@@ -1218,15 +1238,33 @@ function openInstallCodeModal() {
     btn.disabled = true;
     let installed = 0;
     let staged = 0;
+    let aborted = false;
     let firstStaged = '';   // 批量里第一个进了暂存区的草稿 —— 装完直接送它去适配
     const notes = [];
     for (const r of ready) {
+      // 2026-11-23 修（P2）：关窗（×/Esc/取消确认丢弃）后不要继续往下装 ——
+      //   旧实现会把剩余包静默下载进暂存区，界面却已经没了。
+      if (overlay._closingDone || !overlay.isConnected) { aborted = true; break; }
+      // 2026-11-25 修（P2）：批量开始后用户仍可能点行内 🗑 删除。原实现用循环前的
+      //   快照继续装，已删除的口令照样下载/建草稿。每轮复查该行是否还在。
+      const live = findRow(r.rowId);
+      if (!live || live.status !== 'ok' || !live.entry) {
+        notes.push(`${r.entry?.name || r.code} 已跳过（该行已被删除或失效）`);
+        continue;
+      }
       statusBox.textContent = `正在下载 ${installed + staged + 1}/${ready.length}：${r.entry?.name || r.code}…`;
       try {
         const res = await api('/api/market/install', {
           method: 'POST',
-          body: JSON.stringify({ code: r.code, entry: r.entry })
+          body: JSON.stringify({ code: r.code, entry: r.entry }),
+          // 与单条安装路径（16-market.js）一致：大包下载可能到分钟级
+          timeoutMs: 120000
         });
+        // 2026-11-22 修（P2）：`{ok:false}` 不能被计成 installed++（后端拒绝时仍是 200）。
+        if (res && res.ok === false) {
+          notes.push(`${r.entry?.name || r.code} 安装失败：${res.error || '包被拒绝'}`);
+          continue;
+        }
         // 2026-10-22：下载 ≠ 安装。包先进锻造台暂存区并过闸，等人工确认才落盘。
         if (res?.pending) {
           staged++;
@@ -1251,23 +1289,34 @@ function openInstallCodeModal() {
         notes.push(`${r.entry?.name || r.code} 安装失败：${e?.message || e}`);
       }
     }
+    if (aborted) {
+      // 用户已关窗：不再推动界面（节点已移除），也不再刷新页面。
+      if (overlay.isConnected) {
+        statusBox.textContent = `已中止（窗口已关闭）：已安装 ${installed} 个，待确认 ${staged} 个，剩余未处理。`
+          + (notes.length ? `\n${notes.join('；')}` : '');
+      }
+      return;
+    }
     statusBox.textContent = (installed || staged)
       ? `处理完成：已安装 ${installed} 个，待你确认 ${staged} 个。${notes.join('；')}`
         + (staged ? '　→ 待确认的包都在暂存区，点下面的「去锻造台确认安装」继续。' : '')
       : `全部失败。${notes.join('；')}`;
-    btn.disabled = false;
+    // 2026-11-25 审修（P2）：按钮重新启用原先放在两次 await 之前，而 icFinished
+    // 闸门在 await 之后才置位 —— 中间窗口二次点击会重入整批安装（重复下载+重复
+    // 暂存）。现在统一挪到所有 await 之后，并与 icFinished 同处一段，消除窗口。
     if (installed) {
       // 刷新两个页签（安装的类型可能在另一页）
       await loadModulePage('skill', { rescan: true }).catch(() => {});
       await loadModulePage('plugin', { rescan: true }).catch(() => {});
     }
+    // 不自动关窗（2026-11-11，审查 P1-4）：结果清单里带着每个包的成功/失败原因，
+    // 原来 1.2 秒后连弹窗一起关掉，用户想确认"到底哪个失败了、为什么"已无处可查。
+    // 2026-11-25：收尾对所有结果生效，避免"全部失败"路径按钮永久禁用或再次重入。
+    icFinished = true;
+    btn.disabled = false;
+    btn.textContent = '关闭';
+    btn.classList.remove('btn-primary');
     if (installed || staged) {
-      // 不自动关窗（2026-11-11，审查 P1-4）：结果清单里带着每个包的成功/失败原因，
-      // 原来 1.2 秒后连弹窗一起关掉，用户想确认"到底哪个失败了、为什么"已无处可查。
-      icFinished = true;
-      btn.disabled = false;
-      btn.textContent = '关闭';
-      btn.classList.remove('btn-primary');
       if (firstStaged) {
         const go = document.createElement('button');
         go.className = 'btn btn-primary';
@@ -1339,6 +1388,11 @@ async function openMarketUploadModal(kind, moduleId) {
       `<button class="btn btn-primary" id="mu-login-go">${isLogin ? '登录' : '注册并登录'}</button>
        <button class="btn" id="mu-login-cancel">取消</button>`);
     const doLogin = async () => {
+      // 2026-11-19 修（第三轮 P3）：按钮 disabled 后，密码框 Enter 路径原来
+      // 不检查 —— 请求在途时连按 Enter 可触发并发登录请求。与 go.disabled
+      // 的防连点口径对齐。
+      const goBtn = overlay.querySelector('#mu-login-go');
+      if (goBtn?.disabled) return;
       const loginId = overlay.querySelector('#mu-username')?.value.trim() || '';
       const displayName = overlay.querySelector('#mu-displayname')?.value.trim() || '';
       const password = overlay.querySelector('#mu-password')?.value || '';
@@ -1366,10 +1420,10 @@ async function openMarketUploadModal(kind, moduleId) {
     };
     overlay.querySelector('#mu-login-go')?.addEventListener('click', doLogin);
     overlay.querySelector('#mu-password')?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && isLogin) doLogin();
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229 && isLogin) doLogin();
     });
     overlay.querySelector('#mu-password2')?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') doLogin();
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) doLogin();
     });
     overlay.querySelector('#mu-login-cancel')?.addEventListener('click', () => closeModelModal(overlay));
     overlay.querySelector('#mu-switch-mode')?.addEventListener('click', () => renderLoginStep(isLogin ? 'register' : 'login'));
@@ -1443,12 +1497,23 @@ async function openMarketUploadModal(kind, moduleId) {
         go.disabled = false;
         return;
       }
+      // 弹窗可能在验证码等待期间被取消/关闭（captcha 要先拉脚本，能等好几秒）。
+      // 此时不该继续静默上传：用户已经反悔了，上传成功也只会写进已移除的 DOM，
+      // 界面上没有任何提示（2026-11-20 修 P2）。
+      if (overlay._closingDone || !overlay.isConnected) return;
       msg.textContent = '正在打包并上传…';
+      // 2026-11-25 修（P2）：上传阶段关窗/取消要真正中止请求。原实现只在
+      //   验证码阶段后判一次活，上传成功后仍会 setBody 到已移除的节点 ——
+      //   用户以为取消了，实际包已进入待审核。
+      const pubAc = new AbortController();
+      overlay.__onClose = () => { try { pubAc.abort(new Error('窗口已关闭')); } catch { /* ignore */ } };
       try {
         await api('/api/market/publish', {
           method: 'POST',
-          body: JSON.stringify({ kind, id: moduleId, displayName, description, accountUsername, captchaVerifyParam })
+          body: JSON.stringify({ kind, id: moduleId, displayName, description, accountUsername, captchaVerifyParam }),
+          signal: pubAc.signal
         });
+        if (pubAc.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
         setBody(`
           <div class="hint" style="margin:8px 0">
             ✅ 上传完成！<b>${esc(moduleId)}</b> 已进入<b>待审核</b>状态 ——
@@ -1458,9 +1523,12 @@ async function openMarketUploadModal(kind, moduleId) {
           `<button class="btn" id="mu-done">知道了</button>`);
         overlay.querySelector('#mu-done')?.addEventListener('click', () => closeModelModal(overlay));
       } catch (e) {
+        if (pubAc.signal.aborted || overlay._closingDone || !overlay.isConnected) return;
         // 409（id 重复）等服务端错误直接显示人话文案
         msg.textContent = `${e?.message || e}`;
         go.disabled = false;
+      } finally {
+        overlay.__onClose = null;
       }
     });
   };

@@ -53,6 +53,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+// package.json「补丁带不动」字段的结构化比对：与 make-patch.mjs 共用同一份实现，口径永不漂移。
+import { packageCriticalChanges } from './lib/pkg-dep-diff.mjs';
+// 版本判据与 make-patch 共用同一份（见该模块头注释：两边各写一套曾导致基线分叉）
+import { isValidVersion, splitVersion, cmpSemver, compareBaselineAdjacency, pickPrevVersionTagFromList }
+  from './lib/release-version.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(HERE, '..');            // resources/app（= git 仓库根）
@@ -99,6 +104,7 @@ function readJsonAt(ref, file) {
   catch { return null; }
 }
 
+
 /** 只读文件开头若干字节；用于 436KB 级的 CHANGELOG，不值得整读。 */
 function readHeadText(target, bytes) {
   try {
@@ -115,65 +121,12 @@ function readHeadText(target, bytes) {
   }
 }
 
-// ── 版本号解析：必须与客户端 src/app.js 的 compareSemver 完全同构 ───────────
-// 坑（2026-11-14 实测）：本项目版本号是**四段式**（0.4.9.4），而线上 version.json
-// 历史上只有三段（0.4.0）。客户端为此把段数改成取 max(len) 逐段比较 —— 本脚本若
-// 写死三段，第一件事就是把 v0.4.9.4 判成"非规范 tag"直接拒绝发布。
-// 所以这里照搬同一套语义：按 . 切段、逐段 parseInt（非数字按 0）、段数取两侧最大值。
-// 校验口径一旦与客户端分裂，"本地全绿、用户收不到"就会重新出现。
-function isValidVersion(value) {
-  const s = String(value || '').trim();
-  return /^v?\d+(?:\.\d+)+$/.test(s);      // 至少两段，且每段都是纯数字
-}
-
-function splitVersion(value) {
-  return String(value || '').trim().replace(/^v/i, '').split('.')
-    .map((x) => parseInt(x, 10) || 0);
-}
-
-function cmpSemver(a, b) {
-  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-    const x = a[i] || 0;
-    const y = b[i] || 0;
-    if (x !== y) return x - y;
-  }
-  return 0;
-}
-
-/**
- * 基线相邻性分三档（2026-11-14 修订）：跨段发布（0.4.9.x → 0.4.10.0）时 v0.4.9.3
- * 恰恰就是上一版，其用户能正常吃补丁 —— 报 warn 属误报，而常态误报会稀释其它真警告。
- *   'adjacent' 前缀相同、末段差 1  → 静默
- *   'gap'      前缀相同、末段跳号  → warn（真信号：中间版本可能没打 tag）
- *   'cross'    前缀不同（跨段发布）→ note 一行事实，不占警告位
- * 段数不同的情况（三段 vs 四段）按 0 补齐到等长再比。
- */
-function compareBaselineAdjacency(prev, cur) {
-  const n = Math.max(prev.length, cur.length);
-  const a = [...prev, ...Array(n - prev.length).fill(0)];
-  const b = [...cur, ...Array(n - cur.length).fill(0)];
-  const samePrefix = a.slice(0, n - 1).every((v, i) => v === b[i]);
-  if (!samePrefix) return 'cross';          // 跨段：正常 minor/major 发布
-  const gap = b[n - 1] - a[n - 1];
-  if (gap === 1) return 'adjacent';
-  return 'gap';                             // 同前缀但跳号
-}
-
-/**
- * 兼容矩阵里两个 tag 同父提交时也要挑对：枚举所有可达 tag → 只认版本形态 → 取数值最大。
- * 不枚举 describe 的原因见第 4 节的注释（fnmatch 吞 -hotfix、describe 取"最近"而非"最高"）。
- */
+// 版本号解析与基线选择已收敛到 ./lib/release-version.mjs —— make-patch 共用同一份，
+// 避免两边算法分叉（详见该模块头注释与本文件第 4 节）。
 function pickPrevVersionTag(commitish) {
   const listed = tryGit('tag', '--list', '--merged', commitish);
   if (!listed.ok || !listed.out) return '';
-  let best = '';
-  let bestV = null;
-  for (const name of listed.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)) {
-    if (!isValidVersion(name)) continue;        // baseline / hotfix-x / v0.4.9.4-hotfix 天然出局
-    const v = splitVersion(name);
-    if (!bestV || cmpSemver(v, bestV) > 0) { best = name; bestV = v; }
-  }
-  return best;
+  return pickPrevVersionTagFromList(listed.out);
 }
 
 // ── 1. 定位 tag ───────────────────────────────────────────────────────────
@@ -286,7 +239,9 @@ if (verDoc && !String(verDoc.notes || '').trim()) {
 // false-pass）；末尾用 (?![\d.]) 而不是 \b —— \b 在 "0.4.9.4" 后紧跟中文时会失效，
 // 而且 0.4.9.41 也不该被 0.4.9.4 命中。
 if (tag && isValidVersion(versionOfTag)) {
-  const changelogHead = readHeadText(path.join(APP_DIR, 'CHANGELOG.md'), 8 * 1024);
+  // 2026-11-23 修（P3）：读全文而非前 8KB。CHANGELOG 已 436KB，新版本条目若排在
+  // 8KB 之后（顶部有大段说明）会误报缺条目。全文读取一次的成本可忽略。
+  const changelogHead = readHeadText(path.join(APP_DIR, 'CHANGELOG.md'), 1024 * 1024);
   const escapedVer = versionOfTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const headingRe = new RegExp(`^#{1,3}\\s+v?${escapedVer}(?![\\d.])`, 'm');
   // 补发旧 tag 时跳过这条检查：CHANGELOG 只读顶部 8KB，而旧版本条目在文件深处
@@ -413,17 +368,22 @@ if (prevTag) {
       note(`跨版本段发布    ${prevTag} → ${versionOfTag}（补丁只覆盖 ${prevTag} 用户，其余走全量）`);
     }
   }
-  const depDiff = tryGit('diff', '-U0', `${prevTag}..${tag}`, '--', 'package.json');
-  if (depDiff.ok && depDiff.out) {
-    const depKeys = ['"dependencies"', '"devDependencies"', '"engines"', '"type"', '"main"', '"imports"', '"exports"'];
-    const changed = depDiff.out.split(/\r?\n/)
-      .filter((line) => /^[+-]/.test(line) && !/^\+\+\+|^---/.test(line));
-    const hit = depKeys.filter((key) => changed.some((line) => line.includes(key)));
+  // 2026-11-17 修：原实现用 `git diff -U0` 文本行 includes 判断，只改依赖块内部条目版本会漏判。
+  // 改为结构化 JSON 比对（与 make-patch.mjs 的 packageCriticalChanges 完全一致）。
+  const prevPkg = readJsonAt(prevTag, 'package.json');
+  const headPkg = readJsonAt(tag, 'package.json');
+  if (prevPkg && headPkg) {
+    const hit = packageCriticalChanges(prevPkg, headPkg);
     if (hit.length) {
       depChanged = true;
       warn(`本版改动了 package.json 的 ${hit.join(' / ')} 字段：必须发全量包，补丁会被 make-patch 拒绝`,
         '这不只是依赖问题：入口 main / 模块类型 type / engines 变了，补丁覆盖过去会让新旧两半对不上；请照常上传 <版本>.zip');
     }
+  } else {
+    // 读不到基线或当前包的 package.json 时不再静默跳过 —— 那会让依赖门禁悄悄失效。
+    // verify 是警告级门禁（make-patch 那边已 fail-close 拒绝出补丁），这里至少让维护者看见。
+    warn('无法读取基线或当前 tag 的 package.json，依赖变更门禁未能执行',
+      '确认 tag 与基线 tag 都在本地（git fetch --tags --force origin），且两份提交上都存在 package.json；make-patch 会在读不到基线时直接拒绝出补丁');
   }
 } else if (tagExists) {
   note('上一个 tag       （无，本次视为首个版本：只能发全量包）');

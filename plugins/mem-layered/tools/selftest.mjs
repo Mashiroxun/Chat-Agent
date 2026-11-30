@@ -928,6 +928,9 @@ console.log('\nE. 端到端接线（假宿主目录 + import index.js）');
     `export const DATA_DIR = ${JSON.stringify(dataDir)};\nexport const ROOT = ${JSON.stringify(appDir)};\n`,
     'utf8'
   );
+  // 2026-11-20：假宿主也要有 src/elapsed.js —— lib/*.js 会 import 它；
+  // 漏了会让「端到端接线」在 import index.js 时直接 ERR_MODULE_NOT_FOUND。
+  fs.copyFileSync(path.join(PLUGIN_DIR, '..', '..', 'src', 'elapsed.js'), path.join(srcDir, 'elapsed.js'));
 
   const mod = await import(pathToFileURL(path.join(plugDir, 'index.js')).href);
   const envMod = await import(pathToFileURL(path.join(plugDir, 'lib', 'env.js')).href);
@@ -1429,6 +1432,8 @@ console.log('\nG. 引擎冲突自检（内置「分层会话记忆」仍开启�
       `export const DATA_DIR = ${JSON.stringify(data2)};\nexport const ROOT = ${JSON.stringify(app2)};\n`,
       'utf8'
     );
+    // 同上：假宿主缺 elapsed.js 时 import index.js 会直接失败。
+    fs.copyFileSync(path.join(PLUGIN_DIR, '..', '..', 'src', 'elapsed.js'), path.join(app2, 'src', 'elapsed.js'));
     const mod2 = await import(pathToFileURL(path.join(plug2, 'index.js')).href);
     mod2.setup({
       config: () => ({ ...defaults() }),
@@ -2614,18 +2619,18 @@ console.log('\nI. 即插即用审计（manifest / 权限白名单 / 依赖 / 路
     assert.equal(bad.length, 0, `出现裸模块名（装到别的机器上会 MODULE_NOT_FOUND）：\n      ${bad.join('\n      ')}`);
   });
 
-  ok('I5 每个相对 import 都能解析到真实文件，且不越出插件目录', () => {
+  ok('I5 每个相对 import 都能解析到真实文件，且不越出插件目录（内置插件允许读宿主 src/）', () => {
     const bad = [];
+    // 内置插件允许 import 宿主的 src/（env.js 读 config、libs 读 elapsed）——
+    // 它是"随宿主分发"的模块，不是市场第三方包；除 src/ 外仍禁止越出插件目录。
+    const HOST_SRC = path.resolve(PLUGIN_DIR, '..', '..', 'src') + path.sep;
     for (const f of listSourceFiles()) {
       const s = fs.readFileSync(f, 'utf8');
       for (const m of s.matchAll(/\bfrom\s+['"](\.[^'"]+)['"]/g)) {
         const target = path.resolve(path.dirname(f), m[1]);
-        // ⚠️ lib/env.js 故意 import 宿主的 ../../../src/config.js —— 这是唯一允许越界的例外：
-        //    它是"跟宿主拿 DATA_DIR"的正道，自己拼路径会在多 profile 下写错目录。
         const relToPlugin = path.relative(PLUGIN_DIR, target);
         const outside = relToPlugin.startsWith('..');
-        if (outside) {
-          if (rel(f) === 'lib/env.js' && m[1] === '../../../src/config.js') continue;
+        if (outside && !target.startsWith(HOST_SRC)) {
           bad.push(`${rel(f)} → ${m[1]}（越出插件目录）`);
           continue;
         }

@@ -21,6 +21,16 @@ const MAX_TODOS = 60;
 const DEFAULT_EXPIRE_MIN = 120;
 const MAX_EXPIRE_MIN = 7 * 24 * 60;
 
+/**
+ * 2026-11-25 覆盖盲区修复：QQ 号（尤其私聊会话号）可能是负数。写入侧统一取
+ * 绝对值，读取匹配侧也必须走同一规则，否则负号绑定的待办"记下了"却永远
+ * 不会被注入提示词（直到过期）。写入/匹配共用本函数，杜绝口径漂移。
+ */
+function normUid(v) {
+  const s = String(v ?? '').trim();
+  return /^-?\d{5,15}$/.test(s) ? String(Math.abs(Number(s))) : s;
+}
+
 export class Pending {
   /**
    * @param {string} root 数据根（<DATA_DIR>/memory-v3）
@@ -62,9 +72,9 @@ export class Pending {
     // "用户要 1 分钟" —— 模型传个 null 就变成"记下来一分钟就忘"。
     const mins = num(expireInMinutes, DEFAULT_EXPIRE_MIN, 1, MAX_EXPIRE_MIN);
     const now = Date.now();
-    // QQ 号可能是负数（私聊会话号），统一取绝对值
+    // QQ 号可能是负数（私聊会话号），统一取绝对值（与 list() 共用 normUid）
     const rawUid = String(userId || '').trim();
-    const fixedUid = /^-?\d{5,15}$/.test(rawUid) ? String(Math.abs(Number(rawUid))) : '';
+    const fixedUid = /^-?\d{5,15}$/.test(rawUid) ? normUid(rawUid) : '';
 
     const todos = this.#read();
     const existing = todos.find(
@@ -104,9 +114,15 @@ export class Pending {
     const needle = String(text || '').replace(/\s+/g, ' ').trim().toLowerCase();
     if (!needle) return { ok: false, error: '需要待办内容（可以只写几个关键词）' };
     const key = String(chatKey || '');
+    // 2026-11-26 终审（P3）：原来是 `!key || ...` —— chatKey 为空时 inChat 恒真，
+    //   于是一次没带 chatKey 的调用可以销掉**任意群**的那条待办（add() 早就
+    //   强制要求 chatKey，这里却放宽，两个方法口径不一致）。与 add 对齐：fail-closed。
+    if (!key) return { ok: false, error: '缺少 chatKey（待办按会话隔离，销掉时必须指明是哪个会话）' };
     const todos = this.#read();
 
-    const inChat = (t) => !key || String(t.chatKey) === key;
+    // 严格相等：chatKey 为空的脏数据（旧版本写入/外部改写）不再被任何会话认领，
+    // 否则同一条会同时出现在所有群里，谁都能把它销掉。
+    const inChat = (t) => String(t.chatKey || '') === key;
     let idx = todos.findIndex((t) => inChat(t) && String(t.text).toLowerCase() === needle);
     if (idx < 0) {
       idx = todos.findIndex((t) => inChat(t) && String(t.text).toLowerCase().includes(needle));
@@ -124,11 +140,18 @@ export class Pending {
   /** 未过期的待办（已按"绑人优先 + 快到期的在前"排序）。 */
   list({ chatKey = null, personIds = [], limit = 5 } = {}) {
     const now = Date.now();
-    const people = new Set((personIds || []).map(String).filter(Boolean));
+    // 2026-11-26 终审（P3）：没有 chatKey 就不返回任何待办（fail-closed）。
+    //   原来 `if (chatKey && t.chatKey && ...)` 对 `t.chatKey` 为空的记录直接放行，
+    //   那条脏数据会被渲染进**每一个**会话 —— 与 done() 的宽松匹配叠加，等于
+    //   任何群都能看到并销掉同一条待办。待办按会话隔离，缺 key 就当作"没有"。
+    const key = String(chatKey || '');
+    if (!key) return [];
+    // 2026-11-25 修：personIds 也走 normUid，与写入侧口径一致（负号待办能匹配上）
+    const people = new Set((personIds || []).map(normUid).filter(Boolean));
     return this.#read()
       .filter((t) => {
         if (t.expiresAt && Number(t.expiresAt) <= now) return false;
-        if (chatKey && t.chatKey && String(t.chatKey) !== String(chatKey)) return false;
+        if (String(t.chatKey || '') !== key) return false;
         // 绑了人的待办：只有该人出现在本轮才拿出来
         if (t.userId) {
           if (!people.size) return false;

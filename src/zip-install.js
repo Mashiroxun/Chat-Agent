@@ -7,6 +7,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { inflateRawSync } from 'node:zlib';
 import { SKILL_API_VERSION } from './skills/manifest.js';
+import { getConfig } from './config.js';
 
 // r92：与 module-import.js 的黑名单对齐（原先漏 com/msi/scr/lnk 四种可执行
 // 后缀 —— 不构成逃逸，落地层有 relCheck，但两条安装路径的口径应该一致）。
@@ -83,6 +84,75 @@ function precheckManifest(manifestData, keptRel) {
   return { id };
 }
 
+/** 读取随包内置模块的目录名集合（用于阻止导入包覆盖内置模块）。 */
+function readBuiltinDirs(root) {
+  const out = new Set();
+  try {
+    const j = JSON.parse(fs.readFileSync(path.join(root, 'builtin-modules.json'), 'utf8'));
+    for (const m of (Array.isArray(j?.modules) ? j.modules : [])) {
+      const dir = String(m?.dir || m?.id || '').trim();
+      if (dir) out.add(dir);
+    }
+  } catch { /* 没有基线文件：不做额外限制 */ }
+  return out;
+}
+
+/**
+ * 读一个已安装模块目录的清单 id（找不到/坏 JSON 返回空串）。
+ * 用于"重装同一插件 = 升级覆盖"的判定：清单 id 比目录名可靠（市场包和
+ * 用户手工改过的目录名经常不一致）。
+ */
+function readInstalledModuleId(dir) {
+  for (const name of ['plugin.json', 'skill.json']) {
+    try {
+      let text = fs.readFileSync(path.join(dir, name), 'utf8');
+      if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+      const raw = JSON.parse(text);
+      const id = String(raw?.id ?? '').trim();
+      if (id) return id;
+    } catch { /* 换下一个清单名 */ }
+  }
+  return '';
+}
+
+/** 在 baseDir 下按清单 id 找已安装目录（返回绝对路径或空串）。 */
+function findInstalledDirById(baseDir, id) {
+  const want = String(id || '').trim();
+  if (!want) return '';
+  let ents;
+  try { ents = fs.readdirSync(baseDir, { withFileTypes: true }); } catch { return ''; }
+  for (const ent of ents) {
+    if (!ent.isDirectory() || ent.name.startsWith('.')) continue;
+    const full = path.join(baseDir, ent.name);
+    if (readInstalledModuleId(full) === want) return full;
+  }
+  return '';
+}
+
+/** 把 kept 里的条目写进 target（含路径穿越二次校验）。 */
+function writeEntries(target, kept) {
+  for (const item of kept) {
+    // 二次防线：拼接结果必须仍在 target 内（解析后 path.relative 检查）
+    const dest = path.join(target, ...item.rel.split('/'));
+    const relCheck = path.relative(target, dest);
+    // 2026-11-25 修（P3）：`startsWith('..')` 把合法文件名 `..foo.js`、`..config`
+    // 也当成路径穿越（path.relative 返回 '..foo.js'，以 '..' 开头）。正确判据是
+    // 恰好等于 '..' 或以 '../' 开头（Windows 上分隔符也会被 path.relative 规范化）。
+    if (relCheck === '..' || relCheck.startsWith('../') || relCheck.startsWith('..\\') || path.isAbsolute(relCheck)) {
+      throw new Error(`安装包包含非法路径：${item.rel}`);
+    }
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, item.data);
+  }
+}
+
+/** 清空目录内容但保留目录本身（Windows 上避免改名被 watch 句柄挡住）。 */
+function clearDirContents(dir) {
+  for (const ent of fs.readdirSync(dir)) {
+    fs.rmSync(path.join(dir, ent), { recursive: true, force: true });
+  }
+}
+
 /**
  * 解压安装到 <root>/skills/ 或 <root>/plugins/ 下的一个目录。
  *
@@ -136,15 +206,22 @@ export async function unzipToModuleDir(buffer, { root, type, preferId = '' }) {
   // 不在模块根下的条目（仓库根的 README/LICENSE/.gitignore 这类包装层杂物）
   // 直接丢弃 —— 留着反而会在模块目录里堆一层没有的嵌套。
   let dirName = manifestDirName || '';   // 有清单时用清单所在目录名（嵌套多深都是它）
+  let manifestId = '';                   // 清单 id：重装/升级时用它找回同一模块的旧目录
   let kept = [];   // [{ rel, data }]
   if (manifestDepth >= 0) {
-    const hit = entries.find((e) => {
-      for (const want of manifestNames) {
-        if (e.name !== want && !e.name.endsWith('/' + want)) continue;
-        if (e.name.split('/').length - 1 === manifestDepth) return true;
-      }
-      return false;
-    });
+    // 2026-11-26 修（P2）：原来用 `entries.find(…)` 按 **zip 条目顺序** 挑清单，
+    // 而上面定 manifestDepth 时是按 manifestNames 的**优先级**挑的 —— 同一函数
+    // 两跳口径不一致。双清单包（同时带 plugin.json 与 skill.json）里，预检校验的
+    // 可能不是实际当模块根的那一份。改为与上面同一优先级：先按 manifestNames
+    // 外层循环，再在该清单名下找最浅的那个。
+    let hit = null;
+    for (const want of manifestNames) {
+      hit = entries.find((e) => {
+        if (e.name !== want && !e.name.endsWith('/' + want)) return false;
+        return e.name.split('/').length - 1 === manifestDepth;
+      });
+      if (hit) break;
+    }
     const segs = hit ? hit.name.split('/') : [];
     const prefix = manifestDepth > 0 ? segs.slice(0, manifestDepth).join('/') + '/' : '';
     for (const e of entries) {
@@ -154,7 +231,7 @@ export async function unzipToModuleDir(buffer, { root, type, preferId = '' }) {
     }
     if (!kept.length) throw new Error('安装包结构异常（模块根目录下没有文件）');
     // ── 兼容性预检（落地前拦，见 precheckManifest 头注释）──
-    precheckManifest(hit.data, new Set(kept.map((k) => k.rel)));
+    manifestId = precheckManifest(hit.data, new Set(kept.map((k) => k.rel))).id;
   } else {
     // 没有清单 = 不是完整的可安装扩展（2026-10-19 起直接拒绝，不再落地）。
     // 旧行为是"剥统一根目录照装"，落地后 loader 报"缺少 skill.json / plugin.json"
@@ -169,24 +246,82 @@ export async function unzipToModuleDir(buffer, { root, type, preferId = '' }) {
   // 把未校验的 preferId 放进路径拼接。market.js 的 installByCode 现在也校验
   // id，这里是第二道防线。
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(dirName)) dirName = 'module';
+  // ── 重装即升级：清单 id 与已安装目录相同 → 原地替换，不再堆 foo_1 ──
+  // ⚠️ 2026-11-22 修（P1-19）：旧实现只看目录名是否已存在，然后一路 `_1/_2`。
+  //   用户装过 foo 再装 foo（市场更新/重新导入），旧目录永远不会被替换，
+  //   加载器又按 id 冲突保留旧版本 —— "装成功了但版本没变"就是这条造成的。
+  // 用清单 id 找回旧目录；替换前先整目录备份，失败恢复，避免半截安装。
+  //
+  // 2026-11-23 补：**内置模块绝不走这条覆盖路径**。导入包若自称 id=sticker，
+  //   旧逻辑会原地替换内置表情插件，随后基线指纹不匹配、信任闸拒绝加载，
+  //   用户看到"装完插件坏了"。内置模块升级只能用模块页的「升级扩展」。
+  const builtinDirs = readBuiltinDirs(root);
+  if ((manifestId && builtinDirs.has(manifestId)) || builtinDirs.has(dirName)) {
+    throw new Error(`「${manifestId || dirName}」是随包内置模块，导入包不能覆盖它；`
+      + '如需升级内置模块，请到模块页使用「升级扩展」。');
+  }
+  // 2026-11-28 修（P1）：已信任的扩展也不能被导入包原地覆盖 —— 信任是按目录名
+  //   记录的，覆盖内容后会跳过高危代码扫描（trustedPlugins 直接 ok），等于让
+  //   攻击者借一个已信任目录执行任意代码。要更新请先取消信任或换 id 新装。
+  const trustedDirs = new Set((getConfig().trustedPlugins || []).map(String));
+  const existingTrusted = manifestId ? findInstalledDirById(baseDir, manifestId) : '';
+  if (existingTrusted && trustedDirs.has(path.basename(existingTrusted))) {
+    throw new Error(`「${path.basename(existingTrusted)}」是已信任的扩展，导入包不能原地覆盖；`
+      + '请先在扩展列表取消信任，或用不同的插件 id 新装。');
+  }
+  const upgradeTarget = manifestId ? findInstalledDirById(baseDir, manifestId) : '';
+  if (upgradeTarget) {
+    const backup = path.join(baseDir, `.${path.basename(upgradeTarget)}.backup-${process.pid}-${Date.now().toString(36)}`);
+    try {
+      fs.cpSync(upgradeTarget, backup, { recursive: true });
+    } catch (error) {
+      throw new Error(`升级前备份旧版本失败，已中止安装（旧版本未改动）：${error?.message ?? error}`);
+    }
+    try {
+      clearDirContents(upgradeTarget);
+      writeEntries(upgradeTarget, kept);
+      try {
+        fs.rmSync(backup, { recursive: true, force: true });
+      } catch (cleanupError) {
+        // 2026-11-26 修（P2）：旧实现完全吞掉这里的失败。备份是旧版本的完整
+        // 拷贝（含清单和入口），留在模块根下会被 plugin-loader 当正式模块加载 ——
+        // 加载侧现在已跳过 '.' 开头的目录，但残留不能静默：至少让用户知道有
+        // 一份旧代码留在磁盘上，且可能在下次重启前继续占着空间/触发文件监听。
+        console.warn(`[zip-install] 升级已完成，但旧版本备份目录清理失败（${cleanupError?.message ?? cleanupError}）：`
+          + `${backup}。它不会被自动加载，可在关闭应用后手动删除。`);
+      }
+      return path.basename(upgradeTarget);
+    } catch (error) {
+      // 恢复旧版本：先清掉半截新内容，再把备份拷回去。
+      try { clearDirContents(upgradeTarget); } catch { /* ignore */ }
+      try { fs.cpSync(backup, upgradeTarget, { recursive: true }); } catch { /* 恢复失败时保留备份目录供手工处理 */ }
+      throw new Error(`升级安装失败，已恢复旧版本：${error?.message ?? error}`);
+    }
+  }
+
   // 冲突递增
   let finalName = dirName;
   for (let n = 1; n <= 100; n++) {
     if (!fs.existsSync(path.join(baseDir, finalName))) break;
     finalName = `${dirName}_${n}`;
   }
+  // 2026-11-24 修（第五轮 P3）：递增耗尽后原先不再检测存在性，第 101 次安装直接写进
+  //   已存在的 dirName_100 —— writeEntries 只写不清，新旧插件文件混合，热重载加载
+  //   出错版/半截代码。改为明确拒装。
+  if (fs.existsSync(path.join(baseDir, finalName))) {
+    throw new Error(`目录名冲突过多：${dirName} 与 ${dirName}_1.._100 均已存在，拒绝安装（请手动清理插件目录下的同名目录后重试）`);
+  }
   const target = path.join(baseDir, finalName);
   fs.mkdirSync(target, { recursive: true });
 
-  for (const item of kept) {
-    // 二次防线：拼接结果必须仍在 target 内（解析后 path.relative 检查）
-    const dest = path.join(target, ...item.rel.split('/'));
-    const relCheck = path.relative(target, dest);
-    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
-      throw new Error(`安装包包含非法路径：${item.rel}`);
-    }
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, item.data);
+  // 2026-11-17 修（H12）：落地中途失败（畸形包里同一路径既作文件又作目录 →
+  // EISDIR，或磁盘满）原先直接抛出，留下半截插件目录，被 watchPlugins 扫到变成
+  // 误导性的加载错误。与 bundle.js 的 inspectBundle 失败回滚口径一致：整体清理。
+  try {
+    writeEntries(target, kept);
+  } catch (error) {
+    try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* ignore */ }
+    throw error;
   }
   return finalName;
 }
@@ -228,7 +363,19 @@ export function parseZip(buffer, limits = {}) {
     const extraLen = buffer.readUInt16LE(ptr + 30);
     const commentLen = buffer.readUInt16LE(ptr + 32);
     const localOff = buffer.readUInt32LE(ptr + 42);
-    const name = buffer.toString('utf8', ptr + 46, ptr + 46 + nameLen);
+    // 2026-11-26 积压修复（P3）：通用标志位 bit 11（0x800）表示文件名是 UTF-8。
+    // 原实现无条件按 UTF-8 解 —— Windows 上用系统工具/旧版打包器生成的中文名
+    // zip 通常不带这个标志，名字是 GBK，解出来乱码，manifest 里的引用就对不上。
+    // 与 check-package.mjs 的 GBK 名还原口径保持一致。
+    const flags = buffer.readUInt16LE(ptr + 8);
+    const nameBytes = buffer.subarray(ptr + 46, ptr + 46 + nameLen);
+    let name;
+    if (flags & 0x800) {
+      name = nameBytes.toString('utf8');
+    } else {
+      try { name = new TextDecoder('gbk').decode(nameBytes); }
+      catch { name = nameBytes.toString('utf8'); }   // 运行时不支持 gbk 时退回原行为
+    }
 
     // 目录条目（以 / 结尾）跳过
     if (!name.endsWith('/')) {

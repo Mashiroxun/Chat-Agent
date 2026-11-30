@@ -5,7 +5,9 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { DATA_DIR } from '../../../src/config.js';
 import { safeFetchBinary } from '../../../src/safe-fetch.js';
-import { detectImageExt } from '../../../src/image-type.js';
+// 2026-11-19 修（第十三轮 P2）：detectImageType 用于转存前的真实魔数校验——
+//   detectImageExt 对非图片字节兜底 .jpg，会把任意文件内容伪装成图片落盘外泄。
+import { detectImageType, detectImageExt } from '../../../src/image-type.js';
 import { withinWindow, expiredSinceFile } from '../../../src/elapsed.js';
 import {
   loadStickerStore, saveStickerStore, mergeStickerLibrary, isStickerFetchComplete,
@@ -111,7 +113,13 @@ function stickerImagesDir() {
  *    suitable output format"，连转都转不出来。
  */
 async function ffmpegInto(dest, src, extraArgs = [], timeoutMs = 15000) {
-  const tmpOut = path.join(path.dirname(dest), `.tmp_${path.basename(dest)}`);
+  // ⚠️ 2026-11-18 修（P2）：临时名带 pid + 随机后缀。原来是固定的
+  //   `.tmp_<basename>`：热重载时新旧两个 manager 会同时对同一张图跑 ffmpeg，
+  //   共用同一个临时文件 —— 其中一个 rename 成功，把交错写入的坏文件落成正式缓存，
+  //   而"缓存是否可用"只判存在且非空，于是永久破图。
+  const uniq = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const ext = path.extname(dest);
+  const tmpOut = path.join(path.dirname(dest), `.tmp_${uniq}_${path.basename(dest, ext)}${ext}`);
   try { fs.unlinkSync(tmpOut); } catch { /* 上一轮的残留，不存在也无所谓 */ }
   const ok = await runFfmpeg(
     ['-y', '-loglevel', 'error', '-i', src, ...extraArgs, tmpOut], timeoutMs
@@ -129,17 +137,28 @@ export function localStickerPath(raw) {
   let pathname;
   try { pathname = decodeURIComponent(new URL(value).pathname); } catch { return null; }
   if (/^\/[A-Za-z]:[\\/]/.test(pathname)) pathname = pathname.slice(1);
-  const root = path.resolve(stickerImagesDir()) + path.sep;
+  const rootDir = path.resolve(stickerImagesDir());
+  const root = rootDir + path.sep;
   const full = path.resolve(pathname);
   if (!full.toLowerCase().startsWith(root.toLowerCase())) return null;
+  // 2026-11-27 修（P3 深度防御）：路径字符串在 root 内不代表真实文件在 root 内。
+  // 若 sticker-images/ 里有指向库外的 symlink，旧实现会把外部文件当表情发出去。
+  // realpath 后再比一次；不存在的文件直接拒绝（本地表情必须是已存在的实体）。
+  let real;
   try {
-    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return null;
+    const realRoot = fs.realpathSync(rootDir) + path.sep;
+    real = fs.realpathSync(full);
+    if (!real.toLowerCase().startsWith(realRoot.toLowerCase())) return null;
+  } catch { return null; }
+  try {
+    const st = fs.statSync(real);
+    if (!st.isFile()) return null;
     // ⚠️ 必须校验**非空**（R130 修）：写入被中断会留下 0 字节的残骸，
     //   它"存在且是文件"，于是会被当成可用的本地转存 —— 表情从此永久发不出去
     //   （D2 每次同步都把它粘回来，也换不回远端直链）。
-    if (fs.statSync(full).size <= 0) return null;
+    if (st.size <= 0) return null;
   } catch { return null; }
-  return full;
+  return real;
 }
 
 export class StickerManager {
@@ -370,12 +389,18 @@ export class StickerManager {
       const url = String(e?.url || '').trim();
       if (!/^https?:/i.test(url)) continue;
       const sid = safeStickerId(e.id);
-      const tmp = path.join(dir, `.dl_${sid}`);
+      // 同 ffmpegInto：下载临时名也要带 pid + 随机，避免新旧 manager 写同一个文件
+      const tmp = path.join(dir, `.dl_${sid}_${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
       try {
         // 已有任意扩展名的图片缓存（GIF 会被转成 .jpg，见下）
-        const imgPath = ['.jpg', '.png', '.webp', '.jpeg', '.bmp']
+        const imgPaths = ['.jpg', '.png', '.webp', '.jpeg', '.bmp']
           .map((ext) => path.join(dir, `net_${sid}${ext}`))
-          .find((p) => isUsableFile(p)) || '';
+          .filter((p) => isUsableFile(p));
+        const imgPath = imgPaths[0] || '';
+        // 2026-11-24 修（P3）：同一 id 残留多个扩展名 = 内容换过类型（如 PNG 换 GIF）
+        //   或历史版本遗留，固定优先级会让旧文件永久抢占、新图永远不落地。
+        //   多扩展名时强制重下一次，下载分支会用新内容的真实扩展名覆盖并清掉旧文件。
+        const staleExt = imgPaths.length > 1;
         // 动图还要一份 mp4（详情页播动图用）。两种"不必再动"的状态：
         //   · mp4 已生成；
         //   · 上次尝试过但不是动图 / 转码失败 —— 用 .nomp4 标记记住，避免每次启动都重下。
@@ -383,7 +408,7 @@ export class StickerManager {
         // 原始字节没保存，判不出它原本是不是 GIF，只能重取一次。取完立刻留标记，只发生一次。
         const mp4Path = path.join(dir, `net_${sid}.mp4`);
         const mp4Settled = isUsableFile(mp4Path) || fs.existsSync(path.join(dir, `net_${sid}.nomp4`));
-        if (imgPath && mp4Settled) continue;
+        if (imgPath && mp4Settled && !staleExt) continue;
         netTried += 1;
         const res = await safeFetchBinary(url, 12 * 1024 * 1024, { timeoutMs: 10000 });
         const buf = res?.buffer;
@@ -396,7 +421,7 @@ export class StickerManager {
         const dest = path.join(dir, destName);
         if (isGif) {
           writeFileAtomic(tmp, buf);
-          if (!imgPath) {
+          if (staleExt || !isUsableFile(dest)) {
             await ffmpegInto(dest, tmp,
               ['-vframes', '1', '-vf', 'scale=320:-1:force_original_aspect_ratio=decrease']);
           }
@@ -410,8 +435,16 @@ export class StickerManager {
             try { fs.writeFileSync(path.join(dir, `net_${sid}.nomp4`), ''); } catch { /* ignore */ }
           }
         } else {
-          if (!imgPath) writeFileAtomic(dest, buf);
+          if (staleExt || !isUsableFile(dest)) writeFileAtomic(dest, buf);
           try { fs.writeFileSync(path.join(dir, `net_${sid}.nomp4`), ''); } catch { /* ignore */ }
+        }
+        // 2026-11-24 修（P3）：清掉同 id 的其它扩展名，避免下次 hydrate 又被旧文件抢占。
+        //   复核修：这段原先只在 else（非 GIF）分支里，GIF 的 dest 固定是 .jpg，
+        //   同 id 残留 .png 时 staleExt 恒真 → 每次启动重复下载+转码，旧图还继续抢占。
+        if (staleExt) {
+          for (const old of imgPaths) {
+            if (path.resolve(old) !== path.resolve(dest)) { try { fs.unlinkSync(old); } catch { /* ignore */ } }
+          }
         }
         if (isUsableFile(dest)) made += 1;
       } catch { /* 单张失败跳过，下次启动还会再试 */ }
@@ -502,6 +535,11 @@ export class StickerManager {
     return v === undefined ? 60 : Math.max(0, Number(v) || 0);
   }
 
+  /** 显式开启后才允许按“远端已移除”剪枝（默认关，见 isStickerFetchComplete 注释）。 */
+  get pruneRemovedOnSync() {
+    return this.config?.pruneRemovedOnSync === true;
+  }
+
   async sync(force = false) {
     if (!this.enabled) return { entries: this.entries, fromCache: true, disabled: true };
     const ttl = 60000;
@@ -527,9 +565,17 @@ export class StickerManager {
         }
         // 只有"这次拉取是完整的一份"才允许剪枝。拿满 count 条 = 后面还有，
         // 此时不在列表里的表情只是"没翻到"，删掉就是永久丢数据（含备注/标签/使用次数）。
-        const complete = isStickerFetchComplete(fetched.length, count);
+        // 2026-11-23 修（P2）：剪枝开关此前从未接线（allowPrune 永远是 false），
+        // 用户在 QQ 侧取消收藏后本地库只增不减 → 继续列出/发送已失效的死链。
+        // 现在由设置项显式开启（默认关：宁可留残留，也不冒整库误删的风险）。
+        const complete = isStickerFetchComplete(fetched.length, count, { allowPrune: this.pruneRemovedOnSync });
         const before = this.entries.length;
         const merged = mergeStickerLibrary(this.entries, fetched, { prune: complete });
+        // 本轮被剪枝的 id：mergeDiskStickerStore 从旧的磁盘全量库回加时要跳过它们，
+        // 否则刚剪掉的表情会在同一次同步内复活，剪枝功能完全失效。
+        const prunedIds = complete
+          ? new Set(this.entries.filter((e) => e?.source === 'qq' && !merged.some((m) => m.id === e.id)).map((e) => e.id))
+          : new Set();
         this.entries = merged;
         // D2：把被远端 url 覆盖掉的本地转存路径换回来（详见 #restoreLocalUrls 注释）
         const restored = this.#restoreLocalUrls();
@@ -538,7 +584,7 @@ export class StickerManager {
         // 否则"启动时快照 + 远端合并"的内存库会把外部脚本改过的 stickers.json
         // 整份盖回旧值（外部改动静默丢失）。详见 mergeDiskStickerStore。
         try {
-          const back = mergeDiskStickerStore(this.entries);
+          const back = mergeDiskStickerStore(this.entries, prunedIds);
           this.entries = back.entries;
           if (back.added || back.updated) {
             this.api.log(`表情库：并入磁盘外部改动（新增 ${back.added}、更新 ${back.updated} 条）`);
@@ -547,8 +593,9 @@ export class StickerManager {
         saveStickerStore(this.entries);
         this.pruneOrphanImages();
         if (fetched.length > 0) this.#noteSyncRecovered(fetched.length);
-        if (merged.length < before) {
-          this.api.log(`收藏同步：QQ 侧已移除 ${before - merged.length} 个表情，本地库同步删除`);
+        // 用写盘后的实际长度判断，避免磁盘并入把剪枝结果加回后仍误报"已删除"
+        if (this.entries.length < before) {
+          this.api.log(`收藏同步：QQ 侧已移除 ${before - this.entries.length} 个表情，本地库同步删除`);
         } else if (!complete && fetched.length > 0) {
           // 不剪枝时说明一句，免得用户看到"本地有 200 张、QQ 只有 150 张"时以为是 bug。
           // 空结果不走这里：它归 #noteSyncProblem 管，否则一次同步会打两行。
@@ -747,6 +794,49 @@ export class StickerManager {
     return entry;
   }
 
+  /**
+   * 协议端返回的本地路径白名单（2026-11-19 修，第五轮 P3）。
+   * 本机同权限的协议端"本来就能读这些文件"，这条闸不增加任何能力；它拦的是
+   * **远程 WS 中继**（协议端部署在另一台机器 / 第三方托管）让本机读任意文件、
+   * 再作为表情发进群的外泄链。反方向（回读本插件自己的图片）早有
+   * localStickerPath 的 root 白名单，入方向补上同一道闸：
+   *   · 必须是存在且常规文件的绝对路径（realpath 消符号链接）；
+   *   · DATA_DIR（config.json / plugin-data 里的凭据）内一律拒绝；
+   *   · APP_ROOT 内只放行 runtime/（便携 QQ 的媒体缓存所在），src / ui /
+   *     skills / plugins / node_modules / package.json 等程序文件一律拒绝；
+   *   · 两个根之外的路径放行 —— QQ 的媒体缓存（便携副本与系统 QQ 的
+   *     Tencent Files）都在这两个根之外，正常路径不受影响。
+   */
+  #isAllowedProtocolFile(p) {
+    const s = String(p ?? '');
+    if (!s || !path.isAbsolute(s)) return false;
+    let real = '';
+    try {
+      if (!fs.statSync(s).isFile()) return false;
+      real = fs.realpathSync(s);
+    } catch { return false; }
+    const inside = (root) => {
+      const rel = path.relative(root, real);
+      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    };
+    if (inside(DATA_DIR)) return false;
+    const relApp = path.relative(APP_ROOT, real);
+    if (relApp === '' || (!relApp.startsWith('..') && !path.isAbsolute(relApp))) {
+      return /^runtime[/\\]/.test(relApp);
+    }
+    // 2026-11-19 修（第十三轮 P2）：原 `return true` 对两个根之外的任意绝对路径
+    //   一律放行，而用户目录（桌面/下载/.ssh/浏览器配置）恰在两外之外，等于把
+    //   "远程中继让本机读任意文件再当表情外泄"整条链敞开。改为拒绝已知高敏感
+    //   文件形态（私钥/凭据/配置/Shell 历史/数据库）；合法 QQ 媒体缓存路径
+    //   （Tencent Files 等）不含这些形态，正常收藏不受影响。
+    //   注意：这是纵深防御，**真正的根治是下方的 detectImageType 魔数校验**——
+    //   即便路径漏过，非图片字节也无法伪装成表情落盘。
+    const lower = real.toLowerCase().replace(/\\/g, '/');
+    const SENSITIVE = /(?:\.ssh[/\\]|\.aws[/\\]|\.gnupg[/\\]|\.kube[/\\]|\.npmrc$|\.gitcredentials$|\.env$|(?:^|\/)id_rsa(?:\.|$)|(?:^|\/)id_ed25519(?:\.|$)|(?:^|\/)\.bash_history$|(?:^|\/)\.zsh_history$|(?:^|\/)login\.keychain$|(?:^|\/)credentials$|(?:^|\/)config\.json$|(?:^|\/)settings\.json$|\.sqlite$|\.db$|\.pem$|\.key$|\.pfx$|\.p12$)/i;
+    if (SENSITIVE.test(lower)) return false;
+    return true;
+  }
+
   async #persistImage(id, { url, file }) {
     const imgDir = stickerImagesDir();
     fs.mkdirSync(imgDir, { recursive: true });
@@ -754,19 +844,34 @@ export class StickerManager {
     if (file) {
       try {
         const ret = await this.api.qqCall('get_image', { file: String(file) });
-        const srcPath = ret?.file && fs.existsSync(String(ret.file)) ? String(ret.file) : '';
+        // 白名单闸（见 #isAllowedProtocolFile 注释）：不过闸的路径一律不用，
+        // 自然落到下方 ret.url / 顶层 url 的下载路径（协议端给的 url 本就要走下载）。
+        const rawPath = ret?.file && fs.existsSync(String(ret.file)) ? String(ret.file) : '';
+        const srcPath = rawPath && this.#isAllowedProtocolFile(rawPath) ? rawPath : '';
         if (srcPath) {
-          const buf = fs.readFileSync(srcPath);
-          if (buf.length) {
-            const dest = path.join(imgDir, `${safeId}${detectImageExt(buf)}`);
-            writeFileAtomic(dest, buf);
-            return `file:///${dest.replace(/\\/g, '/')}`;
+          // 2026-11-19 修（第十三轮 P2）：读 realpath 而非 rawPath（消除白名单校验
+          //   与实际读取的路径分歧），并做真实魔数校验——非图片字节绝不落盘，
+          //   这是堵死"任意文件当表情外泄"的核心闸门。
+          const realPath = fs.realpathSync(srcPath);
+          // 2026-11-24 修（P2）：白名单 + 魔数校验之外缺体积闸门。协议端（尤其远程
+          //   WS 中继）可把 ret.file 指向白名单内任意 GB 级文件，readFileSync 整读
+          //   会 OOM / 卡死主进程。与网络下载路径同档限制（12MB），超限直接走 url 下载。
+          const size = fs.statSync(realPath).size;
+          if (size <= 12 * 1024 * 1024) {
+            const buf = fs.readFileSync(realPath);
+            const kind = detectImageType(buf);
+            if (kind) {
+              const dest = path.join(imgDir, `${safeId}${kind.ext}`);
+              writeFileAtomic(dest, buf);
+              return `file:///${dest.replace(/\\/g, '/')}`;
+            }
           }
         }
         if (ret?.url) {
           const buf = await this.#downloadBytes(String(ret.url));
-          if (buf) {
-            const dest = path.join(imgDir, `${safeId}${detectImageExt(buf)}`);
+          const kind = buf && detectImageType(buf);   // 第十三轮 P2：下载内容同样验真魔数
+          if (kind) {
+            const dest = path.join(imgDir, `${safeId}${kind.ext}`);
             writeFileAtomic(dest, buf);
             return `file:///${dest.replace(/\\/g, '/')}`;
           }
@@ -775,8 +880,9 @@ export class StickerManager {
     }
     if (url) {
       const buf = await this.#downloadBytes(url);
-      if (buf) {
-        const dest = path.join(imgDir, `${safeId}${detectImageExt(buf)}`);
+      const kind = buf && detectImageType(buf);       // 第十三轮 P2：下载内容同样验真魔数
+      if (kind) {
+        const dest = path.join(imgDir, `${safeId}${kind.ext}`);
         writeFileAtomic(dest, buf);
         return `file:///${dest.replace(/\\/g, '/')}`;
       }
@@ -786,8 +892,10 @@ export class StickerManager {
 
   async #downloadBytes(url, timeoutMs = 15000) {
     try {
-      void timeoutMs;
-      const { buffer } = await safeFetchBinary(String(url), 15 * 1024 * 1024);
+      // 2026-11-25 修（P3）：旧实现 `void timeoutMs` 主动丢弃超时参数、用
+      // safeFetchBinary 默认值，函数签名承诺的 15s 形同虚设；网络图转存可能
+      // 挂起远超预期。与本文件 402 行同口径把 timeoutMs 传下去。
+      const { buffer } = await safeFetchBinary(String(url), 15 * 1024 * 1024, { timeoutMs });
       return buffer?.length ? buffer : null;
     } catch {
       return null;

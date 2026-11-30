@@ -149,16 +149,21 @@ export const providers = {
     if (cfg().stripOnReject === false) return null;
     if (!isImageRejection(status, errorText)) return null;
     if (!hasMediaParts(body?.messages)) return null;   // 没有图片/视频就别瞎重试
-    // 第一优先：GIF 换首帧（只换 GIF 图，普通图不动）
-    const firstFrame = await replaceGifWithFirstFrame(body.messages);
-    if (firstFrame) {
-      log('接口拒绝图片输入：GIF 已换成首帧静态图，重试一次');
-      return {
-        body: { ...body, messages: firstFrame },
-        reason: '接口不接受 GIF 动图，已换成首帧静态图重试（画面只取第一帧）'
-      };
+    // ⚠️ 2026-11-23 修（P2）：只有错误文本明确指向 GIF/动图时才换首帧。
+    //   旧实现只要请求里带 GIF 就先换首帧并 return —— 当拒绝原因是“纯文本模型
+    //   不接受任何图片”或同时还有 webp/avif 时，首帧重试仍会 400，而核心只给
+    //   一次降级机会，于是本可救回整轮的“摘图”分支永远走不到。
+    if (/gif|动图|animated|animation/i.test(String(errorText || ''))) {
+      const firstFrame = await replaceGifWithFirstFrame(body.messages);
+      if (firstFrame) {
+        log('接口拒绝图片输入：GIF 已换成首帧静态图，重试一次');
+        return {
+          body: { ...body, messages: firstFrame },
+          reason: '接口不接受 GIF 动图，已换成首帧静态图重试（画面只取第一帧）'
+        };
+      }
     }
-    // 第二优先：没有 GIF（或首帧提取失败）→ 摘掉全部图片
+    // 第二优先：没有 GIF / 拒绝原因与 GIF 无关 / 首帧提取失败 → 摘掉全部图片
     const next = stripImageParts(body.messages);
     if (!next) return null;
     log('接口拒绝了图片部分，摘掉后重试一次');
@@ -194,7 +199,13 @@ async function replaceGifWithFirstFrame(messages) {
       const isGif = /^data:image\/gif;base64,/i.test(url);
       if (isGif) {
         gifCount += 1;
-        const frame = await gifFirstFrameDataUrl(Buffer.from(url.split(',')[1] || '', 'base64'));
+        // 2026-11-19 修（第十三轮 P3）：gifFirstFrameDataUrl 对畸形 GIF 会抛异常，
+        //   原代码只处理 frame=null，异常会穿透 llm.retry-advisor 使「摘图兜底」不执行。
+        //   把解码包 try/catch，异常与 null 走同一占位说明。
+        let frame = null;
+        try {
+          frame = await gifFirstFrameDataUrl(Buffer.from(url.split(',')[1] || '', 'base64'));
+        } catch { /* 畸形 GIF：视为提取失败 */ }
         if (frame) {
           parts.push({ type: 'image_url', image_url: { url: frame } });
         } else {

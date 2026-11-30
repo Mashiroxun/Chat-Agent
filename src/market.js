@@ -14,7 +14,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ROOT, DATA_DIR, getConfig } from './config.js';
-import { withinWindow } from './elapsed.js';
+import { withinWindow, expiredSince } from './elapsed.js';
 import { logger } from './logger.js';
 
 export const MARKET_API_BASE = 'https://www.kondius.cn/api/community';
@@ -70,8 +70,12 @@ export async function removeAccount(username, { revoke = true } = {}) {
       log('warn', `吊销凭据失败（不影响本地删除）：${error?.message ?? error}`);
     }
   }
-  saveAccounts(list.filter((a) => a.username !== username));
-  return list;
+  // 2026-11-25 修（P2）：旧实现写盘用过滤后的列表、返回的却是过滤前的 ——
+  // /api/market/logout 把旧列表回给前端，已登出账号仍显示在登录列表里，
+  // 用户以为登出失败；若据此继续操作会拿已吊销 token 请求得到 401。
+  const remaining = list.filter((a) => a.username !== username);
+  saveAccounts(remaining);
+  return remaining;
 }
 
 /**
@@ -108,6 +112,17 @@ export async function marketFetch(pathname, { method = 'GET', token = '', json =
       // 正好命中这个路径：市场页显示「共 0 个」，用户以为市场是空的，
       // 实际是响应根本没传完。这里改成：读完 + 解析，失败就按失败报。
       const raw = await res.text();
+      // 2026-11-26 积压修复（P2）：原来先 JSON.parse 再判 res.ok —— 5xx 返回
+      // 非 JSON 体（网关 502 HTML 错误页很常见）时，解析失败先抛出一个**不带
+      // status** 的错误，下面的重试判据 `e.status >= 500` 就永远为假，重试失效。
+      // 改成先按 HTTP 状态判：失败时即便响应体是 HTML/纯文本也带上 status。
+      if (!res.ok) {
+        let data = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch { /* 非 JSON 体按状态码报 */ }
+        const e = new Error(data?.error || `市场服务 HTTP ${res.status}`);
+        e.status = res.status;
+        throw e;
+      }
       let data = {};
       if (raw) {
         try {
@@ -115,11 +130,6 @@ export async function marketFetch(pathname, { method = 'GET', token = '', json =
         } catch {
           throw new Error(`市场返回了无法解析的内容（${raw.length} 字节，可能被截断）`);
         }
-      }
-      if (!res.ok) {
-        const e = new Error(data?.error || `市场服务 HTTP ${res.status}`);
-        e.status = res.status;
-        throw e;
       }
       return data;
     } catch (e) {
@@ -201,19 +211,35 @@ export async function publishModule({ kind, id, displayName, description, token,
     body: form,
     signal: AbortSignal.timeout(120000)
   });
-  const data = await res.json().catch(() => ({}));
+  // 2026-11-29（SILENT-3 BUG-1）：原来 `res.json().catch(() => ({}))` + 只看 !res.ok ——
+  //   服务端 200 但 body 为空/HTML/半截 JSON（WAF、网关拦截、连接被截断）时 data={}，
+  //   被判成功、路由回 {ok:true}，界面显示"✅ 上传完成，待审核"，实际什么都没传上去。
+  //   服务端回 {ok:false,error} 的也一样被丢。必须确认拿到了可解析对象且非 ok:false。
+  const data = await res.json().catch(() => null);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new Error(`发布失败：服务器返回了无法解析的内容（HTTP ${res.status}，可能被网关/代理拦截）`);
+  }
   if (!res.ok) throw new Error(data?.error || `发布失败：HTTP ${res.status}`);
+  if (data.ok === false) throw new Error(data.error || '发布被服务端拒绝');
   return data;
 }
 
 /** 把目录打成 zip（Buffer）。entry.json 不存在于本地目录，无需剔除。 */
 async function zipDirectory(dir) {
   const files = [];
-  const walk = (d, rel = '') => {
+  // 2026-11-28 修（审查 P3）：walk 原来无上限 —— 符号链接循环 / 超大目录会把
+  // 同步递归跑死。比照 module-import.js 的收口：访问节点上限 + 深度上限，
+  // 超限抛错（发布源是本机已装插件目录，正常远小于这些值）。
+  const MAX_VISIT = 2000;
+  const MAX_DEPTH = 8;
+  let visited = 0;
+  const walk = (d, rel = '', depth = 0) => {
+    if (depth > MAX_DEPTH) throw new Error(`目录嵌套过深（>${MAX_DEPTH} 层）：${rel}`);
     for (const name of fs.readdirSync(d)) {
+      if (++visited > MAX_VISIT) throw new Error(`目录文件数过多（>${MAX_VISIT}），拒绝打包`);
       const fp = path.join(d, name);
       const st = fs.statSync(fp);
-      if (st.isDirectory()) walk(fp, rel ? `${rel}/${name}` : name);
+      if (st.isDirectory()) walk(fp, rel ? `${rel}/${name}` : name, depth + 1);
       else files.push({ fp, rel: rel ? `${rel}/${name}` : name });
     }
   };
@@ -513,7 +539,7 @@ function readDiskListCache(key) {
   try {
     const parsed = JSON.parse(fs.readFileSync(diskCacheFile(key), 'utf8'));
     if (!parsed || typeof parsed.at !== 'number' || !parsed.data) return null;
-    if (Date.now() - parsed.at > MARKET_DISK_TTL_MS) return null;
+    if (expiredSince(parsed.at, MARKET_DISK_TTL_MS)) return null;
     return { at: parsed.at, data: parsed.data };
   } catch { return null; }   // 没缓存 / 文件坏了：都当没有
 }

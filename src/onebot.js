@@ -56,7 +56,7 @@ const SEND_TIMEOUT_MS = 90000;    // 发送类：协议端要接收 body + 解�
 // 观感上等同于"卡死"。而 `send_group_msg` / `send_private_msg` 可能携带
 // image/video/record 段，那才是需要长窗口的。
 // `send_(group|private)` 同时覆盖了 `send_group_msg` 与 `send_group_forward_msg`。
-const SLOW_ACTION = /^(send_(group|private)|upload_|_send)/i;
+const SLOW_ACTION = /^(send_(group|private|forward)|upload_|_send)/i;
 
 /**
  * 把 fetch 的 `cause` 链挖成人话。
@@ -82,6 +82,19 @@ function describeCause(error, depth = 0) {
     || parts.join(' ← ') || '未知原因';
 }
 
+// 2026-11-29 修（NUM-1-3）：message_id 是 int64，超过 2^53 时 Number() 会静默
+// 丢精度（12345678901234567890 → 12345678901234567000），导致撤回/表情/取消息
+// 打到**另一条**消息上——比报错更糟。统一口径：
+//   · 安全整数 → 返回 number（保持与现有协议端兼容，绝大多数 id 走这条）；
+//   · 超范围的数字串 → 原样返回字符串，让协议端自己按 int64 解析；
+//   · 非法值 → 返回 null，调用方拒绝，绝不带一个错误的 id 发出去。
+function normalizeMessageId(value) {
+  const raw = String(value ?? '').trim().replace(/^#/, '');
+  if (!/^-?\d+$/.test(raw)) return null;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) ? n : raw;
+}
+
 export class OneBotClient {
   constructor({ wsUrl, httpUrl, accessToken, httpToken, onEvent }) {
     this.wsUrl = String(wsUrl || 'ws://127.0.0.1:3001');
@@ -96,6 +109,8 @@ export class OneBotClient {
     this.lastConnectError = '';
     this.selfInfo = null;      // { user_id, nickname }
     this.connectedAt = null;   // 本次上线时刻（ms）；连接页用它算"已在线多久"
+    this.firstOnlineAt = null; // 首次上线锚（2026-11-24 第五轮）：跨抖动重连保持时长连续
+    this.disconnectedAt = 0;   // 最近一次断线时刻（ms）；重连间隔 >5 分钟则重新起算
     this.#closedByUs = false;
     this.statusListeners = new Set();
     // HTTP 401 监听：WebSocket 的 status.error 只覆盖 WS 通道，
@@ -128,14 +143,29 @@ export class OneBotClient {
   }
 
   #setStatus(connected) {
+    // 2026-11-26 白板审查：必须先记下旧状态再赋值。#setStatus(true) 不只在
+    // "断线→重连"时调用，selfInfo 补拉成功后也会再调一次；若只看陈旧的
+    // disconnectedAt，在线几小时后一次补拉就会把 firstOnlineAt 重置成 now，
+    // 连接页的"已在线"从数小时突降为 0。只有真实的状态跃迁才允许重锚。
     const wasConnected = this.connected;
     this.connected = connected;
     if (connected) {
       this.everConnected = true;
       // 本次上线的时刻（2026-10-27）：连接页要显示"已在线 2 小时 14 分"。
       // 只在"从未连→已连"时记一次 —— 断线重连不重置，否则时长会永远显示几秒。
-      if (!wasConnected || !this.connectedAt) this.connectedAt = Date.now();
+      // ⚠️ 2026-11-24 修（第五轮 P3 + 复审改）：原实现两处自相矛盾 —— 断线清空、
+      //   重连 !wasConnected 又重记，实际每次断线重连时长都归零成秒级（网络抖动一次
+      //   就归零），与本注释意图相反。第一版改成「断线保留」，复审指出那又打破
+      //   system.js:98「没连上就是 null」的序列化约定（03-connection.js:1307 局部
+      //   刷新无 connected 守卫，掉线后"已在线"反而持续增长）。最终口径：断线清
+      //   connectedAt（约定优先），另存 firstOnlineAt 锚 —— 抖动重连（5 分钟内）
+      //   回填首次上线时刻，时长跨重连连续；超过 5 分钟视为新一轮在线重新起算
+      //   （避免隔夜回来还显示"已在线 20 小时"）。
+      const now = Date.now();
+      if (!wasConnected && (!this.firstOnlineAt || (this.disconnectedAt && now - this.disconnectedAt > 300000))) this.firstOnlineAt = now;
+      this.connectedAt = this.firstOnlineAt;
     } else {
+      this.disconnectedAt = Date.now();
       this.connectedAt = null;
     }
     for (const fn of this.statusListeners) {
@@ -159,6 +189,11 @@ export class OneBotClient {
     // 之前不清零时，主动换 token 后的第一次连接仍背着旧循环涨到 30 秒的退避，
     // 表现为"切了正确令牌也要等半分钟才试"，多账号轮换恢复被人为拖慢。
     this.#failedAttempts = 0;
+    // ⚠️ 2026-11-23 修（P2）：重连是"连接身份换代"，必须清掉 selfInfo。
+    //   旧用户在连接页换号时，selfInfo 仍留着旧账号；若新连接的 get_login_info
+    //   还没返回/失败，@ 判定、自我消息过滤、/api/status 会一直用旧号身份。
+    //   而补拉逻辑看到 selfInfo 非空又会直接 return，永远不会自愈。
+    this.selfInfo = null;
     if (this.#reconnectTimer) { clearTimeout(this.#reconnectTimer); this.#reconnectTimer = null; }
     // selfInfoTimer 也一并清掉：它的回调虽有 connected 守卫，但重连是"连接身份换代"，
     // 旧代际的补拉定时器留着只会在新连接上多打一拍（与 close() 的清理语义对齐）。
@@ -190,6 +225,11 @@ export class OneBotClient {
       // httpToken 才单独覆盖，避免"改了 WS 令牌把 HTTP 令牌意外抹掉"。
       if (httpToken === undefined) this.httpToken = this.accessToken;
     }
+    // 2026-11-28 修（P1）：这里曾用 `httpToken ?? accessToken`，把显式空串当成"清空"，
+    //   与构造函数（httpToken || accessToken）、UI 文案（“留空 = 与 WS 相同”）相反。
+    //   结果是：连接页原样点一下“保存并连接”（config.httpAccessToken 为空）就把
+    //   正在用的 HTTP 令牌清成空，之后所有 call 都 401，直到重启。
+    //   现在统一口径：空串 = 沿用 WS 令牌；要真正无令牌，两枚都留空即可。
     if (httpToken !== undefined) this.httpToken = String(httpToken || this.accessToken || '');
     await this.reconnect();
   }
@@ -271,8 +311,13 @@ export class OneBotClient {
       this.#failedAttempts = 0;   // 连上了，退避计数清零
       this.#setStatus(true);
       try {
-        this.selfInfo = await this.call('get_login_info');
+        const info = await this.call('get_login_info');
+        // ⚠️ 2026-11-23 修（P2）：await 期间可能已经换了连接（用户改端点/令牌）。
+        //   不校验就会把旧连接的账号信息写到新连接上；切号场景尤其危险。
+        if (!isCurrent(socket)) return;
+        this.selfInfo = info;
       } catch (error) {
+        if (!isCurrent(socket)) return;
         console.error('[onebot] 获取登录信息失败:', error?.message ?? error);
         // get_login_info 失败不代表连接不可用（可能是 SnowLuma 还在启动中）。
         // 挂一个延迟补拉：连着但 selfInfo 一直空 → /api/status 的 self 恒为 null，
@@ -317,11 +362,17 @@ export class OneBotClient {
     const timer = setTimeout(async () => {
       this.#selfInfoTimer = null;
       if (!this.connected || this.selfInfo) return;   // 断线 / 已拿到：都不再补
+      const sock = this.socket;
       try {
-        this.selfInfo = await this.call('get_login_info');
-        if (this.selfInfo) this.#setStatus(true);   // 触发一次状态广播，UI 拿到账号信息
+        const info = await this.call('get_login_info');
+        // await 期间可能切了连接：旧请求的结果不能写给新连接。
+        if (!this.connected || this.socket !== sock) return;
+        if (info) {
+          this.selfInfo = info;
+          this.#setStatus(true);   // 触发一次状态广播，UI 拿到账号信息
+        }
       } catch { /* 还没就绪：继续按固定间隔补拉，直到拿到或断线 */ }
-      if (this.connected && !this.selfInfo) this.#refreshSelfInfoLater();
+      if (this.connected && this.socket === sock && !this.selfInfo) this.#refreshSelfInfoLater();
     }, SELF_INFO_RETRY_MS);
     this.#selfInfoTimer = timer;
   }
@@ -383,7 +434,24 @@ export class OneBotClient {
       throw new Error(`OneBot ${action} HTTP ${res.status}${hint}`);
     }
     const body = await res.json().catch(() => ({}));
-    if (body.status !== 'ok' && body.retcode !== 0) {
+    // 2026-11-28 修（P3）：旧判据是 `status !== 'ok' && retcode !== 0` —— 两个字段
+    //   只要有一个"看起来成功"就放行，于是 {status:'ok', retcode:120} 会被当成
+    //   发送成功（上层会 appendSelf 一条其实没发出去的消息）。改为两边都不能互相
+    //   矛盾；字段缺失时按存在的一边判断，兼容只回 status 或只回 retcode 的协议端。
+    const okByStatus = body.status === undefined || body.status === null
+      || body.status === 'ok' || body.status === 'async';
+    // 有些协议端把 retcode 回成字符串 "0"，先归一成数字再判，避免误判失败。
+    const rc = body.retcode === undefined || body.retcode === null ? null : Number(body.retcode);
+    // 2026-11-28 修（审查 P3）：OneBot v11 规范的 async 应答是 retcode=1 +
+    // status='async'（动作已受理、结果稍后推）——原来只认 rc===0，会把规范的
+    // async 受理判成失败。当前客户端不带 _async 后缀，常规同步应答 retcode=0
+    // 不受影响；放行 async 只是补齐规范语义。
+    // ⚠️ 已知取舍（2026-11-29 回归复查记录）：应用不消费 async 的结果推送，
+    // async 受理会照常 appendSelf 记成"已发送"——协议端稍后投递失败时账面
+    // 与实际可能不一致（与 isAmbiguousSendError 防的"超时可能已发"正好反向）。
+    // 主流协议端同步应答 retcode=0，不受影响。
+    const okByRetcode = rc === null || (Number.isFinite(rc) && (rc === 0 || (rc === 1 && body.status === 'async')));
+    if (!okByStatus || !okByRetcode) {
       // ⚠️ 2026-10-21：retcode / wording 必须挂到错误对象上，不能只塞进 message 字符串。
       //    上层要按 retcode 分流（例如 get_forward_msg 的 retcode=100 = 协议端拿不到
       //    长消息内容，和"不是转发"是两回事），字符串匹配一旦文案改了就会静默失效。
@@ -429,7 +497,8 @@ export class OneBotClient {
   static #replyAtSegments({ replyToMessageId = null, atUserId = null } = {}) {
     const segments = [];
     if (replyToMessageId !== undefined && replyToMessageId !== null && String(replyToMessageId).trim() !== '') {
-      const rid = String(replyToMessageId).trim();
+      // 提示词/工具描述给模型的是 `#123`；这里统一剥掉前导 #，否则引用发送必失败。
+      const rid = String(replyToMessageId).trim().replace(/^#/, '');
       if (!/^-?[1-9]\d*$/.test(rid)) throw new Error('replyToMessageId 必须是非零整数（消息 id 可能为负数）');
       segments.push({ type: 'reply', data: { id: rid } });
     }
@@ -464,21 +533,34 @@ export class OneBotClient {
    * 段结构与 sendSticker 完全一样（都是 image 段），区别只是语义：
    * 那个是"发表情"，这个是"发一张图"。所以复用同一套 reply/at 处理。
    */
-  async sendImage(kind, id, fileRef, { replyToMessageId = null, atUserId = null } = {}) {
+  async sendImage(kind, id, fileRef, { replyToMessageId = null, atUserId = null, caption = '' } = {}) {
     const ref = String(fileRef ?? '').trim();
     if (!ref) throw new Error('图片内容为空');
     const segments = OneBotClient.#replyAtSegments({ replyToMessageId, atUserId });
     segments.push({ type: 'image', data: { file: ref } });
+    // `caption` 是真正要发进群里的配文；`note` 只是存档标签（random-image 的
+    // 关键词等不应变成群消息）。send_image 工具会显式传 caption。
+    const cap = String(caption ?? '').trim();
+    if (cap) segments.push({ type: 'text', data: { text: escapeCqText(cap) } });
     return this.sendSegments(kind, id, segments);
   }
 
   async sendPoke(kind, id, targetUserId) {
+    // 2026-11-28 修（P2）：超时可能已经送达，不能再换一个 action 补一次
+    // （group_poke 成功 + send_poke 重发 = 对方被拍两下）。只有确定性失败
+    // （不支持该 action / 参数被拒）才回退。
+    const maybeDelivered = (error) => /超时|timeout|timed out|ECONNRESET|EPIPE|socket hang up/i
+      .test(String(error?.message ?? error));
+    const fallback = (first, args) => {
+      if (maybeDelivered(first)) throw first;
+      return this.call('send_poke', args);
+    };
     if (kind === 'private') {
-      return this.call('friend_poke', { user_id: Number(id) }).catch(() =>
-        this.call('send_poke', { user_id: Number(id) }));
+      return this.call('friend_poke', { user_id: Number(id) })
+        .catch((error) => fallback(error, { user_id: Number(id) }));
     }
-    return this.call('group_poke', { group_id: Number(id), user_id: Number(targetUserId || id) }).catch(() =>
-      this.call('send_poke', { group_id: Number(id), user_id: Number(targetUserId || id) }));
+    return this.call('group_poke', { group_id: Number(id), user_id: Number(targetUserId || id) })
+      .catch((error) => fallback(error, { group_id: Number(id), user_id: Number(targetUserId || id) }));
   }
 
   /**
@@ -493,7 +575,8 @@ export class OneBotClient {
    * 这是"轻量回应"：只在消息下面挂一个小表情，不产生新的发言。
    */
   async setMsgEmojiLike(messageId, emojiId, set = true) {
-    const mid = Number(messageId);
+    const mid = normalizeMessageId(messageId);
+    if (mid === null) throw new Error(`message_id 不合法：${messageId}`);
     const payload = { message_id: mid, emoji_id: String(emojiId), set: !!set };
     return this.call('set_msg_emoji_like', payload).catch(() =>
       this.call('set_group_reaction', { message_id: mid, code: String(emojiId), is_set: !!set }));
@@ -505,7 +588,9 @@ export class OneBotClient {
    * 权限判断必须放在上层（sender/tool），这里只负责发请求。
    */
   async deleteMsg(messageId) {
-    return this.call('delete_msg', { message_id: Number(messageId) });
+    const mid = normalizeMessageId(messageId);
+    if (mid === null) throw new Error(`message_id 不合法：${messageId}`);
+    return this.call('delete_msg', { message_id: mid });
   }
 
   /**
@@ -552,7 +637,9 @@ export class OneBotClient {
 
   /** 一条消息上的全部表情回应（谁点了什么）。 */
   async getMsgEmojiLikes(messageId) {
-    return this.call('get_msg_emoji_likes', { message_id: Number(messageId) });
+    const mid = normalizeMessageId(messageId);
+    if (mid === null) throw new Error(`message_id 不合法：${messageId}`);
+    return this.call('get_msg_emoji_likes', { message_id: mid });
   }
 
   /**
@@ -572,7 +659,10 @@ export class OneBotClient {
   }
 
   async getMsg(messageId) {
-    return this.call('get_msg', { message_id: Number(messageId) });
+    // 与 store.findByMid / #replyAtSegments 同口径：允许模型传 `#123`。
+    const mid = normalizeMessageId(messageId);
+    if (mid === null) throw new Error(`message_id 不合法：${messageId}`);
+    return this.call('get_msg', { message_id: mid });
   }
 
   async getGroupInfo(groupId) {
@@ -654,7 +744,11 @@ export async function fetchForwardNodes(onebot, messageId, segments = null, time
     throw e;
   }
   if (fwdId) attempts.push({ id: fwdId });
-  if (messageId != null && String(messageId).trim() !== '') attempts.push({ message_id: Number(messageId) });
+  // NUM-1-3：这里也别用 Number() 悄悄丢精度；超范围交给协议端按字符串解析。
+  if (messageId != null && String(messageId).trim() !== '') {
+    const mid = normalizeMessageId(messageId);
+    if (mid !== null) attempts.push({ message_id: mid });
+  }
 
   let lastErr = null;
   for (const params of attempts) {
@@ -796,8 +890,20 @@ export function extractMediaFromSegments(segments) {
     } else if (seg.type === 'video') {
       // 视频段：提取文件定位信息（供 read_video 工具读取）
       media.push({ kind: 'video', file: String(d.file ?? ''), url: String(d.url ?? ''), path: String(d.path ?? '') });
+    } else if (seg.type === 'record') {
+      // 2026-11-25 审修：语音段此前只在 segmentsToText 里变成 `[语音]` 文字，入库 media
+      // 里没有 record 项，prompt.js 的 mediaMark 语音分支（认 record/voice/audio）永远
+      // 走不到；而 `[语音]` 又被 sanitizeMessageBody 当行首方括号剥掉，模型看到空正文。
+      // 这里补一条 record 媒体，让 mediaMark 从结构化字段重新生成 `[语音]`（不信任正文）。
+      media.push({ kind: 'record', file: String(d.file ?? ''), url: String(d.url ?? '') });
     } else if (seg.type === 'face') {
       media.push({ kind: 'face', faceId: String(d.id ?? '') });
+    } else if (seg.type === 'card') {
+      // 卡片消息（分享/小程序等）：正文 `[卡片消息]` 会被 sanitize 剥掉，
+      // 这里留一个结构化标记，formatEntry 据此补回 `[卡片]`。
+      media.push({ kind: 'card' });
+    } else if (seg.type === 'file') {
+      media.push({ kind: 'file', name: String(d.name ?? d.file ?? '') });
     }
   }
   return media;
@@ -819,7 +925,39 @@ export function extractMediaFromSegments(segments) {
  * @param {Array} nodes get_forward_msg 返回的 messages 数组
  * @returns {{ text: string, media: Array } | null} 无可用节点返回 null
  */
-export async function expandForwardNodes(nodes, { maxNodes = 30, maxChars = 3000 } = {}) {
+
+/**
+ * CQ 码字符串 → segments（2026-11-27 BUGHUNT-V1 BUG-1）。
+ * OneBot V11 的转发节点 content 常是 CQ 原文字符串，此前整段剥掉 CQ，
+ * 图片/表情/@ 全丢；这里解析成与数组形态同构的 segment，交给
+ * segmentsToText / extractMediaFromSegments 处理，口径统一。
+ * 只做最小解析：CQ 属性按逗号拆分、&amp; 等实体还原、转义 ] 不做嵌套。
+ */
+export function cqStringToSegments(text) {
+  const out = [];
+  const re = /\[CQ:([a-zA-Z_][\w-]*)((?:,[^,\]]*)*)\]/g;
+  let last = 0, m;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push({ type: 'text', data: { text: text.slice(last, m.index) } });
+    const data = {};
+    for (const part of m[2].split(',')) {
+      if (!part) continue;
+      const eq = part.indexOf('=');
+      if (eq < 0) continue;
+      const k = part.slice(0, eq);
+      let v = part.slice(eq + 1);
+      // CQ 码里的 &amp; &#44; &#91; &#93; 等实体还原（OneBot 规范）
+      v = v.replace(/&amp;/g, '&').replace(/&#44;/g, ',').replace(/&#91;/g, '[').replace(/&#93;/g, ']');
+      data[k] = v;
+    }
+    out.push({ type: m[1], data });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push({ type: 'text', data: { text: text.slice(last) } });
+  return out;
+}
+
+export async function expandForwardNodes(nodes, { maxNodes = 30, maxChars = 3000, maxMedia = 30 } = {}) {
   if (!Array.isArray(nodes) || !nodes.length) return null;
   const lines = [];
   const media = [];
@@ -834,19 +972,32 @@ export async function expandForwardNodes(nodes, { maxNodes = 30, maxChars = 3000
     const name = nid && nid !== rawName ? `${rawName}(QQ:${nid})` : rawName;
     const nm = n.message ?? n.content;
     let body = '';
+    // 2026-11-27 BUGHUNT-V1 BUG-1：字符串形态（OneBot V11 常见）此前直接剥掉
+    // CQ 段，图片/表情/@ 全丢。统一转成 segments，与数组形态共用处理。
+    let segs = null;
     if (typeof nm === 'string') {
-      // 字符串形态一般是 CQ 码原文，剥掉 [CQ:xxx] 段保留纯文本
-      body = nm.replace(/\[CQ:[^\]]*\]/g, '').trim();
+      segs = cqStringToSegments(nm);
     } else if (Array.isArray(nm)) {
       // 嵌套 forward 段清空 data → segmentsToText 输出 [转发消息] 占位（深度 1 封顶）
-      const segs = nm.map((s) => (s?.type === 'forward' ? { type: 'forward', data: {} } : s));
+      segs = nm.map((s) => (s?.type === 'forward' ? { type: 'forward', data: {} } : s));
+    }
+    if (segs) {
       body = await segmentsToText(segs, {});
-      media.push(...extractMediaFromSegments(segs));
+      // BUG-2：媒体数量无上限会让一条转发排 600 个下载任务。与文本两道闸对齐，
+      // 按每个节点取前若干媒体，整体再封顶。
+      const room = Math.max(0, maxMedia - media.length);
+      if (room > 0) media.push(...extractMediaFromSegments(segs).slice(0, room));
     }
     body = body.replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!body) continue;
-    lines.push(`${name}: ${body}`);
-    if (lines.join('\n').length > maxChars) { truncated = nodes.length - i - 1; break; }
+    const line = `${name}: ${body}`;
+    // BUG-4：判定此前在 push 之后，超限行仍被计入（实测越界约 180 字符）。
+    // 改为先预估长度，超限即 break（该行不进结果）。
+    if (lines.length && lines.join('\n').length + 1 + line.length > maxChars) {
+      truncated = nodes.length - i;
+      break;
+    }
+    lines.push(line);
   }
 
   const head = `[合并转发 共${nodes.length}条]`;

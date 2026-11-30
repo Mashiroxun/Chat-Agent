@@ -44,10 +44,10 @@ export function lockForgeDraft(res, json, draftId, kind) {
     });
     return false;
   }
-  // 挂在响应结束上而不是包 try/finally：handler 里有多处 return，
-  // 逐个包裹容易漏；finish/close 一定能触发（含异常被上层转成 500 的情况）。
+  // 只挂 finish：客户端刷新触发的 close 会让锁提前释放，而分钟级 LLM 写循环
+  // 仍在跑 —— 互斥可被「刷新页面」直接绕过（R14 P2）。正常完成与异常转 500
+  // 都会走 finish；断开后循环内部应自行检查 req.destroyed 收尾。
   res.once('finish', lock.release);
-  res.once('close', lock.release);
   return true;
 }
 
@@ -84,7 +84,24 @@ export const updateFeedState = { staleWarned: false };
  * @param {(req: import('node:http').IncomingMessage) => Promise<any>} readBody app.js 注入
  */
 export function makeBodyOf(readBody) {
-  return (req) => readBody(req).catch((e) => { if (e?.expose) throw e; return {}; });
+  return async (req, opts = {}) => {
+    let body;
+    try { body = await readBody(req); }
+    catch (e) { if (e?.expose) throw e; return {}; }
+
+    // 2026-11-26 第八轮快审：readBody 直接 JSON.parse('null') 得到 null，
+    // 85 个路由里绝大多数写的是 body.xxx → 500 或把 TypeError 原文回给前端。
+    // 统一在这里把 null 归一成空对象；唯一合法用 null 表达语义的是
+    // POST /api/wallpaper/state（cfg=null = 关壁纸），由该路由显式传 allowNull。
+    if (body === null) return opts.allowNull === true ? null : {};
+    // 数字 / 字符串 / 布尔 / 数组都不是任何路由的合法请求体，早失败成 400，
+    // 不要让它流进 handler 变成难以归因的 500。
+    if (body && typeof body === 'object' && !Array.isArray(body)) return body;
+    const e = new Error('请求体必须是 JSON 对象');
+    e.expose = true;
+    e.status = 400;
+    throw e;
+  };
 }
 
 /**

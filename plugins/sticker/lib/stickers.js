@@ -3,6 +3,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from '../../../src/config.js';
+import { elapsedSince } from '../../../src/elapsed.js';
 
 const STICKER_FILE = path.join(DATA_DIR, 'stickers.json');
 /** 隐藏（软删除）名单。见 HIDDEN_FILE 上方的说明与 isHidden/visibleEntries。 */
@@ -48,7 +49,18 @@ export function loadStickerStore(file = STICKER_FILE) {
     const parsed = JSON.parse(text);
     if (!Array.isArray(parsed)) return [];
     return parsed.map(normalizeStickerEntry).filter(Boolean);
-  } catch {
+  } catch (e) {
+    // 2026-11-19 修（第六轮 P3）：解析失败不再静默回落空库。原链路是：坏文件 →
+    // 空库 → 同步把远端收藏拉回来 → saveStickerStore 整份覆盖 → 本地独有的
+    // localNote / tags / usage / useCount / localFile 全部消失，且没有任何日志
+    // 能事后追查（表情本体靠远端重建不丢，丢的是用户一字一字写出来的备注）。
+    // 与 skills/schedule、knowledge-memes 的 read() 同范式：坏文件先改名留证
+    // （.corrupt-<ts>），再回落空库 —— 原文件已保全，允许后续正常写入。
+    try {
+      const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      fs.renameSync(file, backup);
+      console.warn(`[sticker] 表情库解析失败（${e?.message ?? e}），原文件已备份为 ${backup}，将以空库重建`);
+    } catch { /* 备份失败也不阻塞（原文件仍在原处，ENOENT 属首次运行） */ }
     return [];
   }
 }
@@ -76,10 +88,15 @@ export function saveStickerStore(entries, file = STICKER_FILE) {
  * 删除仍走软删除（隐藏名单），不存在"内存删了磁盘还有"的硬冲突。
  *
  * @param {Array} entries 内存库
- * @param {string} [file]
+ * @param {string|Set} [fileOrSkip] 文件路径，或"本轮已被剪枝、不得从磁盘回加"的 id 集合
  * @returns {{entries: Array, added: number, updated: number}}
  */
-export function mergeDiskStickerStore(entries, file = STICKER_FILE) {
+export function mergeDiskStickerStore(entries, fileOrSkip = STICKER_FILE) {
+  // 剪枝后紧接调用本函数时，磁盘 stickers.json 还是剪枝前的全量库。
+  // 若不带 skipIds，刚被剪掉的 id 会被 "内存没有 → 原样并入" 逐条加回，
+  // 剪枝功能 100% 失效且日志误报成功。skipIds 里的 id 不回加。
+  const skipIds = fileOrSkip instanceof Set ? fileOrSkip : null;
+  const file = fileOrSkip instanceof Set ? STICKER_FILE : fileOrSkip;
   const disk = loadStickerStore(file);
   const out = (Array.isArray(entries) ? entries : []).slice();
   if (!disk.length) return { entries: out, added: 0, updated: 0 };
@@ -88,6 +105,7 @@ export function mergeDiskStickerStore(entries, file = STICKER_FILE) {
   const EDIT_FIELDS = ['desc', 'usage', 'url', 'resId', 'md5', 'localNote'];
   for (const d of disk) {
     if (!d?.id) continue;
+    if (skipIds?.has(d.id)) continue; // 本轮已被剪枝，不要从磁盘回加
     const mine = byId.get(d.id);
     if (!mine) {
       out.push(d);
@@ -145,7 +163,17 @@ export function loadHiddenSet(file = HIDDEN_FILE) {
     const parsed = JSON.parse(text);
     const ids = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.hidden) ? parsed.hidden : []);
     return new Set(ids.map((x) => String(x ?? '').trim()).filter(Boolean));
-  } catch {
+  } catch (error) {
+    // 2026-11-19 修（第十三轮 P3）：与同文件 loadStickerStore 的加固范式对齐——
+    //   原代码解析失败静默返回空 Set，隐藏（软删除）名单被清空 → 已删表情"自己回来"，
+    //   且无留证。坏文件先改名 .corrupt-<ts> 留证再回落空集（ENOENT 首次运行豁免）。
+    try {
+      if (fs.existsSync(file)) {
+        const backup = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+        fs.renameSync(file, backup);
+        console.warn(`[sticker] 隐藏名单解析失败（${error?.message ?? error}），原文件已备份为 ${backup}`);
+      }
+    } catch { /* 备份失败不阻塞 */ }
     return new Set();
   }
 }
@@ -207,11 +235,16 @@ export function visibleEntries(entries, hidden) {
  * @param {number} requestedCount 本次请求的条数（= count）
  * @returns {boolean} true 才允许剪枝
  */
-export function isStickerFetchComplete(fetchedCount, requestedCount) {
+export function isStickerFetchComplete(fetchedCount, requestedCount, { allowPrune = false } = {}) {
   const got = Number(fetchedCount) || 0;
   const asked = Number(requestedCount) || 0;
   if (got <= 0) return false;    // 空结果不可信（可能只是抖动）
   if (asked <= 0) return false;  // 没记请求量，无从判断
+  // ⚠️ 2026-11-18 修（P2）：`got < asked` 只有在"协议端把 count 当**上限**"时才等价于
+  //   "已经到底"。fetch_custom_face_detail 是各家自实现，有的把 500 当提示、实际只回
+  //   ≤100 条 —— 那种情况下这个判据会把第 101 张之后的条目连同备注/标签/使用次数/
+  //   本地图一起删掉。代价不对称（删了不可恢复），所以默认不剪枝，必须显式开启。
+  if (!allowPrune) return false;
   return got < asked;            // 没拿满 → 服务端已经到底了
 }
 
@@ -273,13 +306,22 @@ export function mergeStickerLibrary(existing, fetched, opts = {}) {
     const id = String(item.emoji_id || item.resId || item.id || '').trim();
     if (!id) continue;
     const old = byId.get(id);
+    const nextResId = String(item.resId || item.emoji_id || id).trim();
+    const nextUrl = String(item.url || old?.url || '').trim();
+    const nextMd5 = String(item.md5 || old?.md5 || '').trim().toUpperCase();
+    const nextDesc = String(item.desc ?? old?.desc ?? '').trim();
+    // E1 外部编辑保留判据以磁盘 updatedAt 为准：收藏同步只有远端内容真的
+    // 变了才刷时间戳；无条件刷新会让所有仍在收藏里的条目被判为"外部改过"，
+    // 静默抹掉 localNote / tags / usage（R14 P2）。
+    const contentChanged = !old || old.resId !== nextResId || old.url !== nextUrl
+      || old.md5 !== nextMd5 || old.desc !== nextDesc;
     const merged = normalizeStickerEntry({
       ...(old || {}),
       id,
-      resId: String(item.resId || item.emoji_id || id).trim(),
-      url: String(item.url || old?.url || '').trim(),
-      md5: String(item.md5 || old?.md5 || '').trim().toUpperCase(),
-      desc: String(item.desc ?? old?.desc ?? '').trim(),
+      resId: nextResId,
+      url: nextUrl,
+      md5: nextMd5,
+      desc: nextDesc,
       localNote: old?.localNote || '',
       tags: old?.tags || [],
       usage: old?.usage || '',
@@ -288,7 +330,8 @@ export function mergeStickerLibrary(existing, fetched, opts = {}) {
       lastUsedAt: old?.lastUsedAt || 0,
       lastContext: old?.lastContext || '',
       createdAt: old?.createdAt || nowIso(),
-      updatedAt: nowIso()
+      // 内容未变就保留磁盘上的时间戳，保住 E1 外部编辑判据
+      updatedAt: contentChanged ? nowIso() : (old?.updatedAt || nowIso())
     });
     if (!merged) continue;
     if (!byId.has(id)) {
@@ -572,7 +615,9 @@ export function smoothCapDowngrade(state, newCap, now, graceMs) {
   if (!cur) return { cap: n, pendingCap: null, pendingSince: 0 };        // 首次：直接采用
   if (n >= cur.cap) return { cap: n, pendingCap: null, pendingSince: 0 }; // 升级/持平：立即生效
   // 降档候选：同一档位持续满宽限才落地；中途涨回去则观察期作废（pendingSince 归零重计）
-  if (cur.pendingCap === n && now - (Number(cur.pendingSince) || now) >= graceMs) {
+  // 2026-11-29：时钟回拨时裸减法为负、宽限永远走不完（库存掉档后一直按旧档发）。
+  // elapsedSince 对未来时间戳返回 Infinity（视为早已满宽限）。
+  if (cur.pendingCap === n && elapsedSince(Number(cur.pendingSince) || now, now) >= graceMs) {
     return { cap: n, pendingCap: null, pendingSince: 0 };
   }
   return {
@@ -597,7 +642,7 @@ export function planSectionRender(prev, next, now, intervalMs, urgent = false) {
   const nextText = String(next ?? '');
   if (!prev) return { text: nextText, at: now, rendered: true };
   if (prev.text === nextText) return { text: nextText, at: prev.at, rendered: false }; // 没变
-  if (urgent || now - (Number(prev.at) || now) >= intervalMs) {
+  if (urgent || elapsedSince(Number(prev.at) || now, now) >= intervalMs) {
     return { text: nextText, at: now, rendered: true };
   }
   // 节流期内：继续注入旧文本，at 不推进（间隔从上次真实渲染起算，不是从上次请求起算）
@@ -673,7 +718,9 @@ export function buildStickerStrategyHint(level = 1, names = {}, opts = {}) {
 
 export function applyStickerNote(entries, id, patch = {}) {
   const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
-  const target = findSticker(list, id);
+  // 写盘操作（改备注/标签/场景）一律精确匹配：findSticker 的 url 子串兜底会把
+  // "恰好是某 url 子串"的假 id 命中到别的表情，静默覆盖他人备注（同 R130 hide 的理由）。
+  const target = findStickerExact(list, id);
   if (!target) return { entries: list, entry: null };
   const idx = list.findIndex((e) => e.id === target.id);
   const next = normalizeStickerEntry({
@@ -691,7 +738,8 @@ export function applyStickerNote(entries, id, patch = {}) {
 
 export function markStickerUsed(entries, id, context = '') {
   const list = (Array.isArray(entries) ? entries : []).map(normalizeStickerEntry).filter(Boolean);
-  const target = findSticker(list, id);
+  // 使用次数 +1 同样是写盘：模糊命中会给错误的表情累加计数。走精确匹配。
+  const target = findStickerExact(list, id);
   if (!target) return { entries: list, entry: null };
   const idx = list.findIndex((e) => e.id === target.id);
   const next = normalizeStickerEntry({

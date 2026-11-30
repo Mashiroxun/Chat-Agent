@@ -55,7 +55,14 @@ let connLoadSeq = 0;
 
 /** 协议端进程状态 → 一句话 + 配色（徽标/按钮可用态都从这里取）。 */
 function connProcView(proc) {
-  const st = proc || {};
+  // 2026-11-20 修（P2）：没拿到 status（接口超时 / 后端还没加载协议端模块）时，
+  // 旧代码 `st = proc || {}` 会落进 `!st.supported` 分支，把卡片写成
+  // 「仅 Windows 支持」并禁用启动/停止 —— 用户会以为自己的系统不支持，
+  // 而且「重新检测」也只刷连接状态、不重拉协议端，只能整页重载才恢复。
+  if (!proc || typeof proc !== 'object') {
+    return { cls: 'off', text: '状态未知，点「重新检测」', running: false, canStart: false };
+  }
+  const st = proc;
   if (!st.supported) return { cls: 'off', text: '仅 Windows 支持', running: false, canStart: false };
   if (st.running) return { cls: 'ok', text: `运行中 · pid ${st.pid}`, running: true, canStart: false };
   if (st.launching) return { cls: 'warn', text: '正在启动…', running: false, canStart: false };
@@ -289,7 +296,7 @@ function connAvatarUrl(uin) {
   if (!/^\d{5,12}$/.test(id)) return '';
   // s=140 而不是全站列表用的 100：卡片头像显示 44px，高分屏要 88px，
   // 140 留了余量又不像 s=640 那样白拉 20 KB（也是记忆档案弹窗同用的尺寸档）。
-  return `/api/avatar/${id}?s=140`;
+  return withConsoleToken(`/api/avatar/${id}?s=140`);
 }
 
 /**
@@ -514,7 +521,7 @@ function renderConnectionPage(v, appLogsData, procData) {
   const copy = CONN_AUTO_COPY[stage] || CONN_AUTO_COPY.error;
   const isOk = stage === 'ok';
   const uptime = isOk ? connUptime(connectedAt) : '';
-  const avatarText = String(nick || '机').trim().slice(0, 1) || '机';
+  const avatarText = firstGrapheme(nick, '机');
   const avUrl = connAvatarUrl(selfId);
   const selfText = connected
     ? `${esc(nick || '已登录')}${selfId ? ` <em>${esc(selfId)}</em>` : ''}`
@@ -836,14 +843,21 @@ function connAppendProtocolLog(lines) {
     不重建整页 —— 端点设置里可能正有用户输入一半的地址（老坑）。 */
 async function connRecheck(btn) {
   if (!btn || btn.disabled) return;
-  const note = $('#conn-check-note');
+  // updateConnectionLive 会整卡重绘：开函数时取到的 note 会变成游离节点，
+  // 后面写进去的状态提示静默丢失（R13 P2）。所有写入点现取现用。
+  const noteEl = () => $('#conn-check-note');
   const oldText = btn.textContent;
   btn.disabled = true;
   btn.textContent = '检测中…';
   try {
     let s = await api('/api/status').catch(() => null);
-    if (!s) { if (note) note.textContent = '读不到状态：后端没有应答。'; return; }
+    if (!s) { const n0 = noteEl(); if (n0) n0.textContent = '读不到状态：后端没有应答。'; return; }
     let nv = connView(s);
+    // 2026-11-20 修（P2）：「重新检测」也要重拉一次协议端状态。
+    // 冷启动时那次 /api/protocol/process 失败，卡片会停在「状态未知」且启停全灰；
+    // 旧实现这里只刷连接状态，用户点几次都不会恢复（只能整页重载）。
+    const pd = await api('/api/protocol/process?limit=300').catch(() => null);
+    if (pd && pd.status) connLastProcData = pd;
 
     // P2：「重新检测」名字是"检测"，不该偷偷 POST /api/protocol/autofill 去覆盖
     // 用户手改的端点/令牌并重连。这里把写操作分离出来：只在 note 里给出明确的
@@ -852,6 +866,7 @@ async function connRecheck(btn) {
 
     // P2：补第三参 procData —— 缺它时协议端徽标/启停按钮的 enabled 不会跟着刷新。
     updateConnectionLive(nv, connLogsCache, connLastProcData || connProcCache);
+    const note = noteEl();   // 重绘后的新节点；下面所有写入都落到它上面
     if (note) {
       if (needAutofill) {
         note.innerHTML = '端口通了但没连上，多半是令牌不一致 —— '
@@ -877,7 +892,7 @@ async function connRecheck(btn) {
  */
 async function connAutoAutofill(btn) {
   if (!btn || btn.disabled) return;
-  const note = $('#conn-check-note');
+  const noteEl = () => $('#conn-check-note');
   qaBtnBusy(btn, true);
   try {
     const filled = await api('/api/protocol/autofill', {
@@ -889,20 +904,45 @@ async function connAutoAutofill(btn) {
       if (s) {
         const nv = connView(s);
         updateConnectionLive(nv, connLogsCache, connLastProcData || connProcCache);
+        const note = noteEl();   // 同样在重绘之后重新取
         if (note) note.textContent = `✓ 已用协议端配置覆盖端点与令牌（账号 ${filled.uin || '?'}）并重连`;
-      } else if (note) {
-        note.textContent = '配置已写入，但读不到最新状态 —— 点「重新检测」确认';
+      } else {
+        const n1 = noteEl();
+        if (n1) n1.textContent = '配置已写入，但读不到最新状态 —— 点「重新检测」确认';
       }
       await connLoadOnboard({ quiet: true });
       if (typeof refreshStatus === 'function') refreshStatus();
-    } else if (note) {
-      note.textContent = (filled && filled.found === false)
+    } else {
+      const n2 = noteEl();
+      if (n2) n2.textContent = (filled && filled.found === false)
         ? '没找到 SnowLuma 的配置文件'
         : ((filled && filled.reason) || '端点与令牌已是最新，未做改动');
     }
   } finally {
     qaBtnBusy(btn, false);
   }
+}
+
+/** 2026-11-24 修（工作流第 2 轮 P3）：/api/status 的 protocol 对象只有
+ * wsUrl / httpUrl / portOpen，从不返回 hasAccessToken / hasHttpAccessToken，
+ * 模板里 `proto.hasAccessToken ? '******' : ''` 是死分支 —— 已设令牌时输入框
+ * 恒显空、placeholder 还写「没设令牌就留空」，用户会以为令牌丢了。整页渲染前
+ * 用 GET /api/onebot-token 探测一次「有没有生效令牌」（只取布尔，明文不进 DOM），
+ * 补进 proto 让掩码回显恢复生效。which=http 在未单独设 HTTP 令牌时后端回退
+ * WS 令牌，这里的布尔即「生效中」口径，与「显示」按钮读到的明文一致；
+ * 探测失败就维持原状（当没设），不挡整页渲染。 */
+async function connProbeTokenFlags(v) {
+  if (!v || !v.proto) return v;
+  await Promise.all([
+    ['hasAccessToken', 'ws'],
+    ['hasHttpAccessToken', 'http'],
+  ].map(async ([flag, which]) => {
+    try {
+      const r = await api(`/api/onebot-token?which=${which}`);
+      v.proto[flag] = String((r && r.token) || '') !== '';
+    } catch { /* 读不到就维持现状 */ }
+  }));
+  return v;
 }
 
 async function loadConnectionPage({ quiet = false } = {}) {
@@ -964,8 +1004,16 @@ async function loadConnectionPage({ quiet = false } = {}) {
     return;
   }
 
-  box.innerHTML = renderConnectionPage(v, appLogsData, procData);
-  bindConnectionPage(box, v, appLogsData, procData);
+  // 2026-11-24 修（工作流第 2 轮 P3）：整页渲染前补一次令牌存在性探测
+  // （connProbeTokenFlags，只取布尔不碰明文），否则令牌掩码回显是死分支。
+  await connProbeTokenFlags(v);
+  // 探测有 await：代际号可能已翻新、页面可能已被切走，与上方同一纪律再核一遍。
+  if (seq !== connLoadSeq) return;
+  const boxNow = $('#connection-page');
+  if (!boxNow) return;
+
+  boxNow.innerHTML = renderConnectionPage(v, appLogsData, procData);
+  bindConnectionPage(boxNow, v, appLogsData, procData);
   // 接入状态要登录控制台再列进程（1~3 秒），不挡首屏：
   // 先按上次缓存渲染，这里异步补一次真实状态。
   if (!quiet) connLoadOnboard({ quiet: true }).catch(() => {});
@@ -1022,6 +1070,12 @@ function bindConnProc(procData) {
       btn.textContent = old;
       // 结束后按最新状态重算可用态（而不是盲目恢复可用）
       connApplyProc(connProcCache);
+      // 2026-11-19 修（第三轮 P3）：connProcCache 没有 status 时 connApplyProc
+      // 直接 return、不触碰任何按钮 —— run 禁用过的按钮会永久停在 disabled
+      // （边缘状态残留）。此时没有任何"新状态"可依据，退回可用。
+      if (btn.isConnected && btn.disabled && !(connProcCache && connProcCache.status)) {
+        btn.disabled = false;
+      }
     }
   };
 
@@ -1155,8 +1209,13 @@ function connAutoRepaint() {
   const fields = [];
   page.querySelectorAll('input, select, textarea').forEach((el) => {
     const s = { id: el.id, name: el.name, type: el.type, focused: document.activeElement === el };
-    if (el.type === 'checkbox' || el.type === 'radio') s.checked = el.checked;
-    else {
+    if (el.type === 'checkbox' || el.type === 'radio') {
+      s.checked = el.checked;
+      // 2026-11-25 修（P1）：同名 radio/checkbox 组要按 value 精确配对 ——
+      // 选号列表 name=conn-onboard-pid 有多个、且都没有 id，只存 checked 无法
+      // 在重建后找到对应项（见下方回填）。记下 value 作为组内唯一标识。
+      s.value = el.value;
+    } else {
       s.value = el.value;
       try { s.start = el.selectionStart; s.end = el.selectionEnd; } catch { /* 不支持选区的类型忽略 */ }
     }
@@ -1180,10 +1239,33 @@ function connAutoRepaint() {
   page.replaceWith(fresh);
   bindConnectionPage(fresh, connLastV, connLastAppLogs, connLastProcData);
   // id / name 对不上就不填，宁可少还原一个字段也不把值写进错误的输入框。
-  const freshFields = fresh.querySelectorAll('input, select, textarea');
-  fields.forEach((s, i) => {
-    const el = freshFields[i];
-    if (!el || typeKey(el.type) !== typeKey(s.type) || (s.id && el.id !== s.id) || (s.name && el.name !== s.name)) return;
+  // 2026-11-19 修（第三轮 P2）：原来按**索引**配对（freshFields[i]），而
+  // #conn-auto-body 的字段数随 stage 在 0~N 间变化、且排在 #conn-wsurl /
+  // #conn-wstoken 之前 —— stage 一变，后面字段的索引整体平移，id 对不上
+  // → return 跳过还原，用户正在填的 WS/HTTP 地址或令牌被重置为服务端旧值
+  // （正是本快照机制注释声称要防的场景，防护实现失效）。改为按 id / name
+  // 建 Map 匹配：键对得上才回填，与 DOM 顺序无关。
+  const byKey = new Map();
+  // 2026-11-25 修（P1）：同名 radio/checkbox 组按 name 收集成数组，回填时再用
+  // value 找到对应项。旧实现 !byKey.has 只保留同名第一个，导致选号列表里用户
+  // 选的第 2+ 个号码在重绘后丢失（所有 field 都写进第一个 radio，被最后一个覆盖）。
+  const byName = new Map();
+  fresh.querySelectorAll('input, select, textarea').forEach((el) => {
+    if (el.id) byKey.set(`#${el.id}`, el);
+    if (el.name) {
+      if (!byName.has(el.name)) byName.set(el.name, []);
+      byName.get(el.name).push(el);
+      if (!byKey.has(`@${el.name}`)) byKey.set(`@${el.name}`, el);
+    }
+  });
+  fields.forEach((s) => {
+    let el = null;
+    if (s.id) el = byKey.get(`#${s.id}`) || null;
+    else if ((s.type === 'checkbox' || s.type === 'radio') && s.name && byName.has(s.name)) {
+      // 组内按 value 精确定位，避免整组都命中第一个
+      el = byName.get(s.name).find((cand) => cand.value === s.value) || null;
+    } else if (s.name) el = byKey.get(`@${s.name}`) || null;
+    if (!el || typeKey(el.type) !== typeKey(s.type)) return;
     if (s.type === 'checkbox' || s.type === 'radio') el.checked = s.checked;
     else {
       if (typeKey(s.type) === 'textish' && el.type !== s.type) el.type = s.type;
@@ -1391,8 +1473,25 @@ async function connAutopilotRun(pw = '') {
     // 留在屏上（那种进行时文案停住会让人以为还在跑）。
     if (!failed && !reachedReady && !canceled && /^(?:等它的控制台就绪|正在)/.test(lastMsg)) {
       const n = $('#conn-check-note');
-      if (n) n.textContent = '连接组件还没就绪，可点「帮我找」或稍后重试';
-      failed = true;
+      // 2026-11-24 修（工作流第 2 轮 P3）：用户输入阶段（need-password / no-qq（UI
+      // 显示为 need-qq）/ locked / pick / consent / must-change / need-totp）在循环里
+      // 直接 break 且不改 lastMsg，
+      // 最后一句话是「正在…」进行时文案，会误进这个收尾分支 —— note 被写成
+      // 「连接组件还没就绪，可点『帮我找』或稍后重试」且 failed=true 永不清除，
+      // 而卡片同一时刻已被 connAutoApply 重绘为真实卡点（带密码框 / 选号列表等），
+      // 提示与真实状态矛盾。这类卡点清空 note（卡面文案已说明该做什么）；
+      // 仅在没有明确卡点时（30 轮跑完还没 ready）保留原通用提示。
+      // stage 取最后一次 /api/protocol/onboard 的结果（connOnboardCache），
+      // 正是导致 break 的那个阶段；这里必须用后端原始名（'no-qq' 而非 UI 映射名
+      // 'need-qq'，另补 'locked'）——2026-11-24 修（第 2 轮修复回归）。30 轮耗尽时
+      // 它是 booting/stopped，仍走通用提示。
+      const stageNow = String((connOnboardCache && connOnboardCache.stage) || '');
+      if (['need-password', 'no-qq', 'locked', 'pick', 'consent', 'must-change', 'need-totp'].includes(stageNow)) {
+        if (n) n.textContent = '';
+      } else {
+        if (n) n.textContent = '连接组件还没就绪，可点「帮我找」或稍后重试';
+        failed = true;
+      }
     }
   } finally {
     connAutoCancel = false;   // 取消标志复位，下一轮连接不受影响
@@ -1421,8 +1520,14 @@ async function connAutoGoRun() {
   const v = connLastV;
   const proc = (connLastProcData && connLastProcData.status) || null;
   const stage = connAutoStage(v, proc, connOnboardCache);
-  const note = $('#conn-check-note');
-  const say = (msg) => { if (note) note.textContent = msg || ''; };
+  // 2026-11-19 修（第三轮 P3）：note 原来在函数入口捕获一次，await 之后
+  // connAutoRepaint / 页面重绘可能已把整个 .auto-page 连同这个节点换掉 ——
+  // 再向游离节点写「已接入」用户根本看不到。改为每次写时现取（同文件
+  // 别处已是现取现用，此处漏接）。
+  const say = (msg) => {
+    const note = $('#conn-check-note');
+    if (note) note.textContent = msg || '';
+  };
 
   if (stage === 'no-component') {
     // 这一步的主按钮已经取消（卡片里是三步引导，各自带按钮），这里只兜底
@@ -1443,7 +1548,18 @@ async function connAutoGoRun() {
       method: 'POST',
       body: JSON.stringify({ password: pw })
     }).catch((err) => ({ ok: false, message: String(err?.message || err) }));
-    if (r && r.ok === false && r.message) say(`密码没通过：${r.message}`);
+    // 2026-11-29（静默失败专项）：`r.ok === false` 在非 JSON 响应（api() 返回 {}）
+    // 时不成立 → 密码其实没通过却当成功继续走 autopilot，用户只看到"连接中"。
+    if (!r || r.ok !== true) {
+      // ⚠️ 2026-11-20 修（P2）：失败后不再进 autopilot —— 它此时第一轮就会
+      //    因 stage 仍是 need-password 而 break，finally 里却按"正常收尾"
+      //    在 4 秒后把这条错误清掉。用户还没看清，卡片就回到"还差一个密码"。
+      //    这里先刷新（可能整卡重绘），再把原因写到最终那个节点上，然后收工。
+      await connLoadOnboard({ quiet: true });
+      if (typeof refreshStatus === 'function') refreshStatus();
+      say(`密码没通过：${r.message || '请检查后重试'}`);
+      return;
+    }
     await connAutopilotRun(pw);
     return;
   }
@@ -1451,10 +1567,13 @@ async function connAutoGoRun() {
     const el = document.querySelector('input[name="conn-onboard-pid"]:checked');
     const pid = el ? Number(el.value) : 0;
     if (!pid) { say('先选一个 QQ'); return; }
+    // 2026-11-24 复核修：后端失败改为 HTTP 400 后，api() 会抛错。
+    //   原 catch(()=>null) 把 err.data.error 整条吞掉，界面只剩"接入没成功"，
+    //   与 need-password 分支（保留 err.message）口径不一致，用户失去排障线索。
     const r = await api('/api/protocol/onboard/connect', {
       method: 'POST',
       body: JSON.stringify({ pid })
-    }).catch(() => null);
+    }).catch((err) => ({ ok: false, message: String(err?.message || err) }));
     if (r && r.ok) say('已接入');
     else say((r && r.message) || '接入没成功');
     await connLoadOnboard({ quiet: true });
@@ -1494,8 +1613,11 @@ async function connPickFolder(btn) {
 }
 
 async function connPickFolderRun(btn) {
-  const note = $('#conn-check-note');
-  const say = (m) => { if (note) note.textContent = m || ''; };
+  // 2026-11-24 修（工作流第 2 轮 P3）：note 原在函数入口捕获一次，await
+  // bridge(...)（文件夹对话框常开数秒）期间 connAutoRepaint / 整页重绘可能已把
+  // .auto-page 连同 #conn-check-note 换掉，失败反馈会写到游离节点被无声丢弃。
+  // 改为每次写时现取（2026-11-19 第三轮已给 connAutoGoRun 修过同款，此处漏接）。
+  const say = (m) => { const n = $('#conn-check-note'); if (n) n.textContent = m || ''; };
   const bridge = window.qqaDesktop?.pickDirectory;
   if (typeof bridge !== 'function') { say('网页版弹不出文件夹选择框，请手动填路径'); return; }
   const old = btn.textContent;
@@ -1523,8 +1645,10 @@ async function connFindDir(btn) {
 }
 
 async function connFindDirRun(btn) {
-  const note = $('#conn-check-note');
-  const say = (m) => { if (note) note.textContent = m || ''; };
+  // 2026-11-24 修（工作流第 2 轮 P3）：同 connPickFolderRun —— await
+  // /api/protocol/detect 期间整卡重绘会让入口捕获的 note 游离，
+  // 「没找到」反馈无声丢失。改为每次写时现取。
+  const say = (m) => { const n = $('#conn-check-note'); if (n) n.textContent = m || ''; };
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = '找着呢…';
@@ -1738,7 +1862,13 @@ function bindConnectionPage(box, v, appLogsData, procData) {
         if (hint) hint.textContent = '读不到状态：后端没有应答';
       } else {
         const nv = connView(s);
-        updateConnectionLive(nv, appLogsData);
+        // 2026-11-24 修（工作流第 2 轮 P3）：appLogsData 是 bindConnectionPage
+        // 绑定时的闭包快照，quiet 轮询只调 updateConnectionLive 不重绑 —— 这里
+        // 会把已滚到最新的 #conn-logs-view 整块回写成旧日志；且未传 preserveNote
+        // 会清掉 connRecheck / connAutoAutofill / autopilot 刻意留在
+        // #conn-check-note 的失败原因。改传 connLogsCache（与 connRecheck 同口径）
+        // 并保留 note。
+        updateConnectionLive(nv, connLogsCache, connLastProcData || connProcCache, true);
         if (hint) {
           hint.textContent = nv.connected
             ? `✓ 已连上（${nv.nick || '机器人'}）`
@@ -1809,7 +1939,9 @@ function bindConnectionPage(box, v, appLogsData, procData) {
       qaAlert(`设置日志级别失败：${e.message}`);
     }
   });
-  $('#app-logs-refresh-btn')?.addEventListener('click', () => loadConnectionPage());
+  // 2026-11-23 修（P2）：日志刷新不能整页重建 —— 会把用户还没保存的端点/令牌
+  // 输入直接冲掉。quiet 分支只原地更新状态与日志。
+  $('#app-logs-refresh-btn')?.addEventListener('click', () => loadConnectionPage({ quiet: true }));
 
   // ── 复制诊断信息（反馈用）：全部来自本页已取到的状态与日志，不新增请求 ──
   const copyBtn = $('#conn-copy-diag');

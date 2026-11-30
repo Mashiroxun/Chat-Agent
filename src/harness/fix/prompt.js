@@ -177,7 +177,9 @@ export function applyHunks(original, hunks) {
     const to = Math.max(from + 1, h.to);   // 1-based、闭区间 → 转成 0-based 半开
     if (from < cursor) continue;           // 重叠的 hunk 跳过（模型偶尔会算重）
     for (let i = cursor; i < from && i < lines.length; i++) out.push(lines[i]);
-    out.push(...String(h.replacement ?? '').split('\n'));
+    // ⚠️ 2026-11-18 修（P2）：`''.split('\n')` 是 `['']`，纯删除的 hunk 会留下一个空行。
+    const text = String(h.replacement ?? '');
+    if (text !== '') out.push(...text.split('\n'));
     cursor = Math.min(to, lines.length);
   }
   for (let i = cursor; i < lines.length; i++) out.push(lines[i]);

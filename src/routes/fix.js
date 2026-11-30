@@ -14,6 +14,19 @@ import { skillManager } from '../skills/manager.js';
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 
 /**
+ * 工单 detail/propose 响应的纵深脱敏：即使 harness 侧将来又把 record 原样回传，
+ * 明文批准票据也不会越过 HTTP 边界。人工闸①的票据只允许 /api/fix/approve 签发并回传。
+ */
+export function stripApprovalToken(payload) {
+  if (!payload || typeof payload !== 'object') return payload;
+  const out = { ...payload };
+  if (out.record && typeof out.record === 'object' && out.record.approval && typeof out.record.approval === 'object') {
+    out.record = { ...out.record, approval: { ...out.record.approval, token: '' } };
+  }
+  return out;
+}
+
+/**
  * /api/fix/propose 的 target 收敛校验（2026-11-16 审计修）。
  * harness 的 collectRelevantFiles 直接 path.join(appRoot, rel) 读文件，
  * 没有 realpath containment —— 路由层先把它锁死：
@@ -111,7 +124,7 @@ export function fixRoutes(deps, shared) {
         if (!provs.length) return json(res, 200, { ok: false, available: false, error: '「自动修复」插件未启用' });
         const fixId = String(url.searchParams.get('fixId') || '');
         if (!fixId) return json(res, 400, { ok: false, error: '缺少 fixId' });
-        try { return json(res, 200, { available: true, ...(provs[0].fn({ fixId }) || {}) }); }
+        try { return json(res, 200, stripApprovalToken({ available: true, ...(provs[0].fn({ fixId }) || {}) })); }
         catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }); }
       }
     },
@@ -197,7 +210,8 @@ export function fixRoutes(deps, shared) {
             //    可由任何 HTTP 客户端一条链路自动完成，人工闸①形同虚设。
             //    票据改由 /api/fix/approve 在人工点击「批准并应用」时现签。
             fixId: made.fixId,
-            record: made.record, summary: made.summary,
+            record: made.record ? { ...made.record, approval: made.record.approval ? { ...made.record.approval, token: '' } : made.record.approval } : made.record,
+            summary: made.summary,
             files: p.files || []
           });
         } catch (error) {
@@ -210,6 +224,17 @@ export function fixRoutes(deps, shared) {
       // 与 apply 分成两步是刻意的 —— 见 fix/index.js 的 fix.approve 注释（审计 M4）。
       method: 'POST', pattern: '/api/fix/approve',
       handler: async ({ req, res, json }) => {
+        // 2026-11-28 修（审查 P3）：签票口要写真实项目文件（闸① 的凭据源头），
+        // 原来没有 keyEndpointAllowed 闸 —— 与 11-28 给 trust/import 加闸的口径
+        // 不一致，面板 iframe 持控制台令牌即可签票。补上：只允许控制台窗口
+        // （渲染进程凭据）或配了 server.token 的外部脚本发起。
+        if (!keyEndpointAllowed(req)) {
+          return json(res, 403, {
+            ok: false,
+            error: '批准并应用只能从控制台窗口发起（当前请求没有控制台凭据）。'
+              + '用外部浏览器打开控制台的话，先在设置里配置「服务 token」，再用 控制台地址?token=<你的token> 打开。'
+          });
+        }
         const body = await bodyOf(req);
         const ctx = skillRuntimeContext();
         const provs = skillManager.getCapabilityProviders('fix.approve', ctx);

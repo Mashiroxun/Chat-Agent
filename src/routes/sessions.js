@@ -4,9 +4,11 @@
 // 只换了所在文件与函数外壳 —— 拆分的目的只是把 5248 行的单一函数按域切开，
 // 不改任何一条路由的行为。新增路由请按域放进对应文件，不要再往 routes.js 里堆。
 import fs from 'node:fs';
-import { getConfig } from '../config.js';
+import { getConfig, isChatAllowed } from '../config.js';
 import { listModels } from '../llm.js';
 import { safeFetchBinary, browseLockState } from '../safe-fetch.js';
+import { resolveCachedMediaPath } from '../media-path.js';
+import { expiredSince } from '../elapsed.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 
@@ -59,7 +61,12 @@ export function sessionsRoutes(deps, shared) {
     {
       method: 'GET', pattern: '/api/sessions',
       handler: async ({ res, json, url }) => {
-        const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 200));
+        // 2026-11-17 修：这里曾被收窄到 200，而前端 02-sse-sessions.js 按"一次全取"
+        // 请求 limit=1048576、00-core.js 的 SESSION_KEEP=400 做前端分页。cap 200 < 400
+        // 直接把第 201 条及更早的会话砍掉 —— 老会话在列表里永久不可见、无法恢复，且无报错。
+        // 会话摘要不含聊天正文、路由已有统一鉴权，放回与前端请求一致的上限；真正的
+        // "保留多少条"由前端 SESSION_KEEP 与 keepSessionFiles 配置决定，不在这个只读接口硬砍。
+        const limit = Math.min(1048576, Math.max(1, Number(url.searchParams.get('limit')) || 1048576));
         return json(res, 200, {
           sessions: sessions.listSummaries(limit),
           // 聊天花名册（2026-11-12）：出现过会话的全部 chatKey + 最近会话时间。
@@ -120,8 +127,17 @@ export function sessionsRoutes(deps, shared) {
     {
       method: 'GET', pattern: '/api/chats',
       handler: async ({ res, json }) => {
-        const chats = store.listChats().map((key) => ({ key, ...store.getChatMeta(key) }))
-          .sort((a, b) => b.lastTs - a.lastTs);
+        // 2026-11-23 修（P2）：重启后元信息缓存为空，这里原来在事件循环里对每个
+        //   会话同步 stat + readFile + JSON.parse（本机实测 2277 个文件 / 单群 1MB），
+        //   首屏请求会把窗口/HTTP/agent 一起卡住。改为每 20 个让出一次事件循环。
+        const keys = store.listChats();
+        const chats = [];
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          chats.push({ key, ...store.getChatMeta(key) });
+          if ((i + 1) % 20 === 0) await new Promise((r) => setImmediate(r));
+        }
+        chats.sort((a, b) => b.lastTs - a.lastTs);
         await Promise.allSettled(chats.map(async (c) => {
           const m = /^group:(\d+)$/.exec(String(c.key || ''));
           if (!m) { c.chatName = ''; return; }
@@ -200,6 +216,12 @@ export function sessionsRoutes(deps, shared) {
             note: body.note ?? '',
             impressions: body.impressions ?? []
           });
+          // 2026-11-26 外部审查（P3）：editMemberImpression 写盘失败会返回
+          //   {ok:false,error}（不抛），旧路由仍回 200 {ok:true} 并广播 memory-update，
+          //   前端以为保存成功，重启后改动全丢。按失败如实回 409。
+          if (member?.ok === false) {
+            return json(res, 409, { ok: false, error: member.error || '印象保存失败' });
+          }
           emit('memory-update', { chatKey });
           return json(res, 200, { ok: true, member });
         } catch (error) {
@@ -233,6 +255,12 @@ export function sessionsRoutes(deps, shared) {
           const body = await bodyOf(req);
           const chatKey = String(body.chatKey || '');
           if (!/^(group|private):\d+$/.test(chatKey)) return json(res, 400, { ok: false, error: 'chatKey 格式错误' });
+          // 2026-11-29（E2E 断点3）：提醒与主动话题都有 isChatAllowed 闸，但记忆整理
+          //   是唯一漏掉的入口 —— 群被移出白名单后仍会花 token 整理并改写它的记忆文件。
+          const [mk, mid] = chatKey.split(':');
+          if (!isChatAllowed(mk, mid)) {
+            return json(res, 403, { ok: false, error: '该会话不在参与白名单内，不整理它的记忆' });
+          }
           let userIds = null;
           if (body.userIds != null) {
             const arr = Array.isArray(body.userIds) ? body.userIds : [body.userIds];
@@ -262,10 +290,14 @@ export function sessionsRoutes(deps, shared) {
         // 卡住、响应体几百 MB。上限保留，默认改成翻页尺度（前端存档页显式传 5000，
         // 不受影响；真要全量请显式传 limit）。
         const rawLimit = Number(url.searchParams.get('limit'));
-        const limit = Math.min(1048576, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 2000));
+        // 2026-11-18 修：上限从 1048576 压到 20000。原来"显式传大 limit"仍能一次 map
+        // 十几万条消息（几百 MB 响应体、主进程卡死）；20000 条足够覆盖前端所有视图。
+        const limit = Math.min(20000, Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 2000));
         const messages = store.recent(chatKey, { limit }).map((m) => ({
           id: m.id, mid: m.mid, ts: m.ts, senderId: m.senderId, senderName: m.senderName,
-          text: m.text, self: m.self, read: m.read, reply: m.reply, media: m.media || []
+          // 2026-11-29（E2E 断点4）：撤回标记此前不传给 UI —— 存档页里撤回的消息
+          //   和正常消息长得一模一样，用户以为那句话还在群里。
+          text: m.text, self: m.self, read: m.read, recalled: !!m.recalled, reply: m.reply, media: m.media || []
         }));
         return json(res, 200, { chatKey, messages });
       }
@@ -275,7 +307,10 @@ export function sessionsRoutes(deps, shared) {
       handler: async ({ req, res, json }) => {
         try {
           const body = await readBody(req);
-          const items = Array.isArray(body?.items) ? body.items.slice(0, 20) : [];
+          const rawItems = Array.isArray(body?.items) ? body.items : [];
+          // 2026-11-29（静默失败专项）：一次最多 20 张，超出的原来静默丢弃 ——
+          //   调用方以为都拿到了。回包里带 truncated / total，让 UI 能说明。
+          const items = rawItems.slice(0, 20);
           const mimeOf = (p) => /\.png$/i.test(p) ? 'image/png' : /\.gif$/i.test(p) ? 'image/gif' : /\.webp$/i.test(p) ? 'image/webp' : 'image/jpeg';
           // R81（R79-2）：同步 IO 改异步。旧逻辑 statSync + readFileSync，
           // 单请求最多 20 条 × 单文件 15MB = 最坏 300MB 同步读，直接堵主进程
@@ -296,11 +331,22 @@ export function sessionsRoutes(deps, shared) {
             return `data:${type};base64,${buffer.toString('base64')}`;
           };
           const results = [];
+          // 2026-11-18 修（P2）：整个请求要有总预算。原来 20 项串行，
+          // 每项 (15s OneBot + 可能两次 20s 抓取) 最坏 ≈ 18 分钟，前端 20 秒就超时了。
+          const budgetStart = Date.now();   // 2026-11-27 修（P3）：用起点 + expiredSince 判总预算，回拨不失效
           for (const it of items) {
+            if (expiredSince(budgetStart, 30_000)) { results.push(null); continue; }  // 回拨也按超时跳过
             let dataUrl = null;
             try {
               const ret = await onebot.call('get_image', { file: String(it?.file || '') });
-              if (ret?.file && fs.existsSync(String(ret.file))) dataUrl = await fileToDataUrl(String(ret.file));
+              // 2026-11-18 修（P2 纵深防御）：协议端返回的 file 是**转述字段**，不能
+              // 直接当路径读（那等于"协议端说读哪个文件就读哪个"）。全项目其它本地媒体
+              // 读取都走 resolveCachedMediaPath，唯独这里漏了。
+              const cached = resolveCachedMediaPath(ret?.file, { kind: 'image' });
+              // 2026-11-28 修（P2）：resolveCachedMediaPath 返回 { ok, path }，
+              // 旧实现把整个对象当路径传给 fileToDataUrl → stat 抛错被 catch，
+              // 本地缓存明明存在却永远走不到，只能依赖已经过期的 QQ 直链。
+              if (cached.ok) dataUrl = await fileToDataUrl(cached.path);
               if (!dataUrl && ret?.url) dataUrl = await safeToDataUrl(ret.url);
             } catch { /* 缓存没有 / 地址不可信就走下一条 */ }
             if (!dataUrl && it?.url) {
@@ -308,8 +354,16 @@ export function sessionsRoutes(deps, shared) {
             }
             results.push(dataUrl ? { dataUrl } : null);
           }
-          return json(res, 200, { ok: true, results });
+          return json(res, 200, {
+            ok: true,
+            results,
+            // 2026-11-29：一次最多 20 张，超出的如实告知
+            ...(rawItems.length > items.length ? { truncated: true, requested: rawItems.length } : {})
+          });
         } catch (error) {
+          // 2026-11-18 修（P2）：readBody 的 4xx（非法 JSON / 超限）带 expose，
+          // 不能吞成 200 —— 前端无法与"图片取不到"区分。
+          if (error?.expose) throw error;
           return json(res, 200, { ok: false, error: String(error?.message ?? error), results: [] });
         }
       }
@@ -336,14 +390,20 @@ export function sessionsRoutes(deps, shared) {
       method: 'POST', pattern: /^\/api\/chats\/(group|private)_(\d+)\/test-send$/,
       handler: async ({ req, res, json, match }) => {
         const body = await readBody(req);
-        const text = String(body.text ?? '').trim();
+        // 2026-11-28 修（审查 P3）：JSON body 允许字面 null，body.text 会抛
+        // TypeError → 500。用可选链兜底（非法 JSON / 非对象体由分发层的
+        // expose 统一转 400/413，与其它路由同一收口）。
+        const text = String(body?.text ?? '').trim();
         if (!text) return json(res, 400, { error: '消息内容为空' });
         try {
           const chatKey = `${match[1]}:${match[2]}`;
           const data = await onebot.sendText(match[1], match[2], text);
-          store.appendSelf(chatKey, { text, ts: Date.now() });
+          // 2026-11-18 修（P2）：消息**已经发出去**了，写存档失败不能回 5xx ——
+          // 用户会以为没发成功而重试，群里就出现两条一样的消息。
+          let stored = true;
+          try { store.appendSelf(chatKey, { text, ts: Date.now() }); } catch { stored = false; }
           emit('chat-update', chatKey);
-          return json(res, 200, { ok: true, messageId: data?.message_id ?? null });
+          return json(res, 200, { ok: true, stored, messageId: data?.message_id ?? null });
         } catch (error) {
           return json(res, 502, { error: String(error?.message ?? error) });
         }
@@ -393,8 +453,25 @@ export function sessionsRoutes(deps, shared) {
       handler: async ({ res, json, match }) => {
         const chatKey = `${match[1]}:${match[2]}`;
         const r = store.densify(chatKey);
+        // 2026-11-29（SILENT-4 BUG-5）：同步会话快照里的 trigger id —— 否则原地重试
+        //   按旧 id 恢复不到消息，该回的沉默、已回的再回一遍。
+        if (r.idMap instanceof Map && r.idMap.size) {
+          try {
+            for (const item of sessions.listSummaries()) {
+              if (item.chatKey !== chatKey || !Array.isArray(item.trigger)) continue;
+              const s = sessions.get(item.id);
+              if (!s || !Array.isArray(s.trigger)) continue;
+              s.trigger = s.trigger.map((m) => {
+                const nid = r.idMap.get(Number(m?.id));
+                return nid === undefined ? m : { ...m, id: nid };
+              });
+              sessions.update(item.id);
+            }
+          } catch (e) { console.error('[densify] 同步会话 trigger 快照失败:', e?.message ?? e); }
+        }
         emit('chat-update', chatKey);
-        return json(res, 200, { ok: true, chatKey, ...r });
+        const { idMap, ...rest } = r;   // idMap 是内部数据，不回给前端
+        return json(res, 200, { ok: true, chatKey, ...rest });
       }
     },
     {
@@ -402,8 +479,9 @@ export function sessionsRoutes(deps, shared) {
       handler: async ({ req, res, json }) => {
         const body = await readBody(req);
         const wasPaused = orchestrator.paused;
-        orchestrator.setPaused(!!body.paused);
-        if (wasPaused && !orchestrator.paused && !body.skipBacklog) orchestrator.drainBacklogAfterResume();
+        // 2026-11-28 修（审查 P3）：body=null 时 body.paused 抛 TypeError → 500（同 test-send）。
+        orchestrator.setPaused(!!body?.paused);
+        if (wasPaused && !orchestrator.paused && !body?.skipBacklog) orchestrator.drainBacklogAfterResume();
         return json(res, 200, { ok: true, paused: orchestrator.paused });
       }
     },

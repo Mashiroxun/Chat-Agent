@@ -6,6 +6,8 @@
 // 127.0.0.1 的 6 条 socket 上限，最终普通 fetch 全 "Failed to fetch"。
 // 这里保证全局永远只有一个 EventSource，并提供 reconnectSSE 供网络自愈调用。
 let sseConn = null;
+let sseRetryTimer = null;
+let sseRetryDelay = 1000;
 function connectSSE() {
   // 预览模式：没有真实事件源，会话由 00-preview.js 的模拟器推进；
   // EventSource 连不上会无限重连刷屏，直接短路。
@@ -18,6 +20,19 @@ function connectSSE() {
   const es = new EventSource(eventUrl);
   // R112：把连接记进单例，供 reconnectSSE 关闭重建
   sseConn = es;
+  // 2026-11-23 修（P1）：非 200（401/503/500）会让 EventSource 直接 CLOSED，
+  // 浏览器不再自动重连；旧 onerror 是空函数，SSE 会永久静默失效（会话/记忆/
+  // 协议日志/壁纸全部停止实时更新）。这里对 CLOSED 做退避重连。
+  es.onopen = () => { sseRetryDelay = 1000; };
+  es.onerror = () => {
+    if (es.readyState !== EventSource.CLOSED) return;   // 普通断网由浏览器自己重连
+    if (sseConn === es) sseConn = null;
+    if (state.preview || sseRetryTimer) return;
+    const delay = sseRetryDelay;
+    sseRetryDelay = Math.min(30000, sseRetryDelay * 2);
+    sseRetryTimer = setTimeout(() => { sseRetryTimer = null; connectSSE(); }, delay);
+    sseRetryTimer.unref?.();
+  };
   es.addEventListener('session-start', () => {
     scheduleStatusRefresh();
     // 组C（P2）：这里原来发两次请求（非 quiet loadSessions + quiet loadSessions），
@@ -63,8 +78,12 @@ function connectSSE() {
       Object.assign(existing, patch);
     } else {
       state.sessions.unshift({ ...patch, trigger: data.trigger || '', triggerSummary: data.triggerSummary || '', startedAt: data.startedAt ?? Date.now() });
-      // 上限要大于一次可取的数量，否则新会话一进来就把旧的挤没了
-      state.sessions = state.sessions.slice(0, SESSION_KEEP);
+      // ⚠️ 2026-11-18 修（P2）：原来这里把列表硬截到 SESSION_KEEP(400)，而
+      //   loadSessions 走的是全量（limit=1048576）—— 两个口径打架，表现为
+      //   "来一条新会话，第 401 条之后整块消失，15 秒后又全回来"。
+      //   内存上界本来就由 loadSessions 决定，这里截断没有意义，只留一个远高于
+      //   实际规模的兜底（防异常数据把内存撑爆）。
+      if (state.sessions.length > 5000) state.sessions.length = 5000;
     }
     // 详情 patch 合并暂存，渲染合批到每帧一次（不再来一条事件全量重建一次）
     pendingSessionDetail.set(id, { ...pendingSessionDetail.get(id), ...patch });
@@ -85,8 +104,20 @@ function connectSSE() {
       loadSessionDetail(id, { quiet: true });
     }
   });
-  es.addEventListener('chat-update', () => {
-    if (state.tab === 'chats') loadChats({ quiet: true });
+  es.addEventListener('chat-update', (ev) => {
+    // 2026-11-26 终审（P2）：这个事件的 payload **一直是 chatKey**（后端各处
+    // emit('chat-update', `${kind}:${id}`) 都带着），旧代码却完全忽略它 ——
+    // 于是任何一个群来一条消息，存档页都会把「当前打开的群」最近 5000 条
+    // 重新拉一遍并整体 JSON.stringify。这里按 chatKey 过滤：
+    // 只有事件所属的群正是当前打开的群时，才需要刷消息详情。
+    let ck = '';
+    try {
+      const p = JSON.parse(ev?.data);
+      ck = typeof p === 'string' ? p : String(p?.chatKey || '');
+    } catch { ck = ''; }   // 旧格式/空 payload → 保守按"可能就是当前群"处理
+    if (state.tab === 'chats') {
+      loadChats({ quiet: true, refreshMessages: !ck || ck === state.currentChatKey });
+    }
     // 2026-10-16：会话设置页在场时也重渲染一次 —— 群内 @机器人 + /安静 的
     // 指令禁言会 emit chat-update，不刷新的话「指令禁言」卡片停在"未禁言"，
     // 用户以为指令没生效（尤其刚验证过"发了指令机器人照旧回"的修复后，
@@ -162,7 +193,42 @@ function connectSSE() {
     scheduleStatusRefresh();
     if (state.tab === 'connection') loadConnectionPage({ quiet: true });
   });
-  es.addEventListener('status', () => scheduleStatusRefresh());
+  // 2026-11-26 修（P2）：服务端每次写配置都发 `status {configUpdated:true}`（4 处），
+  // 但旧实现把 payload 整个丢掉、只刷会话状态。两个标签页同时开控制台时，
+  // A 改完配置 B 的 state.config 仍是旧的，B 再保存就会把整节旧值回传，
+  // 静默回滚 A 的改动。这里消费该标记：重拉一次权威配置更新 state.config，
+  // 让后续保存的 fallback 基于服务端最新值。
+  // ⚠️ 不重建表单 DOM —— renderSettings 有焦点/未保存输入保护，用户可能正在打字；
+  //    只更新数据层，界面下次自然渲染时就是新值。
+  // 2026-11-26 第九轮快审：旧实现用 configReloadInFlight 布尔挡并发，
+  // 但"在途时丢弃第二个 configUpdated"会留下确定性的 stale 窗口：
+  //   A 写入 → 事件1 → 拉取在途 → B 再写入 → 事件2 被丢 →
+  //   拉取拿到的是 B 写入之前的旧配置并落地 → B 标签页拿旧值保存会回滚 A/B。
+  // 改成序号代际：每个事件都发自己的请求，只有最新那次允许落地；
+  // 旧请求晚到时直接丢弃，不再需要 in-flight 布尔。
+  let configReloadSeq = 0;
+  es.addEventListener('status', (ev) => {
+    scheduleStatusRefresh();
+    let changed = false;
+    try { changed = JSON.parse(ev.data || '{}')?.configUpdated === true; } catch { /* ignore */ }
+    if (!changed) return;
+    const seq = ++configReloadSeq;
+    (async () => {
+      try {
+        const data = await api('/api/config');
+        // 第二次事件已经发出更新的拉取：这次响应无论先后都不能覆盖它。
+        if (seq !== configReloadSeq) return;
+        // 2026-11-28 修（审查 P1）：GET /api/config 返回的是**裸 config 对象**
+        // （routes/skills.js 直接 sanitizeConfig(getConfig())，没有 {config:…} 包裹
+        // —— 全项目其余 7 处调用都按裸对象处理）。原来这里按 data?.config 判断，
+        // 恒为假 → state.config 永不更新 → A 页保存的设置被 B 页的旧快照静默回滚。
+        if (data && typeof data === 'object') {
+          state.config = data;
+          state.configRemoteChangedAt = Date.now();
+        }
+      } catch { /* 拉取失败就保留旧值，下次事件再试 */ }
+    })();
+  });
   // 2026-10-23：snowluma-status / snowluma-log 两个事件随内置协议端一起删除，
   // 后端不再发射（协议端由用户自装，它的日志归它自己的控制台）。
   //
@@ -240,6 +306,11 @@ function connectSSE() {
       else if (d.phase === 'done') hint.textContent = `完成：${d.total ?? 0} 个模型`;
       else if (d.phase === 'error') hint.textContent = `失败：${d.error || '未知错误'}`;
     }
+    const scanBtn = $('#mc-vision-scan');
+    if (scanBtn) {
+      scanBtn.disabled = d.phase === 'start';
+      scanBtn.textContent = d.phase === 'start' ? '检测中…' : '检测图片输入';
+    }
     if (d.phase === 'done' || d.phase === 'error') {
       try {
         const v = await api('/api/vision/results');
@@ -249,7 +320,8 @@ function connectSSE() {
       } catch { /* 拉结果失败就保持现状 */ }
     }
   });
-  es.onerror = () => { /* EventSource 自带自动重连，无需手动处理 */ };
+  // 注意：不要再在这里写 es.onerror = ...。CLOSED 状态的退避重连已在函数开头
+  // （本文件 27-35 行）设置，后赋值会覆盖它，导致 401/503 后 SSE 永久静默。
 }
 
 // R112：网络自愈入口。长运行后若渲染端 socket 池卡死（持续 "Failed to fetch"），
@@ -258,6 +330,8 @@ function connectSSE() {
 function reconnectSSE() {
   try { sseConn?.close(); } catch { /* 忽略 */ }
   sseConn = null;
+  if (sseRetryTimer) { clearTimeout(sseRetryTimer); sseRetryTimer = null; }
+  sseRetryDelay = 1000;
   if (state.preview) return;
   connectSSE();
 }
@@ -322,10 +396,18 @@ function refreshIntervalMs() {
  * 不必刷新页面（此前这里是 setInterval(..., 15000) 写死的，改了设置不生效）。
  */
 let statusPollTimer = null;
+let statusPollGen = 0;
 function startStatusPoller() {
+  // ⚠️ 2026-11-18 修（P2）：原实现只 clearTimeout 旧句柄，但 tick 在 `await` 之后
+  //   才重新赋值 statusPollTimer —— 如果 refreshStatus() 在途时又发生一次保存，
+  //   新链的句柄会被旧 tick 覆盖掉，旧链变成永远清不掉的孤儿。每次保存都调这个
+  //   函数，长会话里改几十次设置就会多出若干条并行轮询。
+  const gen = ++statusPollGen;
   if (statusPollTimer) { clearTimeout(statusPollTimer); statusPollTimer = null; }
   const tick = async () => {
+    if (gen !== statusPollGen) return;          // 已被新链取代，不再续期
     try { await refreshStatus(); } catch { /* 单次失败不中断轮询 */ }
+    if (gen !== statusPollGen) return;          // await 期间可能又重启过
     statusPollTimer = setTimeout(tick, refreshIntervalMs());
   };
   statusPollTimer = setTimeout(tick, refreshIntervalMs());
@@ -343,20 +425,19 @@ function startStatusPoller() {
  *      100px 的提前量太小，内容还没加载出来人已经撞底了。
  *   3. 交给 onLoadMore 自己判断是否真有更多数据；没有就直接返回，避免空转重渲染
  */
-function attachScrollLoader(elId, onLoadMore) {
-  const el = document.getElementById(elId);
+function attachScrollLoader(elId, onLoadMore, key = 'default') {
+  const el = typeof elId === 'string' ? document.getElementById(elId) : elId;
   if (!el) return;
 
   // ⚠️ 防重复绑定：这个函数会被多次调用（渲染一次调一次），
   //    曾经没做防护，结果加载 N 批就挂了 N 个监听器 ——
   //    滚一次会同时触发 N 次 onLoadMore，一次跳好几批，
   //    而且每个监听器各有自己的 last 变量，120ms 节流形同虚设。
-  //    这里把状态存在元素自身上，重复调用直接复用。
-  if (el.__scrollLoader) {
-    el.__scrollLoader.onLoadMore = onLoadMore;   // 只更新回调，不重复挂监听
-    return;
-  }
-  const stateLoader = { last: 0, pending: null, onLoadMore };
+  //    这里把状态存在元素自身上，重复调用只更新对应 key 的回调。
+  //   `key` 允许同一个容器挂多个互不覆盖的回调（#session-detail 同时承载
+  //   会话卡分页与会话存档消息分页）。
+  if (el.__scrollLoader) { el.__scrollLoader.cbs[key] = onLoadMore; return; }
+  const stateLoader = { last: 0, pending: null, cbs: { [key]: onLoadMore } };
   el.__scrollLoader = stateLoader;
 
   const THROTTLE_MS = 120;
@@ -364,7 +445,10 @@ function attachScrollLoader(elId, onLoadMore) {
   const check = () => {
     stateLoader.last = Date.now();
     // scrollTop + 可视高度 >= 总高度 - 400 就认为快到底了
-    if (el.scrollTop + el.clientHeight >= el.scrollHeight - NEAR_BOTTOM_PX) stateLoader.onLoadMore();
+    if (!(el.scrollTop + el.clientHeight >= el.scrollHeight - NEAR_BOTTOM_PX)) return;
+    for (const cb of Object.values(stateLoader.cbs)) {
+      try { cb(); } catch { /* 单个回调异常不影响其它回调 */ }
+    }
   };
 
   el.addEventListener('scroll', () => {
@@ -404,19 +488,60 @@ function initSessionScrollLoader() {
  *   → 连锁触发下一批加载 → 主线程被反复长阻塞，
  *   表现为"滑到临界线继续向下滚动反应迟钝"。
  */
+/**
+ * 存档消息**真正**的滚动容器（2026-11-26 终审 P2）。
+ *
+ * 独立存档页里 #chat-detail 自带 .detail-pane（overflow-y:auto），滚动者就是它自己；
+ * 但「会话选择」全屏页会把 #chat-detail 搬进 #session-detail 并加上 .cc-aux-pane，
+ * 06-stage.css 同时把内层 overflow 改回 visible —— 这时能滚的是外层 #session-detail。
+ *
+ * ⚠️ 所有读写 scrollTop / scrollHeight、以及挂 scroll 事件的地方都必须问这个函数。
+ *   旧实现固定拿 #chat-detail：搬进全屏页后它永远不滚动，于是「滚动加载更多」不触发、
+ *   按会话保存/恢复滚动恒为 0、轮询补偿写到不会滚的元素上。
+ */
+function archiveScrollEl() {
+  const detail = document.getElementById('chat-detail');
+  if (!detail) return null;
+  if (detail.classList && detail.classList.contains('cc-aux-pane')) {
+    const outer = detail.parentElement;
+    if (outer && outer.id === 'session-detail') return outer;
+  }
+  return detail;
+}
+
+/**
+ * 存档消息加载更多（2026-11-26）：滚动加载与底部「加载更早」按钮共用。
+ * 返回 true 表示这次确实加了一批；false = 已全部加载。
+ */
+function loadMoreChatMessages() {
+  const total = (state.chatMessages || []).length;
+  const prev = Math.max(CHAT_MSG_PAGE, Number(state.chatMsgLimit) || CHAT_MSG_PAGE);
+  if (prev >= total) return false;
+  state.chatMsgLimit = Math.min(total, prev + CHAT_MSG_MORE);
+  // 行数账本对不上（结构刚被轮询重建过等异常）→ 全量兜底；正常走追加
+  if ((state.chatMsgRendered || 0) !== Math.min(prev, total)) {
+    updateChatMessagesBody(true);
+  } else {
+    appendChatMessageRows(prev);
+  }
+  return true;
+}
+try { window.loadMoreChatMessages = loadMoreChatMessages; } catch (e) { /* ignore */ }
+
 function initChatScrollLoader() {
-  attachScrollLoader('chat-detail', () => {
-    const total = (state.chatMessages || []).length;
-    const prev = Math.max(CHAT_MSG_PAGE, Number(state.chatMsgLimit) || CHAT_MSG_PAGE);
-    if (prev >= total) return;                     // 已经全显示了
-    state.chatMsgLimit = Math.min(total, prev + CHAT_MSG_MORE);
-    // 行数账本对不上（结构刚被轮询重建过等异常）→ 全量兜底；正常走追加
-    if ((state.chatMsgRendered || 0) !== Math.min(prev, total)) {
-      updateChatMessagesBody(true);
-    } else {
-      appendChatMessageRows(prev);
-    }
-  });
+  const el = archiveScrollEl();
+  if (!el) return;
+  const onMore = () => {
+    // 容器已经换人（切页 / 面板被搬走）→ 这个监听不该再动作。
+    if (archiveScrollEl() !== el) return;
+    loadMoreChatMessages();
+  };
+  attachScrollLoader(el, onMore, 'archive');
+  // 兼挂外层：#chat-detail 被搬进全屏右栏后才成为实际滚动者。attachScrollLoader
+  // 自身防重复绑定，onMore 里的 archiveScrollEl() 过滤保证不在别的页面误触发。
+  // 用独立 key：同一个 #session-detail 还挂着 15 的「会话卡分页」回调，不能互相覆盖。
+  const outer = document.getElementById('session-detail');
+  if (outer && outer !== el) attachScrollLoader(outer, onMore, 'archive');
 }
 
 let listPollerVisBound = false;
@@ -483,6 +608,7 @@ function replyFreqChip(chatKey) {
 // 不会因新增模板字段而遗漏。唯一要归一化的是等待倒计时（由 startWaitTicker
 // 独立按 0.1s 更新，不参与重绘判定）。
 let lastSessionListHtml = null;
+
 function renderSessionList() {
   const box = $('#session-items');
   state.seenSessionIds = state.seenSessionIds || new Set();
@@ -508,7 +634,7 @@ function renderSessionList() {
     const activityHtml = s.status === 'running' && s.activity
       ? `<span class="session-activity">${esc(s.activity)}</span>`
       : s.status === 'error' && (s.errorHuman?.title || s.error)
-        ? `<span class="session-activity">⚠️ ${esc((s.errorHuman?.title || s.error).slice(0, 60))}</span>`
+        ? `<span class="session-activity">⚠️ ${esc(clipChars(s.errorHuman?.title || s.error, 60))}</span>`
         : '';
     // 统计行（token / 缓存命中率 / 轮数 / 搜索）：**单独占一行**，不再和状态挤同一行 ——
     // 之前七八个元素全塞进一行，窄侧栏下 flex 会把状态徽标压成竖排（运/行/中）、
@@ -524,7 +650,7 @@ function renderSessionList() {
     const isNew = !state.seenSessionIds.has(s.id);
     // 失败会话的重试按钮：只有 error 状态且没发出过消息的才显示
     // （已发言的重试会导致群里重复内容，后端同样会拒绝）
-    const retryHtml = s.status === 'error' && !(s.sent && s.sent.length)
+    const retryHtml = s.status === 'error' && !((s.sentCount || 0) || (Array.isArray(s.sent) && s.sent.length))
       ? `<button class="btn btn-small session-retry-btn" data-id="${esc(s.id)}" title="把这条会话的触发消息翻回未读并重新处理">重试</button>`
       : '';
     // 运行中/等待中会话的中止按钮：运行中在下一轮请求前安全收尾，等待中直接干净消失
@@ -537,7 +663,7 @@ function renderSessionList() {
       : '';
     // 统计行统一**排在运行状态的下方**（用户要求：状态一行、数据一行，别混在一行里）
     return `
-      <div class="session-item ${s.id === state.currentSessionId ? 'selected' : ''} ${s.status === 'waiting' ? 'session-waiting-row' : ''} ${isNew ? 'new-item' : ''}" data-id="${s.id}">
+      <div class="session-item ${s.id === state.currentSessionId ? 'selected' : ''} ${s.status === 'waiting' ? 'session-waiting-row' : ''} ${isNew ? 'new-item' : ''}" data-id="${esc(s.id)}">
         <div class="session-title">
           <!-- 标题行改成固定三列后群名列变窄（~121px），长群名会被省略号截断 ——
                补 title 让鼠标悬停仍能看全名（tooltip.js 已全局接管 title，不会出黄块）。 -->
@@ -575,6 +701,10 @@ function renderSessionList() {
     cnt.textContent = all.length ? `${shown.length}/${all.length}` : '';
   }
   for (const s of state.sessions) state.seenSessionIds.add(s.id);
+  // 2026-11-28 修（审查 P3）：该 Set 只增不减，数千会话的极长使用下缓慢积累。
+  // 它的用途只是"这个会话见过没有"，给个体积上限：超限整体清空即可 ——
+  // 清空后最多多一条"新会话"提示，无正确性影响。
+  if (state.seenSessionIds.size > 5000) state.seenSessionIds.clear();
   // 事件委托（2026-10-10 修，P1-事件委托）：
   // 旧实现每次渲染都对每个 .session-item / 重试 / 中止按钮**逐条 addEventListener**。
   // 会话列表是 SSE 高频重绘的（每条会话状态一变就整表重渲），
@@ -637,7 +767,10 @@ function getSessionListHandlers() {
     try {
       return await api(path, options);
     } catch (err) {
-      const transient = err instanceof TypeError || /failed to fetch|network|load failed/i.test(String(err?.message || ''));
+      // api() 会把网络层 TypeError 转译成中文 Error（00-core:874），英文正则
+      // 永不命中 —— 必须认它打的 transient 标记（并保留中文文案兜底）。
+      const transient = err?.transient === true || err instanceof TypeError
+        || /failed to fetch|network|load failed|连不上控制台服务|网络层失败/i.test(String(err?.message || ''));
       if (!transient || retries <= 0) throw err;
       await new Promise((r) => setTimeout(r, 350));
       return apiWithRetry(path, options, retries - 1);
@@ -704,7 +837,19 @@ function startWaitTicker() {
   waitTicker = setInterval(() => {
     // 组C（P3）：先查元素再判 document.hidden。原来隐藏时直接 return，
     // 走不到下面的 clearInterval —— 会话切走/结束后等待节点消失，定时器却永久空转。
-    const els = $$('.session-wait[data-until]');
+    let els = $$('.session-wait[data-until]');
+    // 2026-11-28 修（审查 P2）：全屏页（14-chrome）托管会话列表时容器挂 .cc-hide
+    // （display:none），节点仍在 DOM → els 恒非空 → 定时器在不可见状态下每 250ms
+    // 空转全局查询。不可见视为"没有等待节点"：清掉定时器，等列表重新可见时
+    // 渲染流程会再次 startWaitTicker。
+    if (els.length) {
+      const first = els[0];
+      if (!first.getClientRects().length) {
+        clearInterval(waitTicker);
+        waitTicker = null;
+        return;
+      }
+    }
     if (!els.length) {
       clearInterval(waitTicker);
       waitTicker = null;
@@ -821,7 +966,7 @@ const ERR_FIX_LABEL = {
 function sessionErrorHtml(s) {
   const h = s.errorHuman;
   // 没有解释（未知错误 / 老数据）→ 保持原样。宁可不美化，也不能吞掉信息。
-  if (!h || !h.title) return `<div class="session-error">${esc(s.error)}</div>`;
+  if (!h || !h.title) return `<div class="session-error">${esc(s.error)}<div class="sec-actions"><button class="btn btn-small sec-copy-btn" type="button" data-id="${esc(s.id)}">复制错误</button></div></div>`;
 
   const raw = s.errorRaw || s.error || '';
   const target = h.target && ERR_FIX_LABEL[h.target] ? h.target : null;
@@ -832,7 +977,10 @@ function sessionErrorHtml(s) {
     </div>
     <div class="sec-what">${esc(h.what)}</div>
     <div class="sec-fix">${esc(h.fix)}</div>
-    ${target ? `<div class="sec-actions"><button class="btn btn-small sec-fix-btn" type="button" data-target="${esc(target)}">${esc(ERR_FIX_LABEL[target])}</button></div>` : ''}
+    <div class="sec-actions">
+      ${target ? `<button class="btn btn-small sec-fix-btn" type="button" data-target="${esc(target)}">${esc(ERR_FIX_LABEL[target])}</button>` : ''}
+      ${raw ? `<button class="btn btn-small sec-copy-btn" type="button" data-id="${esc(s.id)}">复制错误</button>` : ''}
+    </div>
     ${raw ? `<details class="sec-raw"><summary>查看技术详情</summary><pre>${esc(raw)}</pre></details>` : ''}
   </div>`;
 }
@@ -847,7 +995,20 @@ function bindSessionErrorFix() {
   const box = $('#session-detail');
   if (!box || box.dataset.errFixBound === '1') return;
   box.dataset.errFixBound = '1';
-  box.addEventListener('click', (e) => {
+  box.addEventListener('click', async (e) => {
+    const copyBtn = e.target?.closest?.('.sec-copy-btn');
+    if (copyBtn) {
+      const s = (state.sessions || []).find((x) => String(x.id) === String(copyBtn.dataset.id));
+      const card = copyBtn.closest?.('.session-error-card, .session-error');
+      const pre = card?.querySelector?.('.sec-raw pre');
+      const text = pre ? pre.textContent : (s?.errorRaw || s?.error || '');
+      const ok = await copyTextToClipboard(text);
+      if (!ok) { qaAlert('复制失败：剪贴板不可用，请手动选中错误内容复制。'); return; }
+      const old = copyBtn.textContent;
+      copyBtn.textContent = '已复制';
+      setTimeout(() => { if (copyBtn.isConnected) copyBtn.textContent = old; }, 1600);
+      return;
+    }
     const btn = e.target?.closest?.('.sec-fix-btn');
     if (!btn) return;
     const target = btn.dataset.target || '';
@@ -875,7 +1036,10 @@ let sessionDetailLoadGeneration = 0;
 async function loadSessionDetail(id, { quiet = false } = {}) {
   const generation = ++sessionDetailLoadGeneration;
   try {
-    const s = await api(`/api/sessions/${id}`);
+    // 2026-11-28 修（审查 P2）：与同文件 retry/abort/DELETE/restoreExpanded 同口径补
+    // encodeURIComponent —— 当前 id 格式（base36-hex）恰好安全，但这是全文件唯一
+    // 裸拼点，id 格式一变就是 404/错路由。
+    const s = await api(`/api/sessions/${encodeURIComponent(id)}`);
     // 请求期间可能切换到另一会话，或同一会话已有更新的详情请求；迟到响应不得覆盖当前状态。
     if (generation !== sessionDetailLoadGeneration || state.currentSessionId !== id) return;
     state.sessionDetail = s;
@@ -898,12 +1062,53 @@ async function loadSessionDetail(id, { quiet = false } = {}) {
   }
 }
 
+async function copyTextToClipboard(text) {
+  try {
+    await navigator.clipboard.writeText(String(text ?? ''));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 会话详情 JSON 模式使用的原始内容（复制按钮与页面展示共用一份口径）。 */
+function sessionRawJson(s) {
+  return {
+    sessionId: s.id,
+    chatKey: s.chatKey,
+    model: s.model || '',
+    systemPrompt: s.systemPrompt || '',
+    userPrompt: s.userPrompt || '',
+    inputMessages: (s.inputMessages || []).map((m) => ({ role: m.role, content: m.content })),
+    llmMessages: (s.messages || []).filter((m) => m.role === 'assistant').map((m) => ({
+      role: m.role,
+      content: m.content,
+      reasoning: m.reasoning ?? null,
+      tool_calls: m.tool_calls ?? null,
+      raw: m.raw ?? null
+    })),
+    toolResults: (s.messages || []).filter((m) => m.toolCall).map((m) => ({
+      toolCall: m.toolCall
+    })),
+    sent: s.sent || [],
+    usage: s.usage || null,
+    status: s.status,
+    error: s.error ?? null
+  };
+}
+
 function renderSessionDetail(s) {
   const detail = $('#session-detail');
   if (!detail) return;
   // 内容没变（轮询/SSE 重复推送）→ 完全不动 DOM，保住滚动位置和展开状态
   // json 模式切换也要触发重渲染
-  const fp = `${s.id}|${s.status}|${s.rounds || 0}|${(s.messages || []).length}|${(s.sent || []).length}|${s.error ? 1 : 0}|${s.activity || ''}|${state.sessionJsonMode === s.id ? 'json' : 'ui'}`;
+  // 2026-11-19 修（第二轮 P3）：指纹补上 usage/webSearchCount —— 原来同一轮里
+  // activity 文案不变而 token 数变化时指纹不变 → 不重绘，token 计数停在旧值。
+  // 2026-11-27 修（P2）：同族遗漏——systemPrompt/userPrompt/triggerSummary 参与渲染却
+  //   没进指纹。大会话 HTTP 详情回包慢于 SSE：SSE 先用空串渲染并锁死 fp，随后完整
+  //   详情回来时其它字段一致 → 提前 return，两栏永久消失（需切走再切回才恢复）。
+  //   只取「有无 + 长度」而非全文，避免几万字符的 prompt 撑大指纹字符串。
+  const fp = `${s.id}|${s.status}|${s.rounds || 0}|${(s.messages || []).length}|${(s.sent || []).length}|${s.error ? 1 : 0}|${s.activity || ''}|${s.usage?.totalTokens ?? 0}|${s.webSearchCount ?? 0}|${state.sessionJsonMode === s.id ? 'json' : 'ui'}|${s.systemPrompt ? s.systemPrompt.length : 0}|${s.userPrompt ? s.userPrompt.length : 0}|${s.triggerSummary ? s.triggerSummary.length : 0}`;
   if (lastDetailFp === fp) return;
   const firstRender = lastDetailFp === null;
   lastDetailFp = fp;
@@ -916,6 +1121,7 @@ function renderSessionDetail(s) {
   const usage = s.usage || {};
   // 这一轮会话的缓存命中率（显示在总 token 后面 —— 用户要求）
   const cacheRate = fmtCacheRate(usage);
+  const jsonMode = state.sessionJsonMode === s.id;
 
   const html = [];
   const canDelete = s.status !== 'running';   // 运行中的会话不能删（usage 还在累加）
@@ -923,7 +1129,7 @@ function renderSessionDetail(s) {
   // 「JSON 模式 / 删除」排成一行（用户画红框指定的位置）。样式、文案、class、
   // data-id、title 全部沿用原样 —— 只改位置，不动观感。显示条件也逐字不变：
   //   重试 = error 且没发出过消息；中止 = running / waiting。
-  const detailRetryHtml = s.status === 'error' && !(s.sent && s.sent.length)
+  const detailRetryHtml = s.status === 'error' && !((s.sentCount || 0) || (Array.isArray(s.sent) && s.sent.length))
     ? `<button class="btn btn-small session-retry-btn" data-id="${esc(s.id)}" title="把这条会话的触发消息翻回未读并重新处理">重试</button>`
     : '';
   const detailAbortHtml = (s.status === 'running' || s.status === 'waiting')
@@ -932,7 +1138,8 @@ function renderSessionDetail(s) {
   html.push(`
     <div class="detail-header">
       <h2>${esc(chatName)} ${replyFreqChip(s.chatKey)} ${statusBadge}
-        <button class="btn btn-small" id="json-mode-btn" style="margin-left:10px">JSON 模式</button>
+        <button class="btn btn-small" id="json-mode-btn" style="margin-left:10px">${jsonMode ? '退出 JSON' : 'JSON 模式'}</button>
+        ${jsonMode ? '<button class="btn btn-small" id="json-copy-btn" style="margin-left:6px" title="把当前 JSON 内容复制到剪贴板">复制 JSON</button>' : ''}
         ${canDelete ? `<button class="btn btn-small btn-danger" id="session-delete-btn" style="margin-left:6px" title="删除这条会话记录">删除</button>` : ''}
         ${detailRetryHtml ? `<span style="margin-left:6px">${detailRetryHtml}</span>` : ''}
         ${detailAbortHtml ? `<span style="margin-left:6px">${detailAbortHtml}</span>` : ''}
@@ -949,30 +1156,9 @@ function renderSessionDetail(s) {
       </div>
     </div>`);
 
-  const jsonMode = state.sessionJsonMode === s.id;
   if (jsonMode) {
     // JSON 模式：原模原样展示输入给模型的内容 + 模型返回的原始内容
-    const raw = {
-      sessionId: s.id,
-      chatKey: s.chatKey,
-      model: s.model || '',
-      systemPrompt: s.systemPrompt || '',
-      userPrompt: s.userPrompt || '',
-      inputMessages: (s.inputMessages || []).map((m) => ({ role: m.role, content: m.content })),
-      llmMessages: (s.messages || []).filter((m) => m.role === 'assistant').map((m) => ({
-        role: m.role,
-        content: m.content,
-        tool_calls: m.tool_calls ?? null,
-        raw: m.raw ?? null
-      })),
-      toolResults: (s.messages || []).filter((m) => m.toolCall).map((m) => ({
-        toolCall: m.toolCall
-      })),
-      sent: s.sent || [],
-      usage: s.usage || null,
-      status: s.status,
-      error: s.error ?? null
-    };
+    const raw = sessionRawJson(s);
     html.push(`
       <details class="collapsible" open data-key="json">
         <summary>JSON 模式（模型输入/输出的原始内容）</summary>
@@ -997,7 +1183,9 @@ function renderSessionDetail(s) {
 
   html.push('<div class="msg-flow">');
   if (!jsonMode) {
+    let flowIdx = 0;
     for (const item of s.messages || []) {
+      const idx = flowIdx++;
       if (item.toolCall) {
         html.push(`
           <div class="tool-card-flow ${item.toolCall.isError ? 'tool-error' : ''}">
@@ -1013,11 +1201,21 @@ function renderSessionDetail(s) {
           </div>`);
       } else if (item.role === 'assistant') {
         const text = typeof item.content === 'string' ? item.content : '';
-        if (item.tool_calls && item.tool_calls.length && !text.trim()) continue; // 纯工具调用轮，卡片已展示
+        const reasoning = typeof item.reasoning === 'string' ? item.reasoning : '';
+        // 纯工具调用轮且没有思考原文：仍由后面的工具卡片展示；有思考就保留气泡。
+        if (!reasoning && item.tool_calls && item.tool_calls.length && !text.trim()) continue;
+        const reasoningHtml = reasoning
+          ? `<details class="collapsible rsn-block" data-key="rsn-${idx}">
+               <summary>推理过程（${reasoning.length} 字）</summary>
+               <div class="coll-body">${esc(reasoning)}</div>
+             </details>`
+          : '';
+        const draftHtml = (text.trim() || !reasoning)
+          ? `<div class="asr-label">模型草稿（不发送）</div>${esc(text || '（无文本输出，仅调用工具）')}`
+          : '';
         html.push(`
           <div class="bubble bubble-assistant">
-            <div class="asr-label">思考（不发送）</div>
-            ${esc(text || '（无文本输出，仅调用工具）')}
+            ${reasoningHtml}${draftHtml}
           </div>`);
       }
     }
@@ -1059,6 +1257,14 @@ function renderSessionDetail(s) {
     lastDetailFp = null;   // 强制重渲染
     renderSessionDetail(s);
   });
+  const copyJsonBtn = $('#json-copy-btn');
+  if (copyJsonBtn) copyJsonBtn.addEventListener('click', async () => {
+    const ok = await copyTextToClipboard(JSON.stringify(sessionRawJson(s), null, 2));
+    if (!ok) { qaAlert('复制失败：剪贴板不可用，请手动选中 JSON 内容复制。'); return; }
+    const old = copyJsonBtn.textContent;
+    copyJsonBtn.textContent = '已复制';
+    setTimeout(() => { if (copyJsonBtn.isConnected) copyJsonBtn.textContent = old; }, 1600);
+  });
   // 2026-11-16：详情头里的「重试 / 中止」按钮事件。直接绑在节点上（不靠容器委托），
   // 因为全屏会话页会把 detail-header 搬进卡片卡体，容器委托够不到；绑节点则跟着走。
   // 处理器复用 getSessionListHandlers()，与会话列表里那套按钮完全同一套逻辑。
@@ -1078,10 +1284,31 @@ function renderSessionDetail(s) {
       message: `确定删除这条会话记录？\n\n触发：${s.triggerSummary || '-'}\n时间：${fmtClock(s.startedAt)}\n\n删除后不可恢复（不影响用量统计的历史数据）。`
     })) return;
     try {
-      await api(`/api/sessions/${s.id}`, { method: 'DELETE' });
-      state.currentSessionId = null;
-      state.sessions = (state.sessions || []).filter((x) => x.id !== s.id);
-      $('#session-detail').innerHTML = '<div class="empty-hint">← 选择左侧会话查看完整过程</div>';
+      const deletingId = s.id;
+      // 2026-11-29 修（回归复查 P3）：与 loadSessionDetail 同口径补 encodeURIComponent
+      await api(`/api/sessions/${encodeURIComponent(deletingId)}`, { method: 'DELETE' });
+      // ⚠️ 2026-11-20 修（P1）：DELETE 在途期间用户可能已经点开另一条会话。
+      //    原实现无条件 `state.currentSessionId = null`，会把那次新选择覆盖掉
+      //    （高亮消失、右栏停止随 SSE 刷新），随后 loadSessions 还会因为
+      //    "没有选中"触发自动跟随，把选择挪到别的运行中会话上。
+      //    只在"当前选中的确实是被删这条"时才清空。
+      if (state.currentSessionId === deletingId) {
+        state.currentSessionId = null;
+        state.sessionDetail = null;
+        lastDetailFp = null;
+      }
+      state.sessions = (state.sessions || []).filter((x) => x.id !== deletingId);
+      // R208：全屏会话页里 #session-detail 装着 #cc-cards 骨架，直写 innerHTML
+      // 会冲掉整块骨架（右栏空白一帧 + 15 号二次重建闪烁）。先交给 15 号把提示
+      // 写进被删卡体；未接管时只在确实没有骨架的普通页回退直写。
+      const hinted = typeof window.__ccPlaceDetailHint === 'function' &&
+        window.__ccPlaceDetailHint('该会话已删除', s.id);
+      if (!hinted) {
+        const detailEl = $('#session-detail');
+        if (detailEl && !detailEl.querySelector('#cc-cards')) {
+          detailEl.innerHTML = '<div class="empty-hint">← 选择左侧会话查看完整过程</div>';
+        }
+      }
       renderSessionList();
       loadSessions({ quiet: true });
     } catch (e) {

@@ -24,6 +24,15 @@ function endSettingsGuard() {
 // 所有分区共用同一把锁、同一个防抖定时器、同一份失败计数。
 let saveTimer = null;
 let saving = false;
+// 在途保存期间又有改动要立刻落盘（flushSave）→ 记为"补存"，等当前 POST 结束
+// 马上再存一次。⚠️ 不能降级成 600ms 防抖：切分区/重建 DOM 后旧值已无处可读。
+let saveQueued = false;
+// 2026-11-25 修（P1）：数据重置成功后，前端 state.config 还是重置前的旧对象；
+//   若此时任何路径再触发保存，会把旧配置写回刚清空的 data 目录。重置成功即置位，
+//   本进程内彻底停止自动保存，直到用户重启。
+let resetInProgress = false;
+/** 是否还有"必须等它落地才能重建表单"的补存在排队（06 的切分区判断用）。 */
+function settingsSavePending() { return saving && saveQueued; }
 // 连续自动保存失败计数（2026-10-17 N4）：成功清零，失败递增。
 // 用于"每连续失败 3 次弹一次提示"的节流，避免后端挂掉时弹窗轰炸。
 let saveFailures = 0;
@@ -39,19 +48,15 @@ let qaUpdateWake = null;
 // 重渲染前清掉同表单的旧登记（表单 DOM 已换，旧 flush 引用的闭包失效）。
 let settingsFlushHandlers = [];
 
-/** 切走设置页前调用：把防抖窗口内还没落盘的改动立即保存。 */
+/** 切走设置页前调用：把防抖窗口内还没落盘的改动立即保存。
+ *  ⚠️ 这里只负责"发起"：flushSave 是同步的、不返回 Promise，真正的异步失败处理
+ *  在 doSave 里（页头红字「保存失败，正在重试…」+ 3 秒后自动重试 + 连续 3 次
+ *  弹一次提示）。此前这里另算了一个 failed 计数并 qaAlert —— 但 flushSave 永远
+ *  不会同步抛错，那个分支是死代码（2026-11-20 清理）。同步抛错（渲染层异常）
+ *  仍然兜住，避免一个表单的 bug 让其它表单的 flush 被跳过。 */
 function flushSettingsSaves() {
-  let failed = 0;
   for (const fn of settingsFlushHandlers) {
-    try { fn(); } catch (e) { failed++; console.error('离开设置页前保存失败:', e); }
-  }
-  // ⚠️（2026-10-17 N3）**不能只写 console**。用户在设置页改完就切走是常态，
-  //    而这一支正是"防抖窗口内还没落盘"的最后一次保存机会：它悄悄失败的话，
-  //    用户以为改动已生效，下次回到设置页看到的却是旧值 —— 只会觉得"设置自己变回去了"。
-  //    聚合后**只提示一次**（多个表单同时失败不该弹好几个框）；不 await，
-  //    因为切页流程不能被一个提示框卡住。
-  if (failed) {
-    qaAlert(`有 ${failed} 项设置没能保存（后端可能未响应）。请稍后回到设置页确认。`);
+    try { fn(); } catch (e) { console.error('离开设置页前保存失败:', e); }
   }
 }
 
@@ -97,7 +102,7 @@ function bindUiCustomEvents() {
   const readUi = () => ({
     accent: ($('#cfg-accent-hex')?.value || '').trim(),
     bgColor: ($('#cfg-bgcolor-hex')?.value || '').trim(),
-    frameAlpha: Number($('#cfg-framealpha')?.value ?? 100),
+    frameAlpha: Math.min(100, Math.max(0, Number($('#cfg-framealpha')?.value ?? 100))),
     bgImage: String(ui().bgImage || ''),
     bgFit: $('#cfg-bgfit')?.value || 'cover',
     bgDim: Number($('#cfg-bgdim')?.value ?? 0),
@@ -217,8 +222,19 @@ function bindUiCustomEvents() {
   });
 
   // ── 控制台令牌（P1，2026-11-16）──────────────────────────────────────
+  // 2026-11-18：默认打码，给一个「显示」开关（截图外发时不会把钥匙带出去）。
+  $('#cfg-console-token-show')?.addEventListener('click', () => {
+    const input = $('#cfg-console-token');
+    const btn = $('#cfg-console-token-show');
+    if (!input || !btn) return;
+    const masked = input.type === 'password';
+    input.type = masked ? 'text' : 'password';
+    btn.textContent = masked ? '隐藏' : '显示';
+  });
+
   $('#cfg-console-token-copy')?.addEventListener('click', async () => {
     const input = $('#cfg-console-token');
+    // 输入框是 password 只是"看起来打码"，value 仍是真实令牌
     const value = input?.value || '';
     if (!value) return;
     try {
@@ -227,14 +243,21 @@ function bindUiCustomEvents() {
         input.select();
         document.execCommand('copy');
       }
-      qaAlert('控制台令牌已复制到剪贴板。');
+      qaAlert('已复制到剪贴板。注意别发到群里或截图外发 —— 拿到它就能操作你的控制台。');
     } catch (e) {
-      qaAlert(`复制失败：${e?.message || e}\n可手动选中输入框里的令牌复制。`);
+      qaAlert(`复制失败：${e?.message || e}\n可以点「显示」后手动选中复制。`);
     }
   });
 
   $('#cfg-console-token-rotate')?.addEventListener('click', async () => {
     const btn = $('#cfg-console-token-rotate');
+    const ok = await qaConfirm({
+      title: '换一把新的钥匙？',
+      message: '换完之后旧令牌立刻失效。\n如果你有脚本 / 别的程序正在用旧令牌调接口，需要把它们改成新令牌。\n平时不需要点这个。',
+      confirmText: '换一把',
+      cancelText: '算了'
+    });
+    if (!ok) return;
     if (btn) { btn.disabled = true; btn.textContent = '生成中…'; }
     try {
       const r = await api('/api/console-token/regenerate', { method: 'POST' });
@@ -244,11 +267,14 @@ function bindUiCustomEvents() {
       if (input) input.value = token;
       state.config = state.config || {};
       state.config.server = { ...(state.config.server || {}), token };
-      qaAlert('控制台令牌已重新生成，旧令牌立即失效。\n新令牌已写入 <数据目录>/console-token，并显示在上方输入框。');
+      // 轮换后本标签页后续 fetch / SSE 都必须带新令牌；只改输入框和 state 不够
+      // （CONSOLE_AUTH_TOKEN 是 00-core 的模块级绑定，?token= 早已从地址栏抹掉）。
+      setConsoleAuthToken(token);
+      qaAlert('换好了，旧钥匙已经作废。\n新钥匙已写入 <数据目录>/console-token，并显示在上方（点「显示」可查看）。');
     } catch (e) {
-      qaAlert(`重新生成失败：${e?.message || e}`);
+      qaAlert(`换钥匙失败：${e?.message || e}`);
     } finally {
-      if (btn) { btn.disabled = false; btn.textContent = '重新生成'; }
+      if (btn) { btn.disabled = false; btn.textContent = '换一把'; }
     }
   });
 
@@ -509,6 +535,16 @@ function bindSettingsEvents(c) {
   // 撤销快照：进入本设置区块时拍一份配置；有改动后显示「撤销」按钮，
   // 点击 = 整份配置回滚到快照（设置是即时生效的，回滚与改动之间发生的一切不负责）。
   const sectionSnapshot = structuredClone(state.config || {});
+  // 2026-11-25 修（P1）：撤销快照里的 server.token 是"进入设置页时"的旧令牌。
+  //   用户在本页轮换令牌后再点撤销，整份 POST 会把旧令牌写回 —— 已作废的旧令牌
+  //   重新有效、新令牌失效（浏览器模式还会自锁 401）。凭据类字段一律不参与撤销。
+  try {
+    if (sectionSnapshot.server && typeof sectionSnapshot.server === 'object') {
+      delete sectionSnapshot.server.token;
+      delete sectionSnapshot.server.accessToken;
+      delete sectionSnapshot.server.httpAccessToken;
+    }
+  } catch { /* ignore */ }
   let undoBtn = null;
 
   function markDirty() {
@@ -523,6 +559,9 @@ function bindSettingsEvents(c) {
     undoBtn.textContent = '↩ 撤销本次设置';
     undoBtn.title = '把本区块的设置整体还原到你进入时的状态。\n注意：设置是即时生效的，改动到撤销之间机器人可能已按新设置运行过，这部分不回滚。';
     undoBtn.addEventListener('click', async () => {
+      // 2026-11-25 修（P1）：撤销走的是直接 POST，不经过 doSave/flushSave；
+      //   必须同样受 resetInProgress 限制，否则重置成功后点撤销会把旧快照写回。
+      if (resetInProgress) { qaAlert('数据已重置，请重启应用后再修改设置'); return; }
       // ⚠️（2026-10-10 r86 修 P2）撤销会丢弃本区块改动 → danger:true
       if (!await qaConfirm({
         danger: true,
@@ -549,19 +588,36 @@ function bindSettingsEvents(c) {
   }
 
   function scheduleSave(delay = 600) {
+    if (resetInProgress) return;
     if (saveTimer) clearTimeout(saveTimer);
     saveTimer = setTimeout(() => { saveTimer = null; doSave(); }, delay);
   }
 
   async function doSave() {
+    if (resetInProgress) return;
     if (saving) { scheduleSave(); return; }
     saving = true;
+    let failed = false;
     // 渲染守卫：从"开始收集表单"到"state.config 更新完成"期间不允许整页重渲染。
     // saveConfig 会先逐字段读 DOM、再 POST 并用响应覆盖 state.config ——
     // 中途任何重渲染（SSE 事件 / 轮询回调）都会吹掉用户正在输入的值。
     beginSettingsGuard();
     try {
-      await saveConfig({ quiet: true });
+      const data = await saveConfig({ quiet: true });
+      // ⚠️ 2026-11-22 修（P2）：saved:false = 后端只改内存、没写进磁盘
+      //   （磁盘满/被占用，或启动时读不到原配置）。旧代码照样闪「✓ 已保存」，
+      //   重启后设置全丢 —— 必须按失败处理并重试。
+      if (data && data.saved === false) {
+        failed = true;
+        saveFailures++;
+        console.warn('[settings] 配置未写入磁盘：', data.warning);
+        try { flashSaveState('改动未写入磁盘，正在重试…', 'err'); } catch { /* 反馈失败不影响重试 */ }
+        if (saveFailures % 3 === 0) {
+          qaAlert(`设置已生效但连续 ${saveFailures} 次没能写入磁盘。\n${data.warning || ''}\n重启应用后这些改动会丢失，请检查磁盘空间/权限或杀毒软件占用。`);
+        }
+        scheduleSave(3000);
+        return;
+      }
       saveFailures = 0;
       // 静默保存的唯一反馈：页头右侧一个会自己淡出的「已保存」。
       try {
@@ -573,6 +629,7 @@ function bindSettingsEvents(c) {
       // 刷新间隔可能刚被改过：重建状态轮询，让新间隔立刻生效
       startStatusPoller();
     } catch (e) {
+      failed = true;
       console.error('自动保存失败:', e);
       // ⚠️（2026-10-17 N4）自动保存失败**不能只写 console**。这正是
       //    "关掉的功能重启后又自己打开"的根源之一：UI 显示的是内存态，
@@ -589,7 +646,39 @@ function bindSettingsEvents(c) {
       scheduleSave(3000);
     } finally {
       saving = false;
+      // ⚠️ 顺序（2026-11-20 修 P0）：先把排队的补存发出去 —— saveConfig 在第一个
+      //    await 之前就同步读完了表单；随后 endSettingsGuard() 或切分区都可能
+      //    重建 DOM，必须在它们之前把旧分区的值抓走。
+      // 2026-11-25 修（P1）：本次 finally 是否发出了补存。发出后必须由补存自己的
+      // 结果决定是否兑现分区切换 —— 外层 Save A 的 failed=false 不代表补存成功。
+      let issuedFollowup = false;
+      if (saveQueued) {
+        saveQueued = false;
+        // 补存在同步阶段已经把最新值读走了；600ms 的防抖定时器是同一份改动，
+        // 不清掉就会再 POST 一次（两次落盘、两次「已保存」）。
+        if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+        issuedFollowup = true;
+        doSave();   // 补存自己的 finally 会按它的 failed 兑现/取消切换
+      }
       endSettingsGuard();
+      // ⚠️ 2026-11-20 复审（P1）：保存失败时不能兑现被推迟的分区切换 ——
+      //    否则 3 秒后的重试会按新分区读 DOM，旧分区的最后一下输入永久丢失，
+      //    重试成功还会把「保存失败」翻成「✓ 已保存」。等下一次保存成功再切。
+      // 2026-11-25 补：发了补存时这里也不能切（切了补存失败重试就读不到旧 DOM），
+      //    交给补存的 finally 按它自己的结果处理。
+      if (!failed && !issuedFollowup && typeof runDeferredSettingsSwitch === 'function') {
+        try { runDeferredSettingsSwitch(); } catch (e) { console.error('切分区失败:', e); }
+      } else if (failed && typeof cancelDeferredSwitchTimer === 'function') {
+        // 失败期间别让 2.5s 兜底强行切走（重试还在排队，切了就读不到旧 DOM）
+        // 同时丢弃“用户想切到哪个分区”的意图：重试成功后不能自己跳到那个早已
+        // 忘记的分区（用户会在几秒后看到设置页自己乱跳）。
+        try { cancelDeferredSwitchTimer(); } catch { /* 忽略 */ }
+        try { deferredSettingsSection = null; } catch { /* 忽略 */ }
+        // 2026-11-23 修（P2）：点击时已把侧栏高亮/指示条移到目标分区，但真正
+        //   的切换被取消了。不重绘侧栏的话高亮会停在“从未切过去”的分区，右栏
+        //   却仍是原分区 —— 用户以为已经切过去了。
+        try { if (typeof renderSettingsSidebar === 'function') renderSettingsSidebar(); } catch { /* 忽略 */ }
+      }
     }
   }
 
@@ -602,7 +691,19 @@ function bindSettingsEvents(c) {
   // 定时器回调里先清引用：doSave 里若正在保存会再次 scheduleSave()，
   // 旧引用不清掉会让"已取消的定时器"看起来还活着。
   function flushSave() {
+    if (resetInProgress) return;
+    // 有没有"还没发出去"的防抖改动 —— 只有它才需要在途保存结束后补存一次。
+    // 纯 change（勾选/下拉）会先 markDirty→scheduleSave 再 flush，所以也算。
+    const hadPending = !!saveTimer;
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    if (saving) {
+      // ⚠️ 2026-11-20 修（P0）：在途保存期间不允许把"立即落盘"降级成 600ms 防抖。
+      //    旧实现 scheduleSave() 之后调用方可能马上重建表单（切分区），等定时器
+      //    到点时读到的已经是新分区的 DOM —— 旧分区最后几下输入静默丢失。
+      //    现在记为补存：当前 POST 一结束就立刻再存一次（读的还是旧 DOM）。
+      if (hadPending) saveQueued = true;
+      return;
+    }
     doSave();
   }
 
@@ -684,32 +785,9 @@ function bindSettingsEvents(c) {
   // 原因：Skill 的启停要跑生命周期回调（activate/deactivate），
   // 如果只是改本地 state 等用户点保存，就会出现"界面显示已开、后端还没开"的中间态；
   // 而且用户随手关掉一个 Skill 后忘了保存，会以为已经生效 —— 正是要消灭的割裂。
-  // 2026-10-23：停用这段死代码 —— 选择器 `.skill-toggle` 与真实类名
-  // （`.skill-toggle-row` / `[data-skill-toggle]`）不符，从未命中过；skill 开关的
-  // 真实绑定在 06-settings-render.js:2906。保留代码仅作历史参考，不再参与运行。
-  [].forEach((cb) => {
-    cb.addEventListener('change', async () => {
-      const id = cb.dataset.skillId;
-      cb.disabled = true;
-      try {
-        const r = await api(`/api/skills/${encodeURIComponent(id)}`, {
-          method: 'POST',
-          body: JSON.stringify({ enabled: cb.checked })
-        });
-        // 用后端返回的状态覆盖本地，保证展示与判定一致
-        const idx = (state.skills || []).findIndex((s) => s.id === id);
-        if (idx >= 0 && r.skill) state.skills[idx] = r.skill;
-        if (r.config) state.config = r.config;
-        await loadSkillsStatus();
-        renderSettings();
-      } catch (err) {
-        cb.checked = !cb.checked;   // 失败回滚勾选状态
-        qaAlert(`切换技能失败：${err.message}`);
-      } finally {
-        cb.disabled = false;
-      }
-    });
-  });
+  // 2026-11-28 删（审查 P3）：整段死代码已移除 —— 选择器 `.skill-toggle` 与真实
+  // 类名（`.skill-toggle-row` / `[data-skill-toggle]`）不符，从未命中过（2026-10-23
+  // 停用、仅作历史参考）。真实绑定在 06-settings-render.js。
 
   // ── 工具分类块：按块绑定 + 局部刷新 ──────────────────────────────────
   // 分类总开关 / 折叠展开**只重建自己这一个 .tool-category 块**
@@ -718,7 +796,11 @@ function bindSettingsEvents(c) {
   // 白白重绑全页事件。块内渲染与整页渲染同源（buildToolCategoryHTML，
   // 见 06-settings-render.js）。
   function refreshToolCategory(cat) {
-    const el = document.querySelector(`.tool-category[data-category="${cat}"]`);
+    // 分类名由 third-party registerTool 提供，直接拼属性选择器会在含引号 /
+    // 反斜杠时抛 SyntaxError，让「工具开关」点下去毫无反应（R13 二刷 P2）。
+    const escCat = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+      ? CSS.escape(cat) : String(cat).replace(/["\\]/g, '\\$&');
+    const el = document.querySelector(`.tool-category[data-category="${escCat}"]`);
     // 找不到块（已切走设置页等）→ 兜底走整页渲染
     if (!el) { renderSettings(); return; }
     const tpl = document.createElement('template');
@@ -815,6 +897,7 @@ function bindSettingsEvents(c) {
   // DOM，所以 hint 必须在 renderSettings 之后写，否则被模板覆盖）。
   const setToolsHint = (text) => { const el = $('#tools-action-hint'); if (el) el.textContent = text; };
   $('#tools-enable-all')?.addEventListener('click', () => {
+    if (saving) { setToolsHint('保存进行中，等这次写完再操作'); return; }
     state.config.tools = state.config.tools || {};
     state.config.tools.enabled = true;
     state.config.tools.overrides = {};
@@ -824,6 +907,7 @@ function bindSettingsEvents(c) {
     try { flushSave(); } catch { /* 保存失败由 doSave 内部的重试与提示接管 */ }
   });
   $('#tools-disable-all')?.addEventListener('click', async () => {
+    if (saving) { setToolsHint('保存进行中，等这次写完再操作'); return; }
     // P2：一键禁用全部工具影响面最大 → danger 确认
     if (!await qaConfirm({
       danger: true,
@@ -842,6 +926,7 @@ function bindSettingsEvents(c) {
     if (typeof openSecurityModal === 'function') openSecurityModal();
   });
   $('#tools-reset')?.addEventListener('click', async () => {
+    if (saving) { setToolsHint('保存进行中，等这次写完再操作'); return; }
     // P2：恢复默认会覆盖用户自定义的开关 → danger 确认
     if (!await qaConfirm({
       danger: true,
@@ -1006,6 +1091,12 @@ function bindSettingsEvents(c) {
     try {
       await api('/api/config', { method: 'POST', body: JSON.stringify({ cacheWarm: { enabled } }) });
       e.target.checked = enabled;
+      // 与侧栏快捷开关是同一字段（两处联动）：只发请求不写 state 的话，
+      // 侧栏那颗开关要等下一次整页重渲染才跟手，中间一直显示旧状态。
+      state.config = state.config || {};
+      state.config.cacheWarm = { ...(state.config.cacheWarm || {}), enabled };
+      const twin = document.querySelector('input[data-quick="cacheWarm"]');
+      if (twin && twin !== document.activeElement) twin.checked = enabled;
     } catch (err) {
       // 保存失败要把勾选状态回滚 —— 否则界面显示"已开"而后端仍是关的
       e.target.checked = !enabled;
@@ -1086,35 +1177,105 @@ function bindSettingsEvents(c) {
     const btn = $(`#${btnId}`);
     const input = $(`#${inputId}`);
     if (btn && input) {
+      // 2026-11-25 审修：记录"用户主动清空密钥"（空串=删除意图）。原实现只在
+      // 「隐藏」分支保护空串，「显示」分支却无条件回填服务端旧 Key，删除意图被吞、
+      // 保存时旧 Key 又被写回。这里用 marker 标记清空，供「显示」分支判断。
+      input.addEventListener('input', () => {
+        if (!input.value) input.dataset.clearedByUser = '1';
+        else delete input.dataset.clearedByUser;
+      });
       btn.addEventListener('click', async () => {
         const show = input.type === 'password';
+        // ⚠️ 2026-11-20 复审（P1）：「隐藏」是纯本地操作（切 type + 盖掩码），
+        //    不该依赖后端。旧实现把它和「显示」一起包进 fetchRealKey，后端一挂
+        //    就直接 return —— 明文密钥留在屏幕上，点「隐藏」反而什么都没发生。
+        if (!show) {
+          // 用「显示」时缓存的明文判断"用户有没有改过"；空输入保持空（清空意图）
+          const current = input.value || '';
+          const real = input.dataset.revealedValue || '';
+          input.type = 'password';
+          if (real && current === real) input.value = '******';
+          else if (current === '******') input.value = '******';
+          btn.textContent = '显示';
+          return;
+        }
+        // 用户已经输入了新 Key：只切明文，不要拿服务端旧值覆盖。
+        // 旧实现无条件 input.value = real，新 Key 会被静默吞掉。
+        const typed = String(input.value || '');
+        if (typed && typed !== '******') {
+          input.type = 'text';
+          btn.textContent = '隐藏';
+          return;
+        }
+        // 2026-11-25 审修：用户主动清空过（空串=删除意图）——与「隐藏」分支保护
+        // 对齐，「显示」也不回填服务端旧 Key，否则保存会把旧 Key 写回、删除被吞。
+        if (input.dataset.clearedByUser === '1') {
+          input.type = 'text';
+          btn.textContent = '隐藏';
+          return;
+        }
         // 所有 Key 统一走 fetchRealKey：/api/config 里的密钥都是脱敏的，
         // 明文只能向后端专用端点取（服务端会校验请求来源）。
-        const real = await fetchRealKey(inputId);
-        if (show) {
-          // 切到明文：显示真实 Key（若之前是掩码/空占位）
-          input.type = 'text';
-          input.value = real;
-          btn.textContent = '隐藏';
-        } else {
-          // 切回密码态：如果框里是真实 Key（用户没改过），用掩码盖住。
-          // ⚠️ 空输入不再被强制回填掩码：曾经 current === '' 也变成 '******'，
-          //    用户"清空输入框想清除 Key"的意图被吞掉 —— 保存时空串
-          //    会被后端按"不修改"处理，导致已存 Key 永远无法清除。
-          //    现在空 = 保持空（保存即清除）；掩码只盖"真实 Key 原样"这一种。
-          const current = input.value || '';
-          input.type = 'password';
-          if (real && current === real) {
-            input.value = '******';
-          } else if (current === '******') {
-            input.value = '******';
-          } else {
-            // 空串（清空意图）或新输入的 Key：保持原值
-          }
-          btn.textContent = '显示';
+        // ⚠️ 2026-11-20 修（P1）：这一整段原先没有 try/catch —— 后端 401/500
+        //    或掉线时 await 直接抛，按钮毫无反应、控制台还留一条 Unhandled rejection，
+        //    用户只会觉得"点了没反应"。同款按钮在模型配置弹窗里有兜底，这里补齐。
+        let real = '';
+        try {
+          real = await fetchRealKey(inputId);
+        } catch (e) {
+          qaAlert(`读取密钥失败：${e?.message || e}`);
+          return;
         }
+        // 切到明文：显示真实 Key（若之前是掩码/空占位），并缓存明文供「隐藏」比较
+        input.type = 'text';
+        input.value = real;
+        if (real) input.dataset.revealedValue = String(real);
+        btn.textContent = '隐藏';
       });
     }
+  }
+
+  // 2026-11-25 修（P2）：OneBot 令牌留空 = 保持原值，界面却没有"真清除"入口，
+  //   已保存的令牌永远清不掉。这里加显式清除按钮，走后端已有的 clear* 标志。
+  for (const [btnId, flag, label] of [
+    ['cfg-obtoken-clear', 'clearAccessToken', 'WebSocket 令牌'],
+    ['cfg-obhttptoken-clear', 'clearHttpAccessToken', 'HTTP 令牌']
+  ]) {
+    const btn = $(`#${btnId}`);
+    if (!btn) continue;
+    btn.addEventListener('click', async () => {
+      if (!await qaConfirm({
+        danger: true,
+        confirmText: '清除令牌',
+        message: `确定清除已保存的${label}？\n\n清除后会立即按"无令牌"重新连接协议端。`
+      })) return;
+      btn.disabled = true;
+      try {
+        const r = await api('/api/protocol/apply', { method: 'POST', body: JSON.stringify({ [flag]: true }) });
+        if (r?.ok === false) throw new Error(r.error || '后端拒绝清除');
+        const input = $(`#${btnId.replace('-clear', '')}`);
+        if (input) { input.value = ''; input.dataset.clearedByUser = '1'; }
+        // 2026-11-25 修（P2）：同步 state.config，否则切分区重渲染时按旧的
+        //   hasAccessToken 又画回 ******，用户会误以为没清掉。
+        try {
+          if (state.config && state.config.protocol) {
+            if (flag === 'clearAccessToken') {
+              delete state.config.protocol.accessToken;
+              state.config.protocol.hasAccessToken = false;
+            } else {
+              delete state.config.protocol.httpAccessToken;
+              state.config.protocol.hasHttpAccessToken = false;
+            }
+          }
+        } catch { /* ignore */ }
+        if (r?.error) qaAlert(`${label}已清除，但重连失败：${r.error}\n请到「工具 → 连接」页点「保存并重连」。`);
+        else qaAlert(`${label}已清除。`);
+      } catch (e) {
+        qaAlert(`清除令牌失败：${e?.message || e}`);
+      } finally {
+        btn.disabled = false;
+      }
+    });
   }
 
   // 输入框 id -> 搜索服务字段名（/api/config 里的搜索 Key 是脱敏的，
@@ -1400,9 +1561,9 @@ function bindSettingsEvents(c) {
         return;
       }
 
-      state.settingsSection = it.section;
-      renderSettingsSidebar();
-      renderSettings();
+      // 2026-11-18 修（P2）：走统一的切换函数，否则会被"自动保存在途"守卫挡下
+      // （左栏已高亮、右栏还是旧的，高亮重试预算用完就"搜了没反应"）。
+      switchSettingsSection(it.section);
       ssHighlight(it.target, 120);
     };
     ssInput.addEventListener('input', ssSearch);
@@ -1410,7 +1571,7 @@ function bindSettingsEvents(c) {
       if (ssPanel.hidden || !ssResults.length) return;
       if (e.key === 'ArrowDown') { e.preventDefault(); ssActive = (ssActive + 1) % ssResults.length; ssRenderPanel(); }
       else if (e.key === 'ArrowUp') { e.preventDefault(); ssActive = (ssActive - 1 + ssResults.length) % ssResults.length; ssRenderPanel(); }
-      else if (e.key === 'Enter') { e.preventDefault(); ssGoto(ssActive); }
+      else if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); ssGoto(ssActive); }
       else if (e.key === 'Escape') { ssPanel.hidden = true; }
     });
   }
@@ -1459,6 +1620,10 @@ function bindSettingsEvents(c) {
       const raw = ($('#mc-apikey')?.value || '').trim();
       const apiKey = (raw && raw !== '******') ? raw : '';
       const r = await api('/api/providers/test-chat', {
+        // 2026-11-20 修（P2）：模型端点挂起（中转站不通 / 代理写错）时，
+        // 不传 timeoutMs 的 fetch 永不 settle —— 按钮一直转圈且 disabled。
+        // 同端点另外两个入口（模型配置弹窗 / 首次连接向导）都带了 20 秒超时。
+        timeoutMs: 20000,
         method: 'POST',
         body: JSON.stringify({ baseUrl, apiKey, model })
       });
@@ -1494,15 +1659,17 @@ function bindSettingsEvents(c) {
         flushSettingsSaves();   // 换页前先把 600ms 防抖窗口内的改动落盘
         switchTab('connection');
       } else if (target === 'settings-api') {
-        // 切换到 API 设置区块
-        flushSettingsSaves();   // 同上：换区块前先把旧分区挂起的改动落盘
-        state.settingsSection = 'api';
-        renderSettingsSidebar();
-        renderSettings();
+        // 切换到 API 设置区块（走统一切换函数，避开"保存在途"守卫）
+        switchSettingsSection('api');
         // 高亮模型配置入口按钮（2026-09-18 改版后 Base URL 不再是页面输入框，
         // 引导用户进「模型配置」弹窗；旧 #cfg-baseurl 已不存在）
+        // 2026-11-19 修（第二轮 P3）：目标 id 兼容两种渲染形态 —— API 分区
+        // 在「模型未配置」时渲染的是 #open-model-manage-btn / #fg-start，
+        // 没有 #open-model-config-btn → 高亮静默跳过，表现为"点了没反应"。
+        // 都找不到时退回高亮分区容器，保证用户总有一条可见引导。
         setTimeout(() => {
-          const input = $('#open-model-config-btn');
+          const input = $('#open-model-config-btn') || $('#open-model-manage-btn')
+            || $('#fg-start') || $('#settings-api');
           if (input) {
             input.focus();
             input.style.boxShadow = '0 0 0 3px var(--accent)';
@@ -1510,11 +1677,8 @@ function bindSettingsEvents(c) {
           }
         }, 100);
       } else if (target === 'settings-allow') {
-        // 切换到白名单设置区块
-        flushSettingsSaves();   // 同上
-        state.settingsSection = 'allow';
-        renderSettingsSidebar();
-        renderSettings();
+        // 切换到白名单设置区块（走统一切换函数）
+        switchSettingsSection('allow');
         // 高亮白名单区域
         setTimeout(() => {
           const section = $('#settings-form');
@@ -1540,8 +1704,12 @@ function bindSettingsEvents(c) {
     const results = state.visionResults || {};
     const r = results[`${pid || ''}|||${model || ''}`];
     const vm = String(c?.api?.visionModel ?? '').trim();
-    // 识图模型与主模型共用同一 provider（后端 modelImageVerdict(provider, visionModel) 同源）
-    const rv = vm ? results[`${pid || ''}|||${vm}`] : null;
+    // 识图模型可能被用户特意挑在**另一个**提供商下；判定要按它自己的
+    // provider 查探测结果，不能永远拿主模型的 provider 套。
+    const vmProvider = (state.providers || []).find((p) =>
+      Array.isArray(p?.models) && p.models.includes(vm)
+    )?.id || pid;
+    const rv = vm ? results[`${vmProvider || ''}|||${vm}`] : null;
     if (r?.verdict === 'vision') {
       vhint.textContent = '✅ 当前模型支持图片输入';
     } else if (r?.verdict === 'no-vision' && vm && rv?.verdict === 'vision') {
@@ -1703,17 +1871,35 @@ function bindSettingsEvents(c) {
   const setCancelVisible = (on) => { const b = cancelBtnEl(); if (b) b.style.display = on ? '' : 'none'; };
   const updateHintBox = document.getElementById('update-hint');
   if (updateHintBox) {
-    updateHintBox.addEventListener('click', (event) => {
+    updateHintBox.addEventListener('click', async (event) => {
       const target = event.target;
       if (!target) return;
-      // P2：轮询期间的「取消更新」入口 —— 置取消标志、唤醒 sleep、不再发 quit
+      // 轮询期间的「取消更新」入口。必须真的调后端 cancel：
+      // 旧实现只置本地标志，流水线继续下载/写 pending/拉助手，用户以为取消，
+      // 之后正常退出应用时更新仍会执行。
       if (target.id === 'cancel-update-btn') {
+        if (target.disabled) return;
+        target.disabled = true;
+        target.textContent = '取消中…';
+        let r = null;
+        try {
+          r = await api('/api/update-apply/cancel', { method: 'POST', timeoutMs: 8000 });
+        } catch (e) {
+          r = { ok: false, error: String(e?.message || e) };
+        }
+        // 无论后端是否成功，都停止本轮自动退出/轮询：取消失败时更不能让
+        // ready 分支的 3 秒倒计时把应用退掉 —— 用户已经明确表达“不要现在更新”。
         qaUpdateCancel = true;
         if (qaUpdateWake) qaUpdateWake();
         setCancelVisible(false);
         showUpdateActions(true);
         setApplyDisabled(false);
-        setHint('更新已取消，应用未关闭。可重试或改用「去下载」手动安装。');
+        if (r && r.ok === false) {
+          setHint(`取消失败：${r.error || '更新助手已在等待退出'}。已停止本次自动退出；`
+            + '请不要退出应用（退出后助手仍可能继续更新），保持运行等助手超时或联系维护者。');
+        } else {
+          setHint('更新已取消，应用未关闭。可重试或改用「去下载」手动安装。');
+        }
         return;
       }
       if (target.id !== 'apply-update-btn') return;
@@ -2104,6 +2290,10 @@ function bindSettingsEvents(c) {
   const resetDataBtn = $('#reset-data-btn');
   if (resetDataBtn) resetDataBtn.addEventListener('click', async () => {
     const hint = $('#reset-data-hint');
+    // 2026-11-25 修（P1）：在途保存可能在重置清盘之后才落盘，把旧配置写回去；
+    //   先确保没有正在写的设置，再进入不可逆流程。
+    if (saving) { qaAlert('设置正在保存，等这次写完再重置'); return; }
+    if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     // ⚠️（2026-10-10 r86 修 P2）重置=删除全部用户数据 → danger:true + 危险色按钮文案
     if (!await qaConfirm({
       danger: true,
@@ -2122,7 +2312,12 @@ function bindSettingsEvents(c) {
     try {
       const r = await api('/api/reset-data', { method: 'POST', body: '{}' });
       if (r.ok) {
-        if (hint) hint.textContent = '✅ 已重置，请重启应用';
+        // 2026-11-25 修（P1）：重置成功立即停掉所有自动保存并丢弃旧配置快照，
+        //   否则用户不重启、随手改一个设置就会把旧 token/白名单/人设写回去。
+        resetInProgress = true;
+        saveQueued = false;
+        if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+        if (hint) hint.textContent = '✅ 已重置，请重启应用（重置后不会再写回旧配置）';
         setTimeout(() => {
           qaAlert('已重置为初始形态！\n\n请关闭应用并重新启动。');
         }, 500);

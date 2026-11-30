@@ -1,5 +1,12 @@
 // 〔启动引导 / OOBE〕—— M9 拆分第 19 段
 'use strict';
+// 2026-11-27：时钟回拨安全的窗口判据（等价于 src/elapsed.js 的 withinWindow）。
+// ⚠️ classic script 共享全局词法环境，顶层 const 同名会 SyntaxError（收敛复核 P1），
+//    故用 window 属性幂等定义，调用处一律写 window.__elapsedWithin(...)。
+if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function') {
+  window.__elapsedWithin = (at, ms, t) => { const d = (t === undefined ? Date.now() : t) - Number(at); return Number.isFinite(d) && d >= 0 && d < ms; };
+}
+
 
 /* ══════════════════════════════════════════════════════════════════════
    启动引导（OOBE，Out-Of-Box Experience）
@@ -54,7 +61,8 @@ function onboardingSteps() {
   // ⚠️（2026-10-24 修）这两行曾被合并 0.4.9 的补丁连带删掉，而第 5 步的
   //    done / status 仍在用它们 → 引导一渲染就 ReferenceError: repliedCount
   //    is not defined。补回来，别再去删。
-  const repliedCount = (state.sessions || []).filter((s) => Array.isArray(s.sent) && s.sent.length > 0).length;
+  const repliedCount = (state.sessions || []).filter((s) =>
+    (Number(s.sentCount) || 0) > 0 || (Array.isArray(s.sent) && s.sent.length > 0)).length;
   const preOk = urlOk && modelOk && obOk && allowOk;
   return [
     {
@@ -166,7 +174,7 @@ function startPendingWatch() {
     // 上限兜底（2026-11-16 审查修复）：用户点「去配置」后完全可能跑去忙别的、
     // 这一项始终没配好。旧实现只靠 markOnboardingSeen 撤除，定时器会整会话常驻；
     // 之后该项被别的入口顺手配好时，引导会在他做别的事时突然弹出来打断操作。
-    if (Date.now() - obPendingSince > OB_PENDING_MAX_MS) {
+    if (!window.__elapsedWithin(obPendingSince, OB_PENDING_MAX_MS)) {
       obPendingStep = null;
       stopPendingWatch();
       return;
@@ -260,12 +268,18 @@ function refreshOnboarding() {
 function onboardingJump(jump) {
   if (!jump) return;
   if (jump.tab === 'settings') {
-    state.settingsSection = jump.section || 'api';
     if (state.tab !== 'settings') {
       // switchTab 内部按 state.settingsSection 渲染，不必再手动重绘（避免入场动画重播）
+      state.settingsSection = jump.section || 'api';
       switchTab('settings');
+    } else if (typeof switchSettingsSection === 'function') {
+      // ⚠️ 2026-11-20 修（P2）：同页跳分区原来直接 renderSettings()，会被
+      //    "自动保存在途"守卫挡下（左栏高亮新分区、右栏还是旧的），
+      //    而且丢掉了 flushSettingsSaves —— 防抖窗口里的输入直接被回滚。
+      //    统一走 06 的 switchSettingsSection（先 flush、再 bypass 守卫）。
+      switchSettingsSection(jump.section || 'api');
     } else {
-      // 同页：直接重绘到目标分区
+      state.settingsSection = jump.section || 'api';
       renderSettingsSidebar();
       renderSettings();
     }
@@ -279,7 +293,18 @@ function onboardingJump(jump) {
  * 自动路径由 onboardingAutoLaunch 调用（仅启动时一次）。
  */
 function openOnboarding() {
-  if (obOverlay) { obLastSig = null; refreshOnboarding(); return; }
+  // 2026-11-24 修（P3）：已开着时也要消费 obHighlight。原先早退直接 return，
+  //   从「去配置」守候回来的高亮不闪，且 obHighlight 残留到下次主动打开时误闪一次。
+  if (obOverlay) {
+    obLastSig = null;
+    refreshOnboarding();
+    if (obHighlight) {
+      const el = obOverlay.querySelector(`.ob-step[data-step="${obHighlight}"]`);
+      if (el) { el.classList.add('just-done'); setTimeout(() => el.classList.remove('just-done'), 2400); }
+      obHighlight = null;
+    }
+    return;
+  }
   // 2026-11-16 审查修复：引导是全屏 aria-modal，但此前既不接管焦点、
   // 全局焦点陷阱（08-modals.js:183/205）又因引导在场整体让路 → 焦点管理真空。
   // 记录触发前焦点，关闭时归还；打开后把焦点移入对话框首个按钮。
@@ -327,6 +352,7 @@ function openOnboarding() {
   // Esc = 跳过；Tab/Shift+Tab 在对话框内首尾相接，不让焦点跑到背景主界面。
   obKeyHandler = (e) => {
     if (e.key === 'Escape') {
+      if (e.defaultPrevented) return;   // 页面里的自绘下拉已消费
       e.preventDefault();
       e.stopPropagation();
       markOnboardingSeen();

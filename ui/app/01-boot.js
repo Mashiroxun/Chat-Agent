@@ -284,7 +284,10 @@ $('#pause-btn')?.addEventListener('click', async () => {
   // 可能继续往群里发敏感内容。口径与 00-core.js 的 resumePause 保持一致。
   try {
     const r = await api('/api/pause', { method: 'POST', body: JSON.stringify({ paused: true }) });
-    if (r && r.ok === false) throw new Error(r.error || '服务端未确认');
+    // 2026-11-29（静默失败专项）：端点成功必回 {ok:true}。旧写法 `r.ok === false`
+    // 在服务端返回非 JSON（代理/WAF 的 HTML 页、空体 → api() 得到 {}）时不成立，
+    // 于是被判成成功 → 用户以为已暂停，机器人其实还在回话。改为严格判定。
+    if (r?.ok !== true) throw new Error(r?.error || '服务端未确认');
     refreshStatus();
   } catch (e) {
     try {

@@ -1,7 +1,7 @@
 {
   "id": "account-pool",
   "name": "账号池负载均衡",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "model",
   "description": "配多个 API 端点/Key，按实测延迟自动分配请求；快的多干活，被限流的临时冷却。",

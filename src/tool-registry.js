@@ -44,6 +44,9 @@ export function registerTool(def) {
   registry.set(def.id, Object.freeze({
     category: 'system',
     icon: '🔧',
+    // 第三方 registerTool({id,name,execute}) 是合法注册（description 可选）。
+    // 不给默认值的话 /api/tools 原样透传 undefined，UI 侧 .split() 直接崩整页。
+    description: '',
     defaultEnabled: true,
     requiresVision: false,
     requiresSearch: false,
@@ -303,8 +306,11 @@ let toolsetBatchSuppressed = 0;
 
 function toolsetBatchActive(now = Date.now()) {
   if (toolsetBatchDepth <= 0) return false;
-  if (now - toolsetBatchSince > TOOLSET_BATCH_MAX_MS) {
-    // 超时兜底：当作批次已废，放行后续变化（并在下次 begin 时重建时间戳）
+  // 2026-11-26 修（白板第七轮）：时钟回拨时 now - toolsetBatchSince 为负，
+  // 原来的 "> MAX_MS" 永不成立 → 批次永久不失效，工具集变更被无限吸收。
+  // 回拨与超时同样按"批次已废"处理，宁可多断一次缓存也不能卡死功能。
+  if (now < toolsetBatchSince || now - toolsetBatchSince > TOOLSET_BATCH_MAX_MS) {
+    // 超时/回拨兜底：当作批次已废，放行后续变化（并在下次 begin 时重建时间戳）
     toolsetBatchDepth = 0;
     toolsetBatchSince = 0;
     return false;
@@ -494,6 +500,21 @@ export function stabilizeToolset(desiredIds, { scope = 'global', now = Date.now(
     st.candidateSig = null;
     st.flips = 0;
     return { ids: desired, suppressed: false, transition: { from, to: sig, waitedMs: 0, flips: 0 } };
+  }
+
+  // 2026-11-26 修（白板第七轮）：NTP 校正/手动改表会让 now 小于 candidateSince，
+  // 于是 stableFor 为负、窗口永远达不到阈值，期望集被永久压在旧集合后面。
+  // 回拨时无法再信任计时，按"窗口失效"fail-open：立即跟随期望集。
+  // 只在确有候选时判断，避免 candidateSince=0 的正常首次调用被误伤。
+  if (st.candidateSig && now < st.candidateSince) {
+    const from = st.effectiveSig;
+    st.effectiveSig = sig;
+    st.effectiveIds = desired;
+    st.candidateSig = null;
+    st.candidateIds = null;
+    st.candidateSince = now;
+    st.flips = 0;
+    return { ids: desired, suppressed: false, transition: { from, to: sig, waitedMs: 0, flips: 0 }, clockReset: true };
   }
 
   const stableFor = now - st.candidateSince;

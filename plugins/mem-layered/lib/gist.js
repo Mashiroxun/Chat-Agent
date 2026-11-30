@@ -29,6 +29,7 @@
 // 一条墓碑只有几十字节（块文件是几 KB 起）。所以保留期可以设成 3 年、
 // 每会话留几百条，总占用仍然是几十 KB 量级 —— 用极小的体积换"我好像记得有这回事"。
 import fs from 'node:fs';
+import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 import path from 'node:path';
 import { num, readJson, writeJson, tokenize, dayKeyOf } from './util.js';
 
@@ -111,7 +112,7 @@ export class GistStore {
   save({ force = false } = {}) {
     if (!this.dirty) return false;
     const now = Date.now();
-    if (!force && now - (this.lastSaveAt || 0) < 30000) return false;
+    if (!force && withinWindow(this.lastSaveAt || 0, 30000, now)) return false;
     writeJson(this.file, this.doc);
     this.lastSaveAt = now;
     this.dirty = false;
@@ -222,10 +223,10 @@ export class GistStore {
   /** 按保留期清理：墓碑是"最后一点痕迹"，但也终归要没。 */
   sweep({ now = Date.now() } = {}) {
     const days = num(this.settings()?.gistRetainDays, 1095, 7, 36500);
-    const cutoff = now - days * 86400000;
+    // 2026-11-27：时钟回拨安全（原 cutoff 比较在回拨下多保留墓碑）
     let dropped = 0;
     for (const [k, list] of Object.entries(this.doc.chats)) {
-      const keep = list.filter((g) => Number(g.evictedAt) >= cutoff);
+      const keep = list.filter((g) => !expiredSince(Number(g.evictedAt) || 0, days * 86400000, now));
       dropped += list.length - keep.length;
       if (keep.length) this.doc.chats[k] = keep;
       else delete this.doc.chats[k];
@@ -261,7 +262,9 @@ export class GistStore {
         let hit = 0;
         // 关键词权重更高：那是写墓碑时特意留下的"索引"
         for (const kw of g.keywords || []) if (tokens.has(kw)) hit += 2;
-        for (const t of tokenize(`${g.gist || ''} ${g.gist || ''}`)) if (tokens.has(t)) hit += 1;
+        // 2026-11-23 修（P3）：原文把 gist 拼两遍想加权，但 tokenize 内部用
+        //   Set 去重，重复文本不会产生重复 token，加权完全无效。改成显式 +2。
+        for (const t of tokenize(g.gist || '')) if (tokens.has(t)) hit += 2;
         if (!hit) continue;
         out.push({ ...g, chatKey: k, matchHits: hit });
       }

@@ -166,3 +166,29 @@ test('attachReasoning：msg 优先，缺失时用 Skill 归一化的 fallback', 
   history.attachReasoning(entry3, { content: '' }, '');
   assert.equal('_reasoning' in entry3, false);
 });
+
+// 2026-11-25 复审：desiredThinking 必须识别插件的"关闭思考"信号，
+// 否则 Anthropic 输出 thinking:enabled、Google 输出 thinkingBudget，静默多烧 token。
+test('关闭思考信号：none / enable_thinking:false 不得翻成开启', async () => {
+  const { buildProtocolRequest } = await import('../src/api-protocols.js');
+  const mk = (body) => buildProtocolRequest('anthropic', {
+    baseUrl: 'https://api.anthropic.com/v1', apiKey: 'k', model: 'm', openaiBody: body
+  });
+  const offNone = mk({ reasoning_effort: 'none', thinking_budget: 4096 });
+  assert.equal(offNone.body.thinking, undefined, 'reasoning_effort:none 不应产生 thinking');
+  const offFlag = mk({ enable_thinking: false, thinking_budget: 4096 });
+  assert.equal(offFlag.body.thinking, undefined, 'enable_thinking:false 不应产生 thinking');
+  // 显式 enabled 仍然存在
+  const on = mk({ thinking: { type: 'enabled' }, thinking_budget: 4096 });
+  assert.equal(on.body.thinking?.type, 'enabled', '显式开启不受影响');
+});
+
+test('2026-11-25 复审：Responses API 的关闭思考信号必须显式写 reasoning:{effort:none}', async () => {
+  const { buildProtocolRequest } = await import('../src/api-protocols.js');
+  const mk = (body) => buildProtocolRequest('openai-responses', {
+    baseUrl: 'https://api.openai.com/v1', apiKey: 'k', model: 'gpt-5', openaiBody: body
+  });
+  assert.deepEqual(mk({ reasoning_effort: 'none' }).body.reasoning, { effort: 'none' });
+  assert.deepEqual(mk({ enable_thinking: false }).body.reasoning, { effort: 'none' });
+  assert.deepEqual(mk({ reasoning_effort: 'high' }).body.reasoning, { effort: 'high' });
+});

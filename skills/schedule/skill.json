@@ -1,7 +1,7 @@
 {
   "id": "schedule",
   "name": "日程表",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "utility",
   "description": "可自己添加日程（明天下午三点开会、每周一晨会、每月 5 号交房租），到点自动在群里提醒。时间用中文说得清，也认 ISO 时间。",

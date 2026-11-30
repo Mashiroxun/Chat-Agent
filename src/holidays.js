@@ -70,6 +70,7 @@ const LUNAR_HOLIDAYS = {
   '2027-04-05': { name: '清明节', greeting: '清明时节，注意出行' },
   '2027-06-09': { name: '端午节', greeting: '端午安康，吃粽子了吗' },
   '2027-08-08': { name: '七夕', greeting: '七夕快乐' },
+  '2027-08-16': { name: '中元节', greeting: '中元节' },   // 2026-11-27 补：2027 中元节漏配
   '2027-09-15': { name: '中秋节', greeting: '中秋快乐，人月两团圆' },
   '2027-10-08': { name: '重阳节', greeting: '重阳节快乐' },
   // 2028（猴年）
@@ -119,7 +120,10 @@ export function holidayOn(date = new Date()) {
  */
 export function upcomingHoliday(days = 7) {
   const now = new Date();
-  for (let i = 0; i <= Math.max(0, Number(days) || 7); i++) {
+  // 0 = 只查今天（tools.js 契约）；|| 会把 0 当 7 天，查到本不该报的节日。
+  const n = Number(days);
+  const window = Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 7;
+  for (let i = 0; i <= window; i++) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
     const h = holidayOn(d);
     if (h) return { ...h, date: keyOf(d), daysAway: i };

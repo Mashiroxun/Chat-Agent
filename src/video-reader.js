@@ -17,14 +17,21 @@ import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { DATA_DIR, getConfig } from './config.js';
-import { withinWindow } from './elapsed.js';
+import { withinWindow, expiredSinceFile } from './elapsed.js';
 import { safeFetchBinaryToFile } from './safe-fetch.js';
 import { resolveCachedMediaPath } from './media-path.js';
 import { skillManager } from './skills/manager.js';
 
 /** 允许的抽帧模式取值（配置写错时回退 auto）。 */
 export const VIDEO_MODES = ['auto', 'native', 'frames', 'off'];
+
+// 随包 ffmpeg（resources/app/runtime/）：与 gif-to-video.js / image-compress.js
+// 同一口径 —— 默认安装里 PATH 没有 ffmpeg，只查 PATH 会让原生视频永远不转码。
+const RUNTIME_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'runtime');
+const BUNDLED_FFPROBE = path.join(RUNTIME_DIR, process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+const BUNDLED_FFMPEG = path.join(RUNTIME_DIR, process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
 
 function videoCacheDir() {
   return path.join(DATA_DIR, 'video-cache');
@@ -137,20 +144,24 @@ let _ffmpegPath = null;
 let _ffChecked = false;
 let _ffCheckedAt = 0;
 const FF_RETRY_MS = 60000;
-async function ensureFf() {
+export async function ensureFf() {
   // 任一找到就长期缓存；都没找到（用户可能随后安装）60 秒后重探，免重启
   if (_ffChecked && (_ffprobePath || _ffmpegPath)) return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
   if (_ffChecked && withinWindow(_ffCheckedAt, FF_RETRY_MS)) return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
   _ffChecked = true;
   _ffCheckedAt = Date.now();
-  // 常见位置：PATH 里的 ffprobe/ffmpeg
-  for (const name of ['ffprobe', 'ffprobe.exe']) {
-    const r = await run(name, ['-version'], 5000);
-    if (r) { _ffprobePath = name; break; }
+  // 随包优先，再退回 PATH（多数用户机器 PATH 里没有 ffmpeg）
+  for (const name of [BUNDLED_FFPROBE, 'ffprobe', 'ffprobe.exe']) {
+    if (name !== BUNDLED_FFPROBE || fs.existsSync(name)) {
+      const r = await run(name, ['-version'], 5000);
+      if (r) { _ffprobePath = name; break; }
+    }
   }
-  for (const name of ['ffmpeg', 'ffmpeg.exe']) {
-    const r = await run(name, ['-version'], 5000);
-    if (r) { _ffmpegPath = name; break; }
+  for (const name of [BUNDLED_FFMPEG, 'ffmpeg', 'ffmpeg.exe']) {
+    if (name !== BUNDLED_FFMPEG || fs.existsSync(name)) {
+      const r = await run(name, ['-version'], 5000);
+      if (r) { _ffmpegPath = name; break; }
+    }
   }
   return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
 }
@@ -158,6 +169,8 @@ async function ensureFf() {
 export class VideoReader {
   constructor(onebot) {
     this.onebot = onebot;
+    // 同一 URL 的并发 probe 共用一个下载 Promise（见 #download）。
+    this._downloads = new Map();
   }
 
   /** 抽帧能力是否可用（Skill 生效 + ffmpeg 存在）。 */
@@ -391,7 +404,7 @@ export class VideoReader {
    */
   #pruneVideoCache() {
     const now = Date.now();
-    if (now - (this._lastCachePruneAt || 0) < 10 * 60 * 1000) return;
+    if (withinWindow(this._lastCachePruneAt || 0, 10 * 60 * 1000, now)) return;
     this._lastCachePruneAt = now;
     const dir = videoCacheDir();
     const TTL_MS = 24 * 3600 * 1000;
@@ -399,23 +412,63 @@ export class VideoReader {
     try {
       const entries = [];
       for (const name of fs.readdirSync(dir)) {
-        // 只清理本模块命名的副本（v_<16位哈希>.mp4），别碰用户可能放在别处的文件
-        if (!/^v_[0-9a-f]{16}\.mp4$/.test(name)) continue;
+        // 只清理本模块命名的副本，别碰用户可能放在别处的文件。
+        // ⚠️ 2026-11-18 修：原来的正则只认 `v_<16位哈希>.mp4`，把下载中断留下的
+        //   `v_<hash>.mp4.<pid>.<base36>.part` 排除在外 —— 它们既不被 TTL 清、
+        //   也不计入 2GB 总量闸，实测残留了 16.7MB 从 10-27 挂到现在。
+        const isVideo = /^v_[0-9a-f]{16}\.mp4$/.test(name);
+        const isPart = /^v_[0-9a-f]{16}\.mp4\..+\.part$/.test(name);
+        if (!isVideo && !isPart) continue;
         try {
           const st = fs.statSync(path.join(dir, name));
-          entries.push({ fp: path.join(dir, name), size: st.size, mtime: st.mtimeMs });
+          entries.push({ fp: path.join(dir, name), size: st.size, mtime: st.mtimeMs, isPart });
         } catch { /* 读盘间隙文件没了，跳过 */ }
       }
-      let total = entries.reduce((n, e) => n + e.size, 0);
+      // 2026-11-19 修（第十二轮 P3）：原 total 把所有 entries（含 .part）累加，与
+      //   428 行注释「.part 不计入总量预算」矛盾——一个较大未过期的 .part 会提前触发
+      //   总量闸、误删有效 mp4。改为只累加正式视频；.part 的 TTL 删除也不再减 total。
+      let total = entries.reduce((n, e) => n + (e.isPart ? 0 : e.size), 0);
       entries.sort((a, b) => a.mtime - b.mtime);   // 最旧优先淘汰
       for (const e of entries) {
-        if (withinWindow(e.mtime, TTL_MS, now) && total <= MAX_TOTAL_BYTES) break;
+        // 半截文件（.part）只要超过 TTL 就删，不计入总量预算的判断
+        if (e.isPart) {
+          if (expiredSinceFile(e.mtime, TTL_MS, now)) {
+            try { fs.unlinkSync(e.fp); } catch { /* ignore */ }
+          }
+          continue;
+        }
+        // ⚠️ 用 expiredSinceFile 而不是 withinWindow：Windows 上 mtime 常比 Date.now()
+        //    超前几毫秒到几秒（elapsed.js:46-56 有实测），超前时 withinWindow 会判"过期"
+        //    而删掉刚下载好的文件。
+        if (!expiredSinceFile(e.mtime, TTL_MS, now) && total <= MAX_TOTAL_BYTES) break;
         try { fs.unlinkSync(e.fp); total -= e.size; } catch { /* ignore */ }
       }
     } catch { /* 清理失败不影响下载（目录不存在等） */ }
   }
 
-  async #download(url, timeoutMs = 30000) {
+  /**
+   * 同 URL 的并发 probe 只下载一次。
+   *
+   * 2026-11-27 修（P2）：旧实现让每个 probe 各自下载、各自 rename 到同一个
+   * `v_<hash>.mp4`。两路同时进入时会出现：① `.part` 名只有 pid+毫秒，
+   * 同一毫秒内会撞名、互相截断；② 先完成的一路 rename 后，后一路 rename
+   * 在 Windows 上可能失败，导致它明明下载成功却返回 null（视频退化成只读
+   * 元信息）。这里按 URL 合并 in-flight 请求，`#downloadOnce` 里再给 .part
+   * 加随机段并容忍 rename 竞争。
+   */
+  #download(url, timeoutMs = 30000) {
+    const urlKey = String(url);
+    const inflight = this._downloads.get(urlKey);
+    if (inflight) return inflight;
+    const p = this.#downloadOnce(urlKey, timeoutMs).finally(() => {
+      // 只清理自己这一条：若已有人接手新 Promise，不要误删。
+      if (this._downloads.get(urlKey) === p) this._downloads.delete(urlKey);
+    });
+    this._downloads.set(urlKey, p);
+    return p;
+  }
+
+  async #downloadOnce(url, timeoutMs = 30000) {
     try {
       // 走 safe-fetch：url 来自 OneBot 媒体段（发送方可影响），裸 fetch 会变成 SSRF 通道。
       // 流式落盘（safeFetchBinaryToFile）：整读 200MB 进内存再写盘，多视频并发
@@ -424,18 +477,30 @@ export class VideoReader {
       fs.mkdirSync(videoCacheDir(), { recursive: true });
       this.#pruneVideoCache();
       // 文件名按 URL 哈希：同一视频重复 probe 复用同一副本（r92 修无界增长），
-      // 先写 .part 再 rename —— 并发 probe 同一 URL 时不会互相写半截
-      // （safeFetchBinaryToFile 失败时自己删半截文件，这里兜底 rename 前的残留）。
+      // 先写 .part 再 rename。
       const key = crypto.createHash('sha1').update(String(url)).digest('hex').slice(0, 16);
       const dest = path.join(videoCacheDir(), `v_${key}.mp4`);
       if (fs.existsSync(dest) && fs.statSync(dest).size > 0) return dest;
-      const part = `${dest}.${process.pid}.${Date.now().toString(36)}.part`;
+      // pid+毫秒不够唯一：同一进程同一毫秒的两路下载会写同一个半截文件。
+      // 加随机段后互不干扰；.part 仍匹配 #pruneVideoCache 的清理正则。
+      const part = `${dest}.${process.pid}.${Date.now().toString(36)}.${crypto.randomBytes(4).toString('hex')}.part`;
       try {
         // 超限/截断语义与旧实现一致：safeFetchBinaryToFile 在累计字节到达 maxBytes
         // 时删掉半截文件并抛错（残缺的 mp4 没法抽帧，不能让 ffprobe 报误导性元信息），
         // 这里接住异常返回 null，让上层按"拿不到文件"降级。
         await safeFetchBinaryToFile(String(url), part, maxBytes, { timeoutMs });
-        fs.renameSync(part, dest);
+        try {
+          fs.renameSync(part, dest);
+        } catch (error) {
+          // 另一路（另一个实例/进程）可能已经先落地；目标有效就算成功。
+          try {
+            if (fs.existsSync(dest) && fs.statSync(dest).size > 0) {
+              try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch { /* ignore */ }
+              return dest;
+            }
+          } catch { /* 落到下面按原错误处理 */ }
+          throw error;
+        }
       } catch (error) {
         try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch { /* ignore */ }
         throw error;

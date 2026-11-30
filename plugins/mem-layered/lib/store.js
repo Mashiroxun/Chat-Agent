@@ -19,11 +19,26 @@
 //    这里索引侧剪掉"高频短词"，并给每个会话一个词表上限作为兜底。
 import fs from 'node:fs';
 import path from 'node:path';
-import { withinWindow } from '../../../src/elapsed.js';
+import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 import {
   safeName, ensureDir, readJson, writeJson, removeFile, clamp, num,
   tokenize, formatWhen
 } from './util.js';
+
+// 2026-11-25 复审：残缺索引的自愈重试间隔。超时后强制从块文件完整重建一次，
+// 兼顾"瞬时占用期间不写残缺索引"与"本会话内索引最终能落盘"。
+const INDEX_INCOMPLETE_RETRY_MS = 60 * 1000;
+
+/**
+ * 归一 chatKey：safeName 形式（`group_123456`）→ 规范形式（`group:123456`）。
+ * 2026-11-18：块目录/索引文件名走 safeName，而 state.chats 以原始键为键 ——
+ * 传入目录名形式的调用方会查不到（记忆权重归零）或新建一份并行 state。
+ */
+function normalizeChatKey(chatKey) {
+  const s = String(chatKey ?? '');
+  const m = /^(group|private)_(\d+)$/.exec(s);
+  return m ? `${m[1]}:${m[2]}` : s;
+}
 
 /**
  * 索引**落盘格式**版本。
@@ -156,12 +171,24 @@ export class LayeredStore {
     this.lastStateSaveAt = 0;
     /** @type {Map<string, {data: object, dirty: boolean, at: number}>} */
     this.cache = new Map();
+    /**
+     * 2026-11-25 审修（P3）：重建索引时若有块瞬时读不出来，这份索引是残缺的。
+     * 原先 incomplete 只是 index() 的局部变量 —— 之后任何标脏（markHit/indexBlock/
+     * pruneVocab）都会让 flushIndex 把残缺索引写盘，读不出的块 postings 永久丢失。
+     * 改为实例级按会话记录残缺时刻（Map<chatKey, ts>），期间禁止落盘。
+     * 2026-11-25 复审补：用 Set 时标志进程内永不清除（缓存已有 data，不会再重建），
+     * 本会话内新增记忆索引一直不落盘。改为带时间戳，超过 INDEX_INCOMPLETE_RETRY_MS
+     * 后在 flushIndex 里清缓存强制重建一次，给瞬时占用恢复后的自愈机会。
+     */
+    this.indexIncomplete = new Map();
   }
 
   // ── 状态（水位线 + 块元数据）────────────────────────────────────────────
 
   chatState(chatKey) {
-    const k = String(chatKey);
+    // 2026-11-18 修（P2）：把 safeName 形式（`group_123`）归一成规范键（`group:123`）。
+    // 原来传目录名形式的调用方会新建一份**并行 state**（水位归零），两套水位互相打。
+    const k = normalizeChatKey(chatKey);
     if (!this.state.chats[k]) {
       this.state.chats[k] = { lastIndexedId: 0, lastTs: 0, lastConsolidatedAt: 0, blocks: {} };
     }
@@ -178,7 +205,7 @@ export class LayeredStore {
    */
   saveState({ force = false } = {}) {
     const now = Date.now();
-    if (!force && now - (this.lastStateSaveAt || 0) < 30000) {
+    if (!force && withinWindow(this.lastStateSaveAt || 0, 30000, now)) {   // 2026-11-27：时钟回拨安全
       this.stateDirty = true;
       return false;
     }
@@ -224,9 +251,16 @@ export class LayeredStore {
   activeChatKeys(limit = 40) {
     const score = (k) => {
       const st = this.state.chats?.[k] || {};
-      return Math.max(Number(st.lastConsolidatedAt) || 0, Number(st.lastTs) || 0);
+      // 2026-11-25 修（P2）：不能用 lastConsolidatedAt —— consolidateAll 即使
+      //   unchanged 也会把每个会话刷成同一时刻，排序退化成遍历顺序，真正最近
+      //   活跃的会话会被挤出前 40。用消息时间；老数据没有 lastTs 时退回块 when。
+      const lastTs = Number(st.lastTs) || 0;
+      if (lastTs) return lastTs;
+      let newest = 0;
+      for (const b of Object.values(st.blocks || {})) newest = Math.max(newest, Number(b?.when) || 0);
+      return newest;
     };
-    return this.listChatKeys()
+    return [...new Set(this.listChatKeys())]
       .map((k) => ({ k, at: score(k) }))
       .sort((a, b) => b.at - a.at)
       .slice(0, Math.max(1, Number(limit) || 40))
@@ -278,7 +312,7 @@ export class LayeredStore {
    * 不需要用户手动触发重建。
    */
   index(chatKey) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
     const hit = this.cache.get(k);
     if (hit) return hit.data;
 
@@ -289,33 +323,100 @@ export class LayeredStore {
     //    没被碰到的会话继续用 v1，也完全正常（unpackIndex 原样返回）。
     const legacy = Boolean(onDisk && onDisk.postings && !Array.isArray(onDisk.ids));
     let data = unpackIndex(onDisk);
+    // 2026-11-25 修（P1）：索引文件"存在但落后于块文件"时旧实现不会重建 ——
+    //   巩固先 saveState 再 flushIndex，若在两者之间崩溃/写索引失败，水位已推进、
+    //   新块却不在索引里，会永久搜不到。这里做一次廉价一致性校验：块目录里的
+    //   id 与索引 data.blocks 不一致就整份重建。读目录失败（非 ENOENT）时跳过判断，
+    //   避免把瞬时占用当成"索引坏了"而清空。
+    if (data && data.postings && data.blocks) {
+      const dir = this.chatBlockDir(k);
+      let actual = null;
+      try {
+        actual = new Set(fs.readdirSync(dir)
+          .filter((f) => f.endsWith('.json'))
+          .map((f) => f.replace(/\.json$/, '')));
+      } catch (e) {
+        if (e?.code === 'ENOENT') actual = new Set();
+      }
+      if (actual) {
+        const indexed = new Set(Object.keys(data.blocks));
+        let stale = actual.size !== indexed.size;
+        if (!stale) {
+          for (const id of actual) { if (!indexed.has(id)) { stale = true; break; } }
+        }
+        if (stale) data = null;
+      }
+    }
+    const diskUnusable = Boolean(onDisk) && (!data || !data.postings);
+    let rebuilt = false;
+    let incomplete = false;
     if (!data || !data.postings) {
+      rebuilt = true;
       data = emptyIndex();
       const ids = this.listBlockIds(k);
       if (ids.length) {
         for (const id of ids) {
           const block = this.readBlock(k, id);
           if (block) this.#indexInto(data, block, k);
+          // 2026-11-18 修（P2）：目录里有块但读不出来（瞬时占用）→ 这份重建是**不完整**的，
+          // 绝不能当完整索引写盘（否则该块的索引项永久消失，只能手工删索引文件才恢复）。
+          else incomplete = true;
         }
       }
     }
     if (!data.blocks) data.blocks = {};
     if (!data.postings) data.postings = {};
-    this.cache.set(k, { data, dirty: legacy, at: Date.now() });
+    if (diskUnusable) {
+      // 坏索引改名留证：否则每次启动都要重扫一遍同样的坏文件
+      try { fs.renameSync(this.indexPath(k), `${this.indexPath(k)}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+    }
+    this.cache.set(k, { data, dirty: legacy || (rebuilt && !incomplete), at: Date.now() });
+    // 2026-11-25 审修（P3）：残缺状态必须跨调用持久。仅在"完整重建成功"时清除；
+    // 不完整则置位，此后所有 flushIndex 入口都会拒绝把这份索引写盘。
+    if (rebuilt && !incomplete) this.indexIncomplete.delete(k);
+    else if (incomplete) this.indexIncomplete.set(k, Date.now());
     return data;
   }
 
   /** 标脏 + 按节流落盘。maxAgeMs=0 表示立即写。 */
   flushIndex(chatKey, { force = false, maxAgeMs = 60000 } = {}) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
+    // 2026-11-25 审修（P3）：残缺重建的会话禁止落盘，直到一次完整重建成功清标志。
+    // 否则后续任意标脏操作都会把缺块的索引写盘，读不出的块 postings 永久丢失。
+    // 2026-11-25 复审补：超时后清缓存 + 清标志，强制下一次 index() 重新从块文件
+    // 完整重建 —— 给瞬时占用恢复后的自愈机会，避免本会话索引永久不落盘。
+    const incompleteAt = this.indexIncomplete.get(k);
+    if (incompleteAt !== undefined) {
+      if (withinWindow(incompleteAt, INDEX_INCOMPLETE_RETRY_MS)) return false;
+      this.cache.delete(k);
+      this.indexIncomplete.delete(k);
+    }
     const hit = this.cache.get(k);
     if (!hit || !hit.dirty) return false;
-    if (!force && Date.now() - (hit.at || 0) < Math.max(0, maxAgeMs)) return false;
+    if (!force && withinWindow(hit.at || 0, Math.max(0, maxAgeMs))) return false;
     // 内存里是 [块id, tf]，落盘走 v2 编码（块 id 收进 ids 表）——见 packIndex
-    writeJson(this.indexPath(k), packIndex(hit.data));
+    // 2026-11-25 修（P1）：写失败不能把 dirty 清掉 —— 否则索引永远停在旧版本，
+    //   而水位继续推进，新块永久不可检索。util.writeJson 失败是抛异常而不是返回
+    //   false，所以这里必须 try/catch 后保留 dirty。
+    try {
+      writeJson(this.indexPath(k), packIndex(hit.data));
+    } catch {
+      return false;
+    }
     hit.dirty = false;
     hit.at = Date.now();
     return true;
+  }
+
+  /** 该会话的索引是否还有未落盘的改动（写失败/被节流）。 */
+  isIndexDirty(chatKey) {
+    const hit = this.cache.get(normalizeChatKey(chatKey));
+    return Boolean(hit && hit.dirty);
+  }
+
+  /** 该会话的索引是否处于"残缺重建"状态（有块读不出来，禁止推进水位）。 */
+  isIndexIncomplete(chatKey) {
+    return this.indexIncomplete.has(normalizeChatKey(chatKey));
   }
 
   flushAll({ force = false } = {}) {
@@ -361,10 +462,10 @@ export class LayeredStore {
     //    两者不一致，调用方一旦传成 safeName 形式（离线重建脚本很容易这么干），
     //    这里就静默查不到 → score/hits/S/links 全部退回出厂值，
     //    **整库记忆被重置成"新记忆"而没有任何报错**。加一层 safeName 兜底。
-    const rawKey = chatKey ? String(chatKey) : '';
+    const rawKey = chatKey ? normalizeChatKey(chatKey) : '';
     const saved = rawKey
       ? (this.state.chats?.[rawKey]?.blocks?.[block.id]
-        || this.state.chats?.[safeName(rawKey)]?.blocks?.[block.id]
+        || this.state.chats?.[safeName(rawKey)]?.blocks?.[block.id]   // 兼容历史上按 safeName 存的键
         || null)
       : null;
     const scoreOf = Number(mem?.score) || Number(saved?.score) || 1;
@@ -440,12 +541,12 @@ export class LayeredStore {
     const data = this.index(chatKey);
     if (data.blocks[block.id]) this.unindexBlock(chatKey, block.id, { flush: false });
     this.#indexInto(data, block, chatKey);
-    this.cache.get(String(chatKey)).dirty = true;
+    this.cache.get(normalizeChatKey(chatKey)).dirty = true;
     return true;
   }
 
   unindexBlock(chatKey, blockId, { flush = true } = {}) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
     const data = this.index(k);
     const meta = data.blocks[blockId];
     if (meta) {
@@ -510,7 +611,7 @@ export class LayeredStore {
    *           而上限裁剪按 df×idf 保留（见下）。
    */
   pruneVocab(chatKey, { maxVocab = 100000, dfCutoffRatio = 0.7, minBlocksForCutoff = 2000 } = {}) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
     const data = this.index(k);
     const n = Math.max(1, data.n);
     let dropped = 0;
@@ -641,7 +742,7 @@ export class LayeredStore {
    *   passive = 只是被动看到（每轮自动注入塞进提示词）→ **一个字节都不改**
    */
   markHit(chatKey, blockId, opts = {}) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
     const data = this.index(k);
     const meta = data.blocks[blockId];
     if (!meta) return false;
@@ -681,7 +782,12 @@ export class LayeredStore {
     // ⚠️ 只有**主动检索**（full）才结缘：被动注入是"被看到"，不是"一起想到"，
     //    那条路径的纪律（见上面 passive 分支）在这里同样适用。
     if (opts.linkLearn !== false && Array.isArray(opts.withIds) && opts.withIds.length) {
-      this.#linkTogether(data, k, blockId, opts.withIds);
+      // 2026-11-25 修（P2）：设置里的「记录共激活（结缘）」开关此前从未被读取，
+      //   关掉后 links 仍持续累积。显式 opts.linkLearn 优先，否则读设置。
+      const learn = opts.linkLearn !== undefined
+        ? opts.linkLearn !== false
+        : this.settings()?.linkLearn !== false;
+      if (learn) this.#linkTogether(data, k, blockId, opts.withIds);
     }
     this.cache.get(k).dirty = true;
     // 同步进 state：索引文件万一丢了/坏了，重建时还能把"记忆强度"捡回来
@@ -739,7 +845,7 @@ export class LayeredStore {
    * @returns {string[]}
    */
   dueReviews(chatKey, { now = Date.now(), limit = 1 } = {}) {
-    const data = this.index(String(chatKey));
+    const data = this.index(normalizeChatKey(chatKey));
     const s = this.settings();
     const cooldownMs = num(s.replayCooldownDays, 3, 0.5, 30) * 86400000;
     const out = [];
@@ -770,12 +876,12 @@ export class LayeredStore {
     if (!(Number(forgetAfterDays) > 0)) return [];
     const floor = num(minScore, num(this.settings()?.minForgetScore, 0.25, 0.01, 3), 0.01, 3);
     const now = Date.now();
-    const cutoff = now - Number(forgetAfterDays) * 86400000;
+    // 2026-11-27：时钟回拨安全
     const data = this.index(chatKey);
     const doomed = [];
     for (const [id, meta] of Object.entries(data.blocks)) {
       const when = Number(meta.when) || 0;
-      if (when && when > cutoff) continue;
+      if (when && !expiredSince(when, Number(forgetAfterDays) * 86400000, now)) continue;
       if (this.effectiveScore(meta, now) > floor) continue;
       doomed.push(id);
     }
@@ -807,7 +913,7 @@ export class LayeredStore {
    * @returns {boolean} 是否真的摘掉了
    */
   dropDangling(chatKey, blockId) {
-    const k = String(chatKey);
+    const k = normalizeChatKey(chatKey);
     const data = this.index(k);
     if (!data.blocks[blockId]) return false;
     this.unindexBlock(k, blockId, { flush: false });
@@ -818,7 +924,7 @@ export class LayeredStore {
 
   /** 索引规模（记忆状态页 / memory.status 用）。 */
   stats(chatKey = null) {
-    const keys = chatKey ? [String(chatKey)] : this.listChatKeys();
+    const keys = chatKey ? [normalizeChatKey(chatKey)] : this.listChatKeys();
     let blocks = 0;
     let vocab = 0;
     let postings = 0;

@@ -39,7 +39,13 @@ export function dispatcherFor() {
   } catch {
     return undefined;
   }
-  if (!proxy) return undefined;
+  if (!proxy) {
+    // 代理被清空：释放旧连接池，不能让已关闭/过期的 dispatcher 留在缓存里。
+    try { cached?.close?.(); } catch { /* ignore */ }
+    cached = null;
+    cachedSrc = '';
+    return undefined;
+  }
   if (cached && cachedSrc === proxy) return cached;
 
   // scheme 校验：undici ProxyAgent 只支持 http(s) 代理隧道
@@ -48,11 +54,21 @@ export function dispatcherFor() {
       warnedScheme = proxy;
       logger.warn('proxy', `代理地址需以 http:// 开头（当前：${proxy}）。socks5 暂不支持，LLM 请求按直连发出`);
     }
+    // 2026-11-25 修（剩余 P3）：从有效代理切到无效 scheme 时，旧 ProxyAgent 的
+    //   keep-alive 连接池此前无人释放，长期停留在无效配置期间持续占句柄/内存。
+    //   与 :42-47「代理被清空」分支同口径：释放并清空缓存后再回落直连。
+    try { cached?.close?.(); } catch { /* ignore */ }
+    cached = null;
+    cachedSrc = '';
     return undefined;
   }
 
   try {
-    cached = new ProxyAgent(proxy);
+    // 先构造新 agent：失败时旧 agent 仍保持可用，不能先把旧池关掉却没替补。
+    const next = new ProxyAgent(proxy);
+    // 地址变了：新 agent 构造成功后才关掉旧 dispatcher 的 keep-alive 池。
+    try { cached?.close?.(); } catch { /* 关不掉也不影响新代理生效 */ }
+    cached = next;
     cachedSrc = proxy;
     logger.info('proxy', `LLM 请求将走代理 ${proxy}`);
     return cached;
@@ -61,12 +77,18 @@ export function dispatcherFor() {
       warnedInvalid = proxy;
       logger.warn('proxy', `代理地址无效（${proxy}）：${error?.message || error}，LLM 请求按直连发出`);
     }
+    // 2026-11-25 修（剩余 P3）：新 agent 构造失败时旧 agent 仍在（见 :61 注释），
+    //   但本次已回落直连，旧连接池就不该继续占着。同「代理被清空」口径一并释放。
+    try { cached?.close?.(); } catch { /* ignore */ }
+    cached = null;
+    cachedSrc = '';
     return undefined;
   }
 }
 
 /** 仅供测试：清空缓存状态。 */
 export function resetProxyCache() {
+  try { cached?.close?.(); } catch { /* ignore */ }
   cached = null;
   cachedSrc = '';
   warnedScheme = '';

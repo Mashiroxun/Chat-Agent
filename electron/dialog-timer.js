@@ -41,7 +41,10 @@ export function scheduleAutoClose(p, {
   timer = setTimer(() => finish(timeoutAction), autoCloseMs);
 
   // 用户点了按钮（确定或取消）→ 收场并清掉定时器
-  Promise.resolve(p).finally(() => finish(null));
+  // 2026-11-23 修（P2）：.finally() 返回的是派生 Promise，p 拒绝时它也拒绝且无人
+  // catch → 触发 unhandledRejection，写出与真实故障无关的 [fatal] 日志，污染崩溃
+  // 现场。调用方只在原始 p 上挂 catch，没人持有这个派生 Promise。改用 then 双回调。
+  Promise.resolve(p).then(() => finish(null), () => finish(null));
 
   return { cancel: () => finish(null) };
 }

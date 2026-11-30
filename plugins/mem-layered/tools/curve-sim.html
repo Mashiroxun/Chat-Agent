@@ -193,7 +193,11 @@
   </div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
+<!-- 第三方脚本走 CDN 时必须钉死完整性：本页没有打包 Chart.js，CDN 被篡改
+     等同于在本页执行任意脚本。integrity 为 4.4.1 的 sha384（2026-11-19 实测）。 -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"
+        integrity="sha384-dug+JxfBvklEQdJ4AYuBBAIScUz0bVN73xpy273gcAwHjb3qI0fXmuYNaNfdyYJG"
+        crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script>
 (function () {
   const dark = matchMedia('(prefers-color-scheme: dark)').matches;

@@ -212,6 +212,23 @@ function runStderr(cmd, args, timeoutMs = 10000) {
   });
 }
 
+// 2026-11-28 加（审查 P3）：runtime 只随包 ffmpeg.exe，ffprobe 基本必缺席 ——
+// 原来每次 probe 都先 spawn 一次裸 'ffprobe' 白付一次 ENOENT 再走 ffmpeg 兜底。
+// 探测结果缓存。2026-11-29 修（回归复查 P3）：原来一次置位进程内永不复位 ——
+// 超时/坏文件也会被记成"缺席"，此后即使 ffprobe 装上了也要重启才恢复。
+// 改成 60 秒 TTL（与 image-compress.js 缺失项重探口径一致）。
+let ffprobeMissingSince = 0;
+async function ffprobeJson(args, timeoutMs) {
+  if (ffprobeMissingSince && withinWindow(ffprobeMissingSince, 60000)) return '';
+  const txt = await runStdout('ffprobe', args, timeoutMs);
+  if (!txt) {
+    ffprobeMissingSince = Date.now();   // 空输出 = spawn 失败/超时 → 记住，别再白付
+    return '';
+  }
+  ffprobeMissingSince = 0;
+  return txt;
+}
+
 /**
  * 读时长（秒）：优先 ffprobe（结构化、最准），没有 ffprobe 就用 ffmpeg 自报的
  * `Duration:` 兜底。都没有 → 0，调用方回退保守 fps。
@@ -219,7 +236,7 @@ function runStderr(cmd, args, timeoutMs = 10000) {
  * @param {string|null} ffmpeg 已解析到的 ffmpeg（随包或 PATH）
  */
 async function probeDuration(file, ffmpeg = null) {
-  const txt = await runStdout('ffprobe', [
+  const txt = await ffprobeJson([
     '-v', 'quiet', '-print_format', 'json', '-show_format', file
   ], 10000);
   if (txt) {
@@ -239,7 +256,7 @@ async function probeDuration(file, ffmpeg = null) {
  * @returns {Promise<{width:number,height:number}|null>}
  */
 async function probeVideoSize(file, ffmpeg = null) {
-  const txt = await runStdout('ffprobe', [
+  const txt = await ffprobeJson([
     '-v', 'quiet', '-print_format', 'json', '-show_streams', file
   ], 10000);
   if (txt) {

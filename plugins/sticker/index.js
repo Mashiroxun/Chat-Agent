@@ -45,7 +45,9 @@ const DEFAULTS = {
   //    强制关闭轮换，此默认值仅保留以兼容旧配置文件，不再被读取。
   rotatePeriodMin: 0,
   collectEnabled: true,
-  maxCollectPerHour: 10
+  maxCollectPerHour: 10,
+  // 默认关：剪枝会永久删除本地备注/标签/使用次数，代价不对称（见 lib/stickers.js）。
+  pruneRemovedOnSync: false
 };
 
 let api = null;
@@ -53,6 +55,7 @@ let manager = null;
 let timer = null;
 // 面板素材补全的后台任务（见 activate 里的 hydrate 注释）
 let hydrateTimer = 0;
+let hydrating = false;   // hydrate 单飞标记
 /** 冷启动是否已经"等过一次"首次收藏同步（只等一次，之后一律用内存快照）。 */
 let coldSynced = false;
 /** 上次写查看器快照时"库长什么样"（见 snapshotSignature）。 */
@@ -328,7 +331,19 @@ function registerTools(a) {
         const sticker = await instance().find(String(args.stickerId ?? ''));
         if (!sticker) return err(`找不到表情 ${args.stickerId}`);
         if (!sticker.url) return err('该表情没有图片地址');
-        const r = await downloadImageAsDataUrl(sticker.url);
+        // 本机收藏的表情在库里的 url 是 `file:///…`，直接交给
+        // downloadImageAsDataUrl 会被 validateImageUrl 以"只允许 http(s)"拒绝；
+        // 先用 localStickerPath 做白名单校验（受控收藏目录 + 非空文件），
+        // 校验通过才允许按本地文件读取。远端直链仍走 safe-fetch。
+        const local = localStickerPath(sticker.url);
+        let r;
+        if (local) {
+          r = await downloadImageAsDataUrl(sticker.url, 30000, { localFile: local });
+        } else if (String(sticker.url).toLowerCase().startsWith('file:///')) {
+          return err(`表情 ${sticker.id} 的本地图片不可用（不在受控收藏目录内，或文件为空），已拒绝读取`);
+        } else {
+          r = await downloadImageAsDataUrl(sticker.url);
+        }
         const built = getImagePartsOrVideo(`表情 ${sticker.id}（备注：${sticker.desc || '无'}）：`, [r]);
         if (r.gifVideo) {
           built.content[0].text += `\n（这是 GIF 动图，已转成 ${r.gifVideo.frames} 帧、最长边 ${Math.max(r.gifVideo.width, r.gifVideo.height) || '≤480'}px 的视频输入，画面按视频发给模型）`;
@@ -390,11 +405,15 @@ function registerTools(a) {
     },
     async execute(ctx, args) {
       try {
-        const entry = ctx.store?.findByMid?.(ctx.chatKey, args.messageId);
+        // ⚠️ 2026-11-18 修（P1）：提示词让模型填"#数字"，而 findByMid 是全等比较 ——
+        //   带 # 必然 miss，这条主推功能对一半模型的调用习惯直接不可用。
+        //   同项目的其它工具（bili/douyin/图片工具）都已经剥过前缀。
+        const mid = String(args.messageId ?? '').trim().replace(/^#/, '');
+        const entry = ctx.store?.findByMid?.(ctx.chatKey, mid);
         if (!entry) return err(`在当前会话找不到消息 ${args.messageId}`.trim());
         const imageMedia = (entry.media || []).find((m) => m.kind === 'image' && (m.url || m.file));
         if (!imageMedia) return err('该消息没有可收藏的图片');
-        const saved = await instance().collect(args.messageId, {
+        const saved = await instance().collect(mid, {
           url: imageMedia.url || '',
           file: imageMedia.file || '',
           note: String(args.note ?? ''),
@@ -529,6 +548,10 @@ export function activate() {
     return;
   }
   coldSynced = false;   // 重新启用（或热重载）时允许再等一次首次同步
+  // 幂等：热重载失败恢复链会先 deactivate 再 activate，随后激活循环可能再次 activate
+  // 同一实例。不清旧 timer 就会累积多个 60s 定时器（旧的不再有引用、deactivate 也清不到），
+  // 每个都发网络请求 + 写快照。与下面的 hydrateTimer / deactivate 保持同一清理纪律。
+  if (timer) { clearInterval(timer); timer = null; }
   try {
     syncAndSnapshot(false).catch(() => {});
   } catch { /* ignore */ }
@@ -545,11 +568,16 @@ export function activate() {
   if (hydrateTimer) clearTimeout(hydrateTimer);
   hydrateTimer = setTimeout(() => {
     hydrateTimer = 0;
+    // 2026-11-18 修（P2）：加单飞标记 —— 重复 activate / 热重载后短时间内可能排多次，
+    // 同一实例上没必要重复跑同一批文件（真并发写已由临时名带 pid+随机兜住）。
+    if (hydrating) return;
+    hydrating = true;
     try {
       instance().hydrate()
         .then((n) => { if (n > 0) writeViewSnapshot({}, { force: true }); })
-        .catch(() => {});
-    } catch { /* ignore */ }
+        .catch(() => {})
+        .finally(() => { hydrating = false; });
+    } catch { hydrating = false; }
   }, 5000);
   hydrateTimer.unref?.();
   // api.panel 是宿主的界面助手（见 src/skills/panel.js）：插件不用手抄
@@ -747,11 +775,14 @@ export const hooks = {
       // 用 syncAndSnapshot 而不是裸 sync：刷新成功后顺手把查看器快照更新掉
       // （签名没变就自动跳过，所以"每轮 hook"不会变成"每轮写盘"）。
       const inflight = syncAndSnapshot(false).catch(() => {});
-      // 冷启动（内存里还没有任何表情）：把这一次同步等完，否则前几轮会"库是空的、
-      // 注入不出东西"。之后一律不 await —— hook 只有 5 秒预算，而 OneBot 调用可能更慢。
+      // 冷启动（内存里还没有任何表情）：等一次同步，但**最多 2.5 秒**。
+      // ⚠️ 2026-11-18 修（P2）：hook 预算是 5 秒，而 OneBot 调用默认 15 秒 ——
+      //   无上限 await 会让本轮超时，随后那次同步仍在跑并继续改 messages 数组，
+      //   落到下一轮快照区间里就会被判成"改写前缀"。
       if (!coldSynced && !(mgr.entries || []).length) {
         coldSynced = true;
-        try { await inflight; } catch { /* 等不到就用空快照，下一轮定时器已刷新 */ }
+        const cap = new Promise((resolve) => { const t = setTimeout(resolve, 2500); t.unref?.(); });
+        try { await Promise.race([inflight, cap]); } catch { /* 等不到就用空快照，下一轮定时器已刷新 */ }
       }
       const entries = mgr.entries || [];
       const text = buildStickerContext(entries, s.promptMaxStickers, {

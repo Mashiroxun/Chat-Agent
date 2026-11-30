@@ -1,4 +1,4 @@
-# QQ Agent（洛版 v0.4.9.5 · 桌面端）
+# QQ Agent（洛版 v0.4.9.6 · 桌面端）
 ![平台](https://img.shields.io/badge/platform-Windows%20%7C%20Electron-lightgrey)
 ![技术栈](https://img.shields.io/badge/stack-Node.js%20%7C%20原生前端-orange)
 ![测试](https://img.shields.io/badge/tests-702%20cases-brightgreen)
@@ -126,7 +126,10 @@ plugins/my-plugin/            skills/my-skill/
 ## 安装与使用
 
 **用发布包（推荐，Windows 免安装）**
-1. 解压发布包，双击 `QQ Agent.exe`。
+1. 解压发布包，双击 `QQ Agent.exe`（系统要求：Windows 10 1809+ / Windows 11；Electron 33 已不支持 Win7/8）。
+   **覆盖安装**：先托盘退出（任务管理器确认没有 `QQ Agent.exe`），再把新包解压到干净目录、
+   只把旧的 `data/` 拷过去；不要在程序运行时直接覆盖，也不要双击旧目录里的 `.lnk`（它指向旧路径）。
+   旧目录里若有 `resources/app.asar` 要先删掉 —— Electron 会优先加载它，新代码会被忽略。
 2. **装协议端**（必做，二选一）：
    - **SnowLuma**：独立第三方项目，自带 EULA —— 其许可**禁止**把它的原生组件并入第三方
      安装包、也禁止用脚本自动部署。所以本项目**不附带、不下载**它，
@@ -146,6 +149,14 @@ plugins/my-plugin/            skills/my-skill/
    完全隔离的客户端（首次会从已装 QQ 复制到 `runtime/qq-portable/`，约 1.6 GB），
    之后可让程序代为启动；也可以继续用它自己的启动器。
 
+> **双击 `QQ Agent.exe` 没反应？** 先按顺序排这四件：
+> 1. **必须先解压再运行**——直接在压缩包预览里双击 exe，`resources/` 不会被解出来，等于裸跑一个 Electron 壳。
+> 2. 确认是 **64 位 Windows 10 1809+ / Windows 11**（Win7/8、32 位系统不支持）。
+> 3. 看杀毒软件隔离区和 SmartScreen：安装包**未做代码签名**，可能被拦。首次运行点「更多信息 → 仍要运行」，或把安装目录加白。
+> 4. 旧版本还在托盘里：先右键退出旧版本，再启动新版本（新 exe 会被单实例拦下，不会另开窗口）。
+>
+> 还不行：先看 `data/boot.log` 有没有这次的启动记录。**没有**说明 exe 根本没被系统放起来（杀软/SmartScreen/32 位/Win7）；**有**就看同一目录 `data/logs/` 当日日志里的 `[启动链未捕获异常]`，把这两个文件发回来。
+
 > 换了协议端端口 / 加了令牌？在「工具 → 连接」页的「端点设置」里改，点「保存并重连」
 > 立刻生效，不用重启；设置页「连接 QQ」里也有同样的四个字段。
 
@@ -155,7 +166,7 @@ git clone https://github.com/Mashiroxun/Chat-Agent.git
 cd Chat-Agent
 npm install
 npx electron .      # 需要自备 Electron 运行时；日常使用请用发布包
-npm test            # 全量测试：702 个用例（node --test tests/*.test.mjs）
+npm test            # 全量测试：1004 个用例（node --test tests/*.test.mjs）
 npm run baseline    # 改了 plugins/ 或 skills/ 后重算内置指纹基线
 ```
 源码只声明了 `js-yaml` / `undici` / `ws` 三个运行时依赖，桌面壳（Electron）由发布包提供。
@@ -213,12 +224,12 @@ QQ 9.9.x 用的是腾讯自研的 **HummerSetup** 安装器，**不支持静默�
 
 **第 0 步：`git fetch --tags origin`。** `git fetch origin main` 的 tag auto-follow 只带"指向本次已下载提交"的 tag；上一版 tag 若在别的分支上就拉不到，本机算出的补丁基线会静默退回更早的版本，`manifest.base` 随之漂移。这种情况 `verify` 只会给一条 warn，真正避免要在拉 tag 这一层做。
 
-1. 同步改四处版本说明：`package.json` 与 `version.json` 的 `version`；`version.json` 的 `notes`（更新弹窗文案）；`ui/app/14-chrome.js` 的 `STAGE_CHANGELOG`（设置页"更新日志"）；`CHANGELOG.md` 的版本条目（开发日志，必须以 `## <版本>` 这样的标题行开头 —— 只在正文里提一句版本号不算，`verify` 会 warn）；
+1. 同步改四处版本说明：`package.json` 与 `version.json` 的 `version`；`version.json` 的 `notes`（发版说明——流水线用它生成 GitHub Release 的 notes）；`ui/app/14-chrome.js` 的 `STAGE_CHANGELOG`（设置页"更新日志"）；`CHANGELOG.md` 的版本条目（开发日志，必须以 `## <版本>` 这样的标题行开头 —— 只在正文里提一句版本号不算，`verify` 会 warn）；
 2. commit 并 **push `main`** —— 务必包含 `.github/workflows/release-patch.yml`、`scripts/verify-release-tag.mjs`、`scripts/make-patch.mjs`。这三个文件不进 `main`，推 tag 时流水线**不会触发**：GitHub 用被推 commit 里的 workflow 文件，而不是远端分支上的；
 3. 本地打 tag（先不推）：`git tag v<版本>`；
 4. 校验：`node scripts/release-preflight.mjs` 与 `node scripts/verify-release-tag.mjs --tag v<版本>` 都要全绿。**`release-preflight` 有前置条件**：清理安装根的两个 `.bak-*`、把 `data/` 移走（或用 `QQ_AGENT_DATA_DIR` 重定向到别处）—— 只要跑过本程序，安装根就必然有 `data/`，而它在 `ROOT_MUST_EXCLUDE` 里是 FATAL 级，不清理必然不绿；
-5. `git push origin v<版本>` 触发流水线：它出补丁 `patch-<版本>.zip`，并建一个 **draft** Release（draft 不进 `releases/latest`，客户端此时显示"已是最新"，不会出现"有更新但下载失败"）；
-6. 本机打全量包 `<版本>.zip`，先 `gh release upload v<版本> <版本>.zip`，再 `gh release edit v<版本> --draft=false` 发布。Release 此时是 **draft**，客户端看不到它（点"检查更新"只会显示"已是最新"）。必须先补全量包再发布，**顺序不能反**：客户端在有更新时只认 `releases/latest`，一旦 Release 已经发布但里面只有补丁、没有全量包，`manifest.base` 对不上的用户走不到"回退全量包"那条路（回退要求全量资产存在），拿到的是带内部术语（"补丁基线"）的硬错误，而不是自动下载全量包；
+5. `git push origin v<版本>` 触发流水线：它出补丁 `patch-<版本>.zip`，并建一个 **draft** Release（draft 不进 `releases/latest`；此时点「一键更新」会明确提示「新版本正在发布中」，不会下载半套资产）；
+6. 本机打全量包 `<版本>.zip`，先 `gh release upload v<版本> <版本>.zip`，再 `gh release edit v<版本> --draft=false` 发布。Release 此时是 **draft**，客户端检查更新走 `version.json`（会提示发现新版本），但一键更新读 `releases/latest` —— 所以在补齐全量包之前，点更新只会得到「新版本正在发布中，请稍后重试」，不会开始下载。必须先补全量包再发布，**顺序不能反**：客户端在有更新时只认 `releases/latest`，一旦 Release 已经发布但里面只有补丁、没有全量包，`manifest.base` 对不上的用户走不到"回退全量包"那条路（回退要求全量资产存在），拿到的是带内部术语（"补丁基线"）的硬错误，而不是自动下载全量包；
 7. 首次发版或本版改了 `package.json` 的依赖/入口字段时，流水线只建 draft、不产补丁（补丁带不了 `node_modules`），全量包就是唯一通道。
 8. **发版后验收**（这一步没有自动红灯：draft 未发布就等于用户永远收不到，而 Actions 可能全绿）：
 
@@ -242,7 +253,17 @@ QQ 9.9.x 用的是腾讯自研的 **HummerSetup** 安装器，**不支持静默�
 补丁只覆盖相邻版本（`manifest.base` 必须等于用户当前版本）；跨版本用户要走"自动回退全量包"，前提是该 Release 里**确实已上传**全量包 —— 没有全量包时回退不成立，用户拿到的是硬错误，所以第 6 步的顺序不能反；
 `package.json` 的 `dependencies` / `main` / `type` / `engines` 有变动时补丁不适用，只能发全量。
 
-### 打全量包：排除规则必须锚定顶层
+### 打全量包（推荐：`make-zip`）
+
+```bash
+node scripts/make-zip.mjs
+```
+
+它用**白名单**复制（不依赖排除通配），打包前先对暂存目录、打包后再对成品 zip 各跑一次
+`check-package`；任一失败就停止产出，不会生成一个"看起来正常"的坏包。默认输出
+`dist/QQAgent-<版本>-full.zip`。
+
+### 手工 tar：排除规则必须锚定顶层（仅作后备）
 
 `dist`、`data-*` 这类**裸目录名**在 bsdtar 里是「任意层级 basename 匹配」：
 `--exclude=dist` 会把 `node_modules/js-yaml/dist` 一起排掉，
@@ -250,17 +271,19 @@ QQ 9.9.x 用的是腾讯自研的 **HummerSetup** 安装器，**不支持静默�
 0.4.9.4 连续两次「装完双击没反应」都是这么来的，而当时的校验收全都过得去 ——
 因为包内文件数、关键文件、`package.json` 都在，缺的正是依赖自己的入口文件。
 
-所以顶层目录一律用 `^` 锚定，输出目录显式排除：
+所以顶层目录一律用 `^./ + 精确相对路径` 锚定（**只写 `^dist/` 不生效**，`^` 必须和 `./` 一起用）：
 
 ```bash
-"C:/Windows/System32/tar.exe" -a -c -f "G:/QQagent/dist/<版本>.zip" -C "G:/QQagent" \
-  --exclude=data --exclude=^data-*/ --exclude=data.* \
-  --exclude=backup --exclude=dev-sandbox --exclude=debug.log \
-  --exclude=*.lnk --exclude=*.log --exclude=.update-* \
-  --exclude=.git --exclude=.workbuddy \
-  --exclude=^docs/ --exclude=^resources/app/docs/ \
-  --exclude=plugin-data --exclude=*.bak-* --exclude=*.orig \
-  --exclude=^dist/ --exclude=^resources/app/dist/ .
+"C:/Windows/System32/tar.exe" -a -c -f "<安装根>/dist/<版本>.zip" -C "<安装根>" \
+  --exclude=^./data/ --exclude=^./backup/ --exclude=^./dev-sandbox/ \
+  --exclude=^./docs/ --exclude=^./plugin-data/ --exclude=^./dist/ \
+  --exclude=^./.git/ --exclude=^./.workbuddy/ \
+  --exclude=^./resources/app/data/ --exclude=^./resources/app/backup/ \
+  --exclude=^./resources/app/docs/ --exclude=^./resources/app/dist/ \
+  --exclude=^./resources/app/plugin-data/ --exclude=^./resources/app/.git/ \
+  --exclude=^./resources/app/.workbuddy/ --exclude=^./resources/app/tests/ \
+  --exclude='*.lnk' --exclude='*.log' --exclude='.update-*' \
+  --exclude='*.bak-*' --exclude='*.orig' .
 ```
 
 两个 `dist` 都要排：顶层 `dist/` 是打包输出目录，`resources/app/dist/` 是

@@ -24,6 +24,7 @@ process.env.QQ_AGENT_DATA_DIR = tmp;
 
 // ↓ 必须动态 import：DATA_DIR / USAGE_DAILY_FILE 在模块求值时就被定死了
 const usageStats = await import('../src/usage-stats.js');
+const { updateConfig } = await import('../src/config.js');
 const hook = usageStats.__testUsageDaily();
 const USAGE_DAILY_FILE = hook.USAGE_DAILY_FILE;
 
@@ -102,8 +103,9 @@ test('③ 改自定义单价后不点刷新，下一次统计内 priceSig 对齐
   const pA = readDaily()[DAY_LOCKED]?.priceSig;
   assert.ok(pA, '第一轮后快照应带价格指纹');
 
-  // "改价"：写入 config.json（priceSignature 取其 mtime:size）
-  fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ customPrice: { 'gpt-x': 0.5 } }), 'utf8');
+  // "改价"：写入真正的计价输入 api.modelPrices（2026-11-28 起 priceSignature
+  // 只认计价字段，不再拿整份 config.json 的 mtime 当指纹）
+  updateConfig({ api: { modelPrices: { __replace__: { 'gpt-x': { in: 0.5, out: 1 } } } } });
 
   // 第二轮：不点刷新、不开 force，仅再次统计
   await hook.buildUsageStatsWithSnapshots({ range: 'all' });
@@ -115,10 +117,10 @@ test('③ 改自定义单价后不点刷新，下一次统计内 priceSig 对齐
 test('④ buildUsageStats 变价后整体入口可正常工作（缓存重置不炸主流程）', async () => {
   // buildUsageStats 在价格指纹变化时调 resetUsageStatsCache()（B4 第 3 处改动）。
   // 这里做行为冒烟：连续两次统计（中间再改一次价）都应正常返回完整对象。
-  fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ customPrice: { 'gpt-y': 0.7 } }), 'utf8');
+  updateConfig({ api: { modelPrices: { __replace__: { 'gpt-y': { in: 0.7, out: 1 } } } } });
   const r1 = await usageStats.buildUsageStats({ range: '7', force: true });
   assert.ok(r1 && typeof r1 === 'object', '第一次统计应正常返回');
-  fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ customPrice: { 'gpt-y': 0.9, extra: 1 } }), 'utf8');
+  updateConfig({ api: { modelPrices: { __replace__: { 'gpt-y': { in: 0.9, out: 1 }, extra: { in: 2, out: 3 } } } } });
   const r2 = await usageStats.buildUsageStats({ range: '7', force: true });
   assert.ok(r2 && typeof r2 === 'object', '改价后第二次统计应正常返回（缓存重置路径无异常）');
 });

@@ -33,6 +33,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from './config.js';
+import { atomicWriteText } from './atomic-write.js';
 
 const LEDGER_DIR = path.join(DATA_DIR, 'usage-ledger');
 // 日键 YYYY-MM-DD（本地时区，与 usage-today.json / app.js 的 dayKeyOf 同口径）
@@ -121,6 +122,24 @@ export function ledgerRecordOf(s) {
   };
 }
 
+/**
+ * 删除其它日文件里同一会话 id 的旧行（跨天手动重试后的迁移）。
+ * 只在“先写新行”成功后调用；删除失败也不抛 —— 汇总侧还有全局按 id 去重兜底。
+ */
+function removeLedgerRowElsewhere(id, keepDay) {
+  const target = String(id || '');
+  if (!target) return;
+  for (const day of listUsageLedgerDays()) {
+    if (day === keepDay) continue;
+    const file = path.join(LEDGER_DIR, `${day}.ndjson`);
+    const rows = readUsageLedgerDay(day);
+    const next = rows.filter((r) => String(r?.id || '') !== target);
+    if (next.length === rows.length) continue;
+    if (next.length) atomicWriteText(file, next.map((r) => JSON.stringify(r)).join('\n') + '\n');
+    else { try { fs.rmSync(file, { force: true }); } catch { /* ignore */ } }
+  }
+}
+
 /** 追加失败是否已提示过（只提示一次，避免刷屏）。 */
 let appendLedgerWarned = false;
 
@@ -150,13 +169,56 @@ export function appendUsageLedger(s) {
     //    与同一次 #persist 里同步重写整个会话 JSON（含全部 messages）相比可以忽略。
     //    `|| []` 是双保险：readUsageLedgerDay 的契约就是"读不到给空数组"，
     //    写死在这里，避免它将来又退回 undefined 时把整条账本链路静默搞死。
-    for (const r of readUsageLedgerDay(rec.day) || []) {
-      if (r && String(r.id) === rec.id) return;      // 已入账 → 不重复写
+    const dayRows = readUsageLedgerDay(rec.day) || [];
+    const dupIdx = dayRows.findIndex((r) => r && String(r.id) === rec.id);
+    if (dupIdx >= 0) {
+      // ⚠️（2026-11-17 修 BUG-1）同一会话手动重试后总用量会增长（首次 error 结算
+      // 44000，重试成功变 55000）。账本是"该会话总用量"的权威兜底，必须更新为
+      // 更大的新值，否则停在旧值 → 会话文件被裁剪后账本少记，与 today 对不上。
+      // 仅在**新值确实更大**时重写该行（防止旧 finish 的迟到落盘把新值覆盖回去）；
+      // 若不更大则视为已入账，保持幂等（clearFinished 兜底可重复执行）。
+      const prev = dayRows[dupIdx];
+      // 2026-11-18 修（P2）：不能只比 totalTokens。重试后总量不变但调用次数 / 工具计数
+      // 变多时，这一行不会被更新 → calls 与调用明细长期少记（汇总侧按 id 只取一行）。
+      const w = (r) => ({
+        total: Number(r?.totalTokens) || 0,
+        calls: Number(r?.calls) || 0,
+        tools: r?.toolCounts && typeof r.toolCounts === 'object'
+          ? Object.values(r.toolCounts).reduce((n, v) => n + (Number(v) || 0), 0) : 0
+      });
+      const a = w(prev), b = w(rec);
+      if (b.total <= a.total && b.calls <= a.calls && b.tools <= a.tools) return;
+      dayRows[dupIdx] = rec;
+      const updFile = path.join(LEDGER_DIR, `${rec.day}.ndjson`);
+      fs.mkdirSync(LEDGER_DIR, { recursive: true });
+      atomicWriteText(updFile, dayRows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+      return;
     }
     fs.mkdirSync(LEDGER_DIR, { recursive: true });
     const file = path.join(LEDGER_DIR, `${rec.day}.ndjson`);
     const isNewDay = !fs.existsSync(file);
-    fs.appendFileSync(file, `${JSON.stringify(rec)}\n`, 'utf8');
+    // ⚠️ 2026-11-18 修（P2）：崩溃可能留下没有换行结尾的半行，下一次 append 会直接
+    // 拼在它后面 —— 那一行（含**新写的这条**）从此都解析不了，整行被跳过且无日志。
+    // 追加前先确认文件以 \n 结尾，不是就先补一个。
+    let prefix = '';
+    if (!isNewDay) {
+      try {
+        const st = fs.statSync(file);
+        if (st.size > 0) {
+          const fd = fs.openSync(file, 'r');
+          try {
+            const b = Buffer.alloc(1);
+            fs.readSync(fd, b, 0, 1, st.size - 1);
+            if (b[0] !== 0x0a) prefix = '\n';
+          } finally { fs.closeSync(fd); }
+        }
+      } catch { /* 读不到就按正常追加 */ }
+    }
+    fs.appendFileSync(file, `${prefix}${JSON.stringify(rec)}\n`, 'utf8');
+    // 跨天手动重试：同一会话 id 的旧行还在昨天（或更早）的日文件里。
+    // 先写新行再删旧行 —— 顺序反了的话，删除成功但追加失败就永久丢账。
+    // 即便删除失败导致短暂双行，usageLedgerTotals 已按 id 全局取最大值去重。
+    if (s?.retriedUsage && rec.id) removeLedgerRowElsewhere(rec.id, rec.day);
     // 跨天第一次写入时顺手清理一次过期账本（每天至多一次，开销可忽略）
     if (isNewDay) pruneUsageLedger();
   } catch (err) {
@@ -245,32 +307,47 @@ export function pruneUsageLedger() {
 export function usageLedgerTotals(includeDay) {
   const days = new Map();
   const byId = new Set();
+  // ⚠️ 先按会话 id **全局**去重再按天聚合。原实现逐天纯累加，跨天手动重试
+  // （Day1 失败、Day2 重试成功，同一 id 两行：T1 与 T1+T2）会把 T1 算两遍。
+  // 同一 id 保留 totalTokens 最大的那行（迟到旧行覆盖不了新值）；无 id 的
+  // 历史坏行按“每行独立”处理，避免被误合并。
+  const bestById = new Map();
   for (const dayKey of listUsageLedgerDays()) {
     if (typeof includeDay === 'function' && !includeDay(dayKey)) continue;
     const rows = readUsageLedgerDay(dayKey);
-    if (!rows.length) continue;
-    let runs = 0, calls = 0, promptTokens = 0, completionTokens = 0, totalTokens = 0, cachedTokens = 0, webSearchCount = 0;
-    const toolCounts = Object.create(null);
-    for (const r of rows) {
-      runs += 1;
-      calls += Number(r.calls) || 0;
-      promptTokens += Number(r.promptTokens) || 0;
-      completionTokens += Number(r.completionTokens) || 0;
-      totalTokens += Number(r.totalTokens) || 0;
-      cachedTokens += Number(r.cachedTokens) || 0;
-      webSearchCount += Number(r.webSearchCount) || 0;
-      // 工具计数同样累加（老行没有 toolCounts → 跳过，不影响其它字段）
-      if (r.toolCounts && typeof r.toolCounts === 'object') {
-        for (const [name, n] of Object.entries(r.toolCounts)) {
-          const c = Number(n) || 0;
-          if (c > 0) toolCounts[name] = (toolCounts[name] || 0) + c;
-        }
+    rows.forEach((r, idx) => {
+      if (!r || typeof r !== 'object') return;
+      const id = r.id ? String(r.id) : `__noid__${dayKey}__${idx}`;
+      const total = Number(r?.totalTokens) || 0;
+      const prev = bestById.get(id);
+      if (!prev || total > prev.total || (total === prev.total && Number(r?.endedAt) > Number(prev.r?.endedAt))) {
+        bestById.set(id, { day: dayKey, r, total });
       }
-      if (r.id) byId.add(String(r.id));
-    }
-    days.set(dayKey, {
-      runs, calls, promptTokens, completionTokens, totalTokens, cachedTokens, webSearchCount, toolCounts,
     });
+  }
+  for (const { day: dayKey, r } of bestById.values()) {
+    let bucket = days.get(dayKey);
+    if (!bucket) {
+      bucket = {
+        runs: 0, calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0,
+        cachedTokens: 0, webSearchCount: 0, toolCounts: Object.create(null)
+      };
+      days.set(dayKey, bucket);
+    }
+    bucket.runs += 1;
+    bucket.calls += Number(r.calls) || 0;
+    bucket.promptTokens += Number(r.promptTokens) || 0;
+    bucket.completionTokens += Number(r.completionTokens) || 0;
+    bucket.totalTokens += Number(r.totalTokens) || 0;
+    bucket.cachedTokens += Number(r.cachedTokens) || 0;
+    bucket.webSearchCount += Number(r.webSearchCount) || 0;
+    if (r.toolCounts && typeof r.toolCounts === 'object') {
+      for (const [name, n] of Object.entries(r.toolCounts)) {
+        const c = Number(n) || 0;
+        if (c > 0) bucket.toolCounts[name] = (bucket.toolCounts[name] || 0) + c;
+      }
+    }
+    if (r.id) byId.add(String(r.id));
   }
   return { days, byId };
 }

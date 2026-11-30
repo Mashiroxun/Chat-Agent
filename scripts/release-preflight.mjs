@@ -230,8 +230,14 @@ function isPlaceholder(value) {
   if (!s) return true;
   if (/^(?:abc|xyz|123|012|foo|bar|test|dummy|fake|sample|example|placeholder|your)/i.test(s)) return true;
   if (/^(?:a{4,}|x{4,}|0{4,}|1{4,})/i.test(s)) return true;
-  // 纯占位数字串：全 0/全 1，或 1 后补 0（1000000000 这类测试号）
+  // 纯占位数字串：全 0/全 1，或 1/2 后补 0 再跟少量递增数字。
+  // 覆盖测试/预览里约定的虚构号段：1000000001、2000000001、100086 等。
   if (/^10{4,}$/.test(s)) return true;
+  if (/^[12]0{3,}\d{0,3}$/.test(s)) return true;   // 1000000001 / 2000000004 / 100086
+  if (/^1234567\d$/.test(s)) return true;          // 12345670 这类递增序列
+  if (/^98765432\d$/.test(s)) return true;          // 987654321 这类递减序列（selftest/real-shapes fixture）
+  // 本站测试/文档约定的"全零手机号"：13000000000 这类，能触发脱敏规则但不指向真人。
+  if (/^1[3-9]0{9}$/.test(s)) return true;
   // 单调递增的字母表片段（abcdefghijklmnopqrstuvwxyz…）
   const alphabet = 'abcdefghijklmnopqrstuvwxyz';
   for (let i = 0; i + 8 < s.length; i += 1) {
@@ -240,12 +246,26 @@ function isPlaceholder(value) {
   return false;
 }
 const LOCAL_PATH_RULES = [
-  { re: /[A-Za-z]:[\\/]+QQagent/gi, label: '本机绝对路径（<盘符>:\\QQagent）' }
+  { re: /[A-Za-z]:[\\/]+QQagent/gi, label: '本机绝对路径（<盘符>:\\QQagent）' },
+  // 负向前瞻排除文档里常见的占位用户名（xxx / yourname / username 等），
+  // 否则 CHANGELOG 里 `C:\Users\xxx\...` 这类示例会被误报。
+  { re: /[A-Za-z]:[\\/]+Users[\\/]+(?!(?:xxx|xxxx|name|yourname|username|user|示例|testuser)(?:[\\/]|$))[A-Za-z0-9._\- ]{2,}/gi, label: '用户目录绝对路径（<盘符>:\\Users\\<用户名>）' }
 ];
-// 2026-11-16：真实 QQ/群号泄露拦截。裸数字误报高（版本号/时间戳/价格），
-// 只匹配「带账号语义上下文」的号码，并复用 isPlaceholder 过滤测试假号。
+// 真实 QQ/群号、手机号、邮箱泄露拦截。结合项目实际使用的形态
+// （group:xxx / userId:'xxx' / allow.groups:['xxx'] / selfId 等）精确匹配，
+// 并复用 isPlaceholder 过滤测试/预览的虚构号段。
 const ACCOUNT_RULES = [
-  { re: /(?:QQ号?|群号|user_?id|sender_?id|uin)[ \t]*[:：=是为]?[ \t]*['"]?(\d{5,12})['"]?/gi, label: '疑似真实 QQ/群号（带账号上下文）' }
+  { re: /(?:QQ号?|群号|user_?id|sender_?id|self_?id|uin)[ \t]*[:：=是为]?[ \t]*['"]?(\d{5,12})['"]?/gi, label: '疑似真实 QQ/群号（带账号上下文）' },
+  { re: /(?:group|private)[:：]['"]?(\d{8,12})['"]?/gi, label: '疑似真实群号（group:/private: 形态）' },
+  { re: /(?:groups|blocklist|members)\s*[:：]\s*\[[^\]]*?['"](\d{8,12})['"]/gi, label: '疑似真实群号（列表形态）' }
+];
+// 2026-11-23 修（P1）：两条规则都带捕获组——下面扫描循环统一取 m[1]，
+// 无捕获组会让这两条规则 100% 漏报。
+const PII_RULES = [
+  // 手机号左右都要排除十六进制字符：SHA-256 摘要里随机出现 11 位数字是常态，
+  // 不能每次都当成真实手机号（config.js 的人设哈希已误报过一次）。
+  { re: /(?<![0-9A-Fa-f])(1[3-9]\d{9})(?![0-9A-Fa-f])/g, label: '疑似手机号（1[3-9] 开头 11 位）' },
+  { re: /([A-Za-z0-9._%+\-]+@(?:qq|163|126|gmail|outlook|foxmail)\.(?:com|cn))/gi, label: '疑似个人邮箱' }
 ];
 let scannedFiles = 0;
 const scannedHits = new Map();
@@ -269,6 +289,15 @@ function scanFile(file) {
       if (!scannedHits.has(hit)) scannedHits.set(hit, path.relative(ROOT, file));
     }
   }
+  for (const rule of PII_RULES) {
+    rule.re.lastIndex = 0;
+    let m;
+    while ((m = rule.re.exec(text)) !== null) {
+      if (isPlaceholder(m[1])) continue;
+      const hit = `${rule.label}: ${String(m[1]).slice(0, 4)}…`;
+      if (!scannedHits.has(hit)) scannedHits.set(hit, path.relative(ROOT, file));
+    }
+  }
   for (const rule of LOCAL_PATH_RULES) {
     rule.re.lastIndex = 0;
     if (rule.re.test(text)) {
@@ -276,11 +305,12 @@ function scanFile(file) {
       if (!scannedHits.has(hit)) scannedHits.set(hit, path.relative(ROOT, file));
     }
   }
-  // 账号规则只查生产代码/文档；tests/、预览假数据、selftest 里的号码是测试夹具，
-  // 误报会让体检失去可信度（真实号泄露主要发生在 CHANGELOG/README/生产 JS）。
-  const rel = path.relative(ROOT, file).replace(/\\/g, '/');
-  const isFixture = /(^|\/)tests?\/|preview|selftest|fixture/i.test(rel);
-  if (!isFixture) for (const rule of ACCOUNT_RULES) {
+  // 2026-11-23 修（P1）：账号规则不再豁免 tests/、preview、fixture。
+  // 用户红线明确点名"测试 fixture、预览假数据"不得含真实信息 —— 这两处正是
+  // 此前两起 P0 泄露的落点，豁免它们等于给泄露开绿灯。
+  // 误报靠 isPlaceholder 白名单（1000000001 / 2000000004 / 100086 等虚构号段）过滤，
+  // 非占位即 FATAL —— 这与用户红线一致。
+  for (const rule of ACCOUNT_RULES) {
     rule.re.lastIndex = 0;
     let m;
     while ((m = rule.re.exec(text)) !== null) {
@@ -345,6 +375,20 @@ if (pkgVer) {
         `首页更新日志里没有 ${pkgVer} 的条目`, '补一条 STAGE_CHANGELOG，否则用户看不到本版改了什么');
     }
   } catch { /* 文件缺失已由 REQUIRED 覆盖 */ }
+  // 1c. 安装根随包的《使用说明.txt》：make-zip 会把它原样打进 zip，但它不在 git 仓库里，
+  //     改版本号全靠手改 —— 0.4.9.5 发版时就漏过（包里说明还写着 0.4.9.4 的号）。
+  //     这里只做 WARN：说明是文案，不该拦住能正常启动的包。
+  try {
+    const guide = path.join(ROOT, '使用说明.txt');
+    if (fs.existsSync(guide)) {
+      const text = fs.readFileSync(guide, 'utf8');
+      if (!text.includes(pkgVer)) {
+        add('WARN', '使用说明.txt',
+          `没有出现当前版本号 ${pkgVer}：解压包里会带着旧版说明`,
+          '把首行、文件夹名与末行的版本号 / 日期同步到本版（make-zip 会原样打包）');
+      }
+    }
+  } catch { /* 安装根布局不固定，读不到就跳过 */ }
 }
 
 // ── 6. 门禁 A：真的把测试跑一遍 ─────────────────────────────────────────────
@@ -413,6 +457,15 @@ function tapFailures(text, limit = 10) {
 }
 
 const testFiles = listTestFiles();
+// 2026-11-17 修：tests/ 目录存在但被清空（*.test.mjs 全删）时，listTestFiles 返回 []，
+// 若直接跳过门禁 A，就会「一个测试都没跑却报可以打包」—— 与目录读不到时的 fail-open
+// 是同一类事故。这里显式兜底：零用例同样是 FATAL（空目录不比读不到更健康）。
+// add() 自带 seen 去重（key=level|target|message），与目录读不到时那条不会重复报。
+if (!testFiles.length) {
+  add('FATAL', 'resources/app/tests',
+    '未发现任何 tests/*.test.mjs，门禁 A 无用例可跑',
+    '确认测试文件未被误删；若确实要清空测试，需显式改造门禁而不是让它静默失效');
+}
 if (testFiles.length) {
   const startedAt = Date.now();
   const run = spawnSync(process.execPath, ['--test', ...testFiles], {
@@ -614,7 +667,32 @@ function checkInstallIntegrity() {
   return { depCount: deps.length, missing };
 }
 const integrity = checkInstallIntegrity();
-let gateIntegrityLine = `门禁 C 依赖完整性：node_modules ${integrity.depCount ? (integrity.missing.length ? `缺 ${integrity.missing.length} 个` : '齐全') : '（无依赖）'}`;
+let gateIntegrityLine = `依赖完整性：node_modules ${integrity.depCount ? (integrity.missing.length ? `缺 ${integrity.missing.length} 个` : '齐全') : '（无依赖）'}`;
+
+// ── 9. 门禁 D：内置模块指纹基线（防「改了内置模块代码却漏刷基线」）──────────
+// 2026-11-17 实测回归：连续几轮修 bug 改了 mem-layered / sticker / media-download 等
+// 内置模块的代码，却没人重算 builtin-modules.json。结果启动时长记忆 / 表情 / 下载
+// 这些默认开启的核心模块被信任闸判成"被篡改的高危模块"直接拒绝加载，功能全废。
+// 这个状态打包时不会有任何静态报错（文件都在、语法都对），只有用户体验时才暴露。
+// 复用 refresh-builtin-baseline.mjs 自己的 --check —— 一支脚本一份实现，永不漂移。
+let gateBaselineLine = '';
+try {
+  const baselineScript = path.join(APP_DIR, 'scripts', 'refresh-builtin-baseline.mjs');
+  const run = spawnSync(process.execPath, [baselineScript, '--check'], { cwd: APP_DIR, encoding: 'utf8' });
+  const out = `${run.stdout || ''}${run.stderr || ''}`.trim();
+  const mismatchLines = out.split(/\r?\n/).filter((l) => /^❌/.test(l));
+  if (run.error || run.status !== 0 || mismatchLines.length) {
+    add('FATAL', 'builtin-modules.json',
+      `内置模块指纹基线失配（${mismatchLines.length || '校验脚本异常'}）—— 改过内置模块代码但没重算基线，启动会被信任闸拒绝加载`,
+      '重算：node scripts/refresh-builtin-baseline.mjs <改过的模块目录名...>；再跑 --check 确认为全一致');
+  }
+  // 前缀统一由下方 console.log 的「门禁 D 」提供，这里不再重复拼，避免输出成「门禁 D 门禁 D」
+  gateBaselineLine = mismatchLines.length
+    ? `指纹基线：失配 ${mismatchLines.length} 个文件`
+    : `指纹基线：${run.status === 0 ? '全部一致' : '校验异常'}`;
+} catch (e) {
+  add('FATAL', 'builtin-modules.json', `指纹基线校验无法执行：${e?.message || e}`, '确认 scripts/refresh-builtin-baseline.mjs 存在且可执行');
+}
 
 // ── 输出 ───────────────────────────────────────────────────────────────────
 const FATAL = findings.filter((f) => f.level === 'FATAL');
@@ -653,6 +731,7 @@ console.log(`已扫描源码文件 ${scannedFiles} 个（跳过 node_modules / d
 if (gateTestLine) console.log(`门禁 A 测试：${gateTestLine}`);
 if (gateGraphLine) console.log(`门禁 B 求值图：${gateGraphLine}`);
 if (gateIntegrityLine) console.log(`门禁 C ${gateIntegrityLine}`);
+if (gateBaselineLine) console.log(`门禁 D ${gateBaselineLine}`);
 console.log('');
 
 if (FATAL.length) {

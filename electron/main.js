@@ -39,6 +39,8 @@ import {
 //    这种链接期错误 —— 结果是应用启动即崩（Uncaught Exception: does not provide an
 //    export named 'pruneDumps'）。教训：改了跨文件具名导入，必须真跑一次实例。
 import { pruneCrashDumps as pruneCrashDumpsImpl, CRASH_DUMP_KEEP } from './crash-dumps.js';
+// 「打开模块文件夹」的路径校验（纯函数、不 import electron，见 tests/module-dir.test.mjs）
+import { resolveModuleDir } from './module-dir.js';
 // R66：窗口几何存档的解析与屏幕可见性校验（纯函数，见 test/window-state-test.mjs）
 import {
   parseWindowState, resolveWindowBounds,
@@ -47,7 +49,8 @@ import {
 // 自更新（2026-11-12）：janitor 清理上次更新的残骸（.update-old / 结果文件 / 超龄标记），
 // 布局探测复用 src/self-update.js 的 resolveRootDir（两者不 import electron，纯 node 可跑）。
 import { runJanitor } from './self-update-apply.js';
-import { resolveRootDir } from '../src/self-update.js';
+import { resolveRootDir, isPidAlive as isProcessAlive } from '../src/self-update.js';
+import { processImageName } from '../src/process-image.js';
 // 启动状态读写（2026-11-13 收编）：零项目内依赖，只用 node:fs / node:path。
 // 绝不能让它 import config.js / instance-lock.js / logger.js —— 静态求值期一旦
 // 固化 DATA_DIR，数据目录就会分裂（护栏见 tests/self-update-module-graph.test.mjs）。
@@ -89,7 +92,15 @@ import {
 const RENDER_DATA_DIR = (() => {
   const env = String(process.env.QQ_AGENT_DATA_DIR || '').trim();
   if (env) return env;
-  try { return path.join(path.dirname(app.getPath('exe')), 'data'); } catch { return ''; }
+  // 2026-11-17 修（H10）：原实现硬编码 'data'，但 resolveDataDir / dataDirName 在
+  // profile=2 时用 data-2 —— 于是第二实例的渲染配置（GPU 降级 flag / 健康计数）
+  // 全写进主实例的 data/，两个实例互相覆盖。这里对齐 dataDirName 与打包/开发两种
+  // 布局（与下方 755-756 行同口径）。
+  try {
+    return app.isPackaged
+      ? path.join(path.dirname(app.getPath('exe')), dataDirName())
+      : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', dataDirName());
+  } catch { return ''; }
 })();
 const RENDER_GPU_OFF_FLAG = gpuOffFlagPath(RENDER_DATA_DIR);
 
@@ -161,6 +172,17 @@ const isRelaunchChild = process.env[RELAUNCH_CHILD_ENV] === '1';
 if (isRelaunchChild) {
   // 只在本进程判定一次就抹掉，别让"孙进程"也继承这个身份。
   try { delete process.env[RELAUNCH_CHILD_ENV]; } catch { /* 忽略 */ }
+  // 2026-11-23 修（P2）：把交接标记改成"由子进程持有"并写入自己的 pid。
+  //   这样子进程若在窗口建好前夭折，下一次启动读到 pid 已退出会立刻按残留处理，
+  //   不再把用户挡在门外最多 15 秒（isRelaunchChild / 时间判定语义不变）。
+  try {
+    writeHandover(process.env.QQ_AGENT_DATA_DIR || RENDER_DATA_DIR, '重启接收方启动中', Date.now(), process.pid, {
+      owner: 'child',
+      // 2026-11-23 修（P3）：只存 pid 时，Windows 复用 pid 会让残留标记继续生效。
+      // 记下镜像名，读取端做一次廉价身份校验（与 instance-lock 同一思路）。
+      image: processImageName(process.pid) || ''
+    });
+  } catch { /* 交接标记失败不影响启动 */ }
 }
 
 
@@ -207,7 +229,8 @@ function notifyRelaunching(body) {
     if (stamp) {
       try {
         const last = Number(String(fs.readFileSync(stamp, 'utf8')).trim()) || 0;
-        if (last && Date.now() - last < 24 * 60 * 60 * 1000) return;   // 24h 内已经提示过
+        // 2026-11-27：时间戳在未来（回拨/备份恢复）时视为已过期，正常提示。
+        if (last && Date.now() >= last && Date.now() - last < 24 * 60 * 60 * 1000) return;   // 24h 内已经提示过
       } catch { /* 没有历史记录，正常提示 */ }
     }
     new Notification({ title: 'QQ Agent 正在重启', body, silent: true }).show();
@@ -271,6 +294,18 @@ function relaunchForCompatMode({ handoverLabel, notifyBody = null, delayMs = 0, 
       relaunchAsSelfHealing();
     }
     // 与三处原实现一致：exit 是最后一句，后面没有代码再执行。
+    // ⚠️ 2026-11-18 修（P2）：app.exit() **不触发 before-quit**，于是
+    //   ① store 按会话节流 300ms 的待写存档；② 窗口几何的 400ms 防抖；③ core.stop()
+    //   全被跳过。uncaughtException 分支都特意补了 flushPendingSaves，这三条重启路径
+    //   同样得兑现 —— 否则"自愈重启"本身就会丢一次消息。
+    try { core?.store?.flushPendingSaves?.(); } catch { /* 忽略 */ }
+    // 2026-11-29（LIFECYCLE BUG-2）：会话花名册是 3 秒防抖写，app.exit() 绕过
+    //   stop() 时新群不会落盘 → 重启后左栏缺这个群，甚至被滚动清理永久抹掉。
+    try { core?.sessions?.flushIndexCache?.(); } catch { /* 忽略 */ }
+    try { flushWindowState(); } catch { /* 忽略 */ }
+    // app.exit() 不会走 app.stop()，托管中的 SnowLuma 必须在这里收掉，
+    // 否则它持有的日志管道断开、可能变成占着 3001 的孤儿，重启后双开。
+    try { core?.protocolLauncher?.dispose?.(); } catch { /* 忽略 */ }
     app.exit(0);
   };
   if (delayMs > 0) setTimeout(run, delayMs);
@@ -366,9 +401,24 @@ function noteRenderCrash(kind) {
   } catch { /* 日志失败不影响回退 */ }
   if (gpuCrashCount >= 3 && !relaunchScheduled) {
     relaunchScheduled = true;
+    let flagOk = false;
     try {
-      if (RENDER_GPU_OFF_FLAG) writeGpuOffFlag(RENDER_DATA_DIR, `${new Date().toISOString()} kind=${kind}\n`);
-    } catch { /* 写不进就只能下次再试 */ }
+      if (RENDER_GPU_OFF_FLAG) {
+        writeGpuOffFlag(RENDER_DATA_DIR, `${new Date().toISOString()} kind=${kind}\n`);
+        flagOk = true;
+      }
+    } catch (error) {
+      console.error(`[render] 写 render-gpu-off.flag 失败：${describeError(error)}`);
+    }
+    if (!flagOk) {
+      // 写不进降级标志时绝不能 relaunch：重启后 renderGpuOff 仍是 false，
+      // GPU 再崩 3 次再重启，应用会陷入无限重启。改为内存态停止自动重启，
+      // 让用户看到窗口并手动处理（检查 data 目录权限 / 磁盘空间 / 环境变量）。
+      renderGpuOff = true;
+      console.error('[render] GPU 反复崩溃，但 render-gpu-off.flag 写不进去；'
+        + '已停止自动重启，避免无限循环。请检查 data 目录权限/磁盘空间后重启。');
+      return;
+    }
     // 降级落盘 → 连续健康启动计数清零（2026-11-13）。不清零的话，一台真不能开
     // 沙箱的机器会带着历史计数跨过阈值，撤销逻辑就成了赌博。gpuCrashEver 记下
     // 「这台机器见过 GPU 崩溃」这个历史事实（只增不减，见 patchRenderHealth）。
@@ -392,7 +442,13 @@ app.on('child-process-gone', (_e, details) => {
   //    "GPU 反复崩溃自动降级软件模式"这层安全网**从落地起就没生效**。
   //    表现：显卡/驱动有问题的机器 GPU 进程无限崩溃，永远不会自己退到软件模式。
   //    同时补上 reason 判断：正常退出（clean-exit）不该计入崩溃次数。
-  if (details?.type === 'GPU' && details?.reason && details.reason !== 'clean-exit') noteRenderCrash('gpu');
+  // 退出过程中 GPU 子进程被连带杀掉是正常现象，不能计成崩溃并触发 relaunch。
+  if (quitting || shuttingDown) return;
+  // killed 是 Chromium 主动重启 GPU 子进程时会出现的正常原因，不能算崩溃；
+  // 旧实现把它计入 60 秒 3 次，偶发一次就可能永久写 render-gpu-off.flag。
+  const gpuCrashed = details?.type === 'GPU' && details?.reason
+    && details.reason !== 'clean-exit' && details.reason !== 'killed';
+  if (gpuCrashed) noteRenderCrash('gpu');
 });
 
 // ── 渲染进程连续崩溃 → 自动切兼容模式（关渲染沙箱）─────────────────────────
@@ -748,6 +804,18 @@ async function bindCoreLogger() {
  * ⚠️ 刻意不缓存路径、也不用 __dirname：__dirname 在本文件下方才声明，
  *   而本函数可能被更早的代码调到（resolveDataDir 的 catch），引用它就是 TDZ ReferenceError。
  */
+// 2026-11-27 BUGHUNT-T1 BUG-3：早启动兜底通道此前完全不脱敏，异常栈里的
+// 用户目录、QQ 号原样落盘。不能 import logger.js（pre-ready 阶段 TDZ），
+// 因此这里内联一份同口径的轻量脱敏（只覆盖个人标识 + 密钥，不依赖任何模块）。
+function redactEarly(text) {
+  return String(text ?? '')
+    .replace(/(api[_-]?key|token|secret|password|cookie)\s*[:=]\s*[^\s"',;}\]]{8,}/gi, '$1=***')
+    .replace(/\b1[3-9]\d{9}\b/g, '[手机号]')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]')
+    .replace(/\b([1-9]\d{4,11})\b/g, (_m, id) => `uid_${id.slice(0, 2)}***`)
+    .replace(/(?:[A-Za-z]:\\Users\\[^\\\s]+|\/Users\/[^\/\s]+)/g, '[用户目录]');
+}
+
 function fallbackLog(level, module, text) {
   try {
     const base = process.env.QQ_AGENT_DATA_DIR
@@ -756,7 +824,7 @@ function fallbackLog(level, module, text) {
         : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', dataDirName()));
     const file = path.join(base, 'logs', 'boot-fallback.log');
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `[${new Date().toISOString()}] [${level}] [${module}] ${text}\r\n`, 'utf8');
+    fs.appendFileSync(file, `[${new Date().toISOString()}] [${level}] [${module}] ${redactEarly(text)}\r\n`, 'utf8');
   } catch { /* 兜底通道自己失败也不许拖累调用方 */ }
 }
 
@@ -987,6 +1055,12 @@ process.on('uncaughtException', (error) => {
   // 消息存档按会话节流 300ms（store.js 的 M5），这里同步兑现待写内容 ——
   // 异常退出前不 flush 就等于丢掉最后几百毫秒的聊天记录。同步、极快，不会拖住退出。
   try { core?.store?.flushPendingSaves?.(); } catch { /* 退出路径上不再抛 */ }
+  // 2026-11-29（LIFECYCLE BUG-2）：同上，崩溃退出也要兑现会话花名册
+  try { core?.sessions?.flushIndexCache?.(); } catch { /* 退出路径上不再抛 */ }
+  try { core?.protocolLauncher?.dispose?.(); } catch { /* 退出路径上不再抛 */ }
+  // 2026-11-23 修（P3）：与三条自愈重启路径（293 行）口径一致，异常退出前也 flush
+  // 窗口几何（400ms 防抖），避免最后几百毫秒的拖动位置丢失。
+  try { flushWindowState(); } catch { /* 退出路径上不再抛 */ }
   try {
     // ⚠️（2026-10-16 外部审查 #2 站点④）原实现用 dialog.showErrorBox —— 它是**模态
     //    同步**调用，用户不点掉进程就一直活着，且无父窗口、独占一个任务栏按钮。
@@ -1025,7 +1099,16 @@ function resolveDataDir() {
   if (!app.isPackaged) return path.resolve(fileURLToPath(import.meta.url), '..', '..', dataDirName());
   const portable = path.join(path.dirname(app.getPath('exe')), dataDirName());
   try {
-    if (!fs.existsSync(portable)) {
+    // 2026-11-22 修（P1-13）：bootstrap 在 main 之前会 mkdir + 写 boot.log，
+    // 旧判据 `!existsSync(portable)` 因此恒假、迁移永远不执行。把"只有 boot.log
+    // 的空目录"也当成可接管（bootstrap 已经先搬过一次，这里是它的兜底）。
+    let canTakeover = !fs.existsSync(portable);
+    if (!canTakeover) {
+      try {
+        canTakeover = fs.readdirSync(portable).every((n) => n === 'boot.log');
+      } catch { canTakeover = false; }
+    }
+    if (canTakeover) {
       // 仅主实例接管旧版遗留；第二实例绝不能把主实例旧数据复制进 data-2。
       if (dataDirName() !== 'data') return portable;
       // 接管旧版遗留：%APPDATA%/qq-agent/data（外置期版本）→ 搬回安装目录
@@ -1074,7 +1157,40 @@ function appVersionText() {
 // 和 loadURL 交错出现）。让路必须是一次明确的决策，不能只靠另一条链自己收场。
 let bootAborted = false;
 
-const handover = readHandover(process.env.QQ_AGENT_DATA_DIR || RENDER_DATA_DIR, { isRelaunchChild, maxAgeMs: RELAUNCH_HANDOVER_MS });
+// 2026-11-23 修（P2）：Electron 的单实例锁按 **userData 目录** 区分。第二实例
+// （QQ_AGENT_PROFILE=2）如果不换 userData，就会和主实例抢同一把锁 → gotLock=false
+// 直接退出，data-2 / 端口偏移这套多开能力根本走不到。主实例保持默认路径，
+// 只有 profile 实例把 userData 改成 `...-<profile>`，Chromium 缓存也顺带隔离。
+if (dataDirName() !== 'data') {
+  const profile = String(process.env.QQ_AGENT_PROFILE ?? '').trim();
+  try {
+    const base = app.getPath('userData');
+    const dir = `${base}-${profile}`;
+    fs.mkdirSync(dir, { recursive: true });
+    app.setPath('userData', dir);
+  } catch (error) {
+    console.error(`[profile] 设置独立 userData 失败（多开锁可能仍被主实例占用）：${error?.message ?? error}`);
+  }
+}
+
+/**
+ * 交接标记里的子进程是否还活着。
+ *
+ * 2026-11-23 修（P3）：只判 pid 存活时，Windows 把 pid 复用给无关进程会让
+ * 残留标记继续挡人。这里补一次镜像名校验（与 instance-lock 同一思路）：
+ * 镜像名查不到时退回旧语义，宁可多等也不误放行。
+ */
+function handoverChildAlive(pid, marker) {
+  if (!isProcessAlive(pid)) return false;
+  const want = String(marker?.image || '').trim().toLowerCase();
+  if (!want) return true;
+  const img = processImageName(pid);
+  return !img || img === want;
+}
+
+const handover = readHandover(process.env.QQ_AGENT_DATA_DIR || RENDER_DATA_DIR, {
+  isRelaunchChild, maxAgeMs: RELAUNCH_HANDOVER_MS, isPidAlive: handoverChildAlive
+});
 const gotLock = handover ? false : app.requestSingleInstanceLock();
 if (!gotLock) {
   bootAborted = true;
@@ -1106,7 +1222,10 @@ if (!gotLock) {
         type: 'info',
         title: `洛版 QQ Agent v${appVersionText() || '?'}`,
         message: 'QQ Agent 已经在运行了',
-        detail: '已为你唤出正在运行的窗口。\n如果那个窗口一直停在启动画面，请从右下角托盘图标选择「退出」，再重新打开。',
+        detail: '已为你唤出正在运行的窗口。\n'
+          + '如果你刚解压的是新版本：请先从右下角托盘退出旧版本，再启动新版本 —— '
+          + '旧实例还在时，新 exe 会被拦在这里，不会另开一个窗口。\n'
+          + '如果那个窗口一直停在启动画面，请从托盘图标选择「退出」，再重新打开。',
         buttons: ['知道了']
       }, { autoCloseMs: DIALOG_TIMEOUT.alreadyRunning })
         .catch(() => {})
@@ -1242,6 +1361,8 @@ let bootReloads = 0;
 let hangMisses = 0;
 let windowRebuilds = 0;
 let bootWatchdog = null;
+// 看门狗放弃自愈后的静默截止时刻（见 giveUpWatchdog）
+let watchdogSuppressedUntil = 0;
 let lastBeat = -1;
 let rebuilding = false;
 // r93：系统休眠恢复 / 锁屏解锁后的静默期截止时刻（见 suspendWatchdogBriefly）。
@@ -1252,12 +1373,20 @@ let resumeGraceUntil = 0;
 
 /** 毁掉当前窗口再建一个。只在"页面彻底不回话"时走这条路（reload 已证明无效）。 */
 async function rebuildWindow(reason) {
+  // 2026-11-24 修（工作流第 1 轮 P3）：退出清理期间不得重建。用户已点托盘「退出」或
+  // Alt+F4 后，before-quit → core.stop() 清理链最长 8 秒；此时在途的看门狗复核探针
+  // 会拿到 'gone'（窗口已随退出销毁），旧逻辑把它与"渲染僵死"同样处理，径直重建出
+  // 一个瞬时主窗口（桌面在退出途中又闪现窗口），还留下误导性的「重建窗口第 N 次」
+  // 日志。入口先挡退出态，返回 true（语义=已采取措施/不用管），调用方不会误走
+  // giveUpWatchdog 弹错误框。
+  if (quitting || shuttingDown) return true;
   if (rebuilding) return true;            // 上一次还没建完
   if (windowRebuilds >= 2) return false;  // 重建也救不回来，交给调用方收尾
   rebuilding = true;
   windowRebuilds += 1;
   logCritical('window', `[渲染进程无应答] reason=${reason}，重建窗口第 ${windowRebuilds} 次`);
-  const port = core?.lastPort ?? 3210;
+  const port = Number(core?.lastPort) || 0;
+  if (!port) { logCritical('window', '[渲染进程无应答] 服务端口未就绪，跳过本次重建'); rebuilding = false; return false; }
   const old = mainWindow;
   mainWindow = null;
   try {
@@ -1303,8 +1432,16 @@ async function healIfStuck(reason, state) {
  *    无父形态，但日志照旧写全 —— 排查时不能没有痕迹。
  */
 function giveUpWatchdog(reason) {
-  clearInterval(bootWatchdog);
-  bootWatchdog = null;
+  // ⚠️ 2026-11-18 修（P2）：原来这里 clearInterval + 置 null —— 用户点掉对话框后，
+  //   页面**再次僵死**就再也没人管了（注释承诺的"常驻不解除武装"在这条路径上不成立）。
+  //   改成静默 10 分钟后继续探测：既不会连环弹框，也不会彻底放弃。
+  watchdogSuppressedUntil = Date.now() + 10 * 60 * 1000;
+  // 2026-11-23 修（P2）：只放宽冷却时间、不恢复预算，10 分钟后的探测必然
+  // 拿到 healIfStuck 的 false（windowRebuilds/bootReloads 仍耗尽），于是再次
+  // giveUpWatchdog → 每 10 分钟重复弹框，且"继续探测"永远不会真正自愈。
+  // 这里重置自愈预算，让静默期结束后能真正再尝试一轮 reload/rebuild。
+  bootMisses = 0; hangMisses = 0; bootReloads = 0; windowRebuilds = 0;
+  lastBeat = -1;
   logCritical('window', `[看门狗放弃自愈] reason=${reason}`);
   try {
     showDialog({
@@ -1313,7 +1450,15 @@ function giveUpWatchdog(reason) {
       message: '界面已无响应（自动重载 / 重建窗口都试过，仍未恢复）',
       detail: '后端服务是正常运行的，坏的是界面这一层。\n请从右下角托盘选择「退出」后重开；若持续出现，把 data/logs/ 当天的日志发给开发者。',
       buttons: ['知道了']
-    }, { parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : null })
+    }, {
+      parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : null,
+      // 2026-11-27 BUGHUNT-X4：这里此前传 autoCloseMs + 空 timeoutAction 想做
+      // "自动关闭"，但 Electron 的 dialog.showMessageBox 是原生模态框，没有编程
+      // 关闭的 API —— scheduleAutoClose 到点只清自己的定时器，框仍挂在父窗口上，
+      // 承诺的自动关闭根本没发生。这个框是终态告警，本就需要用户看到并手动退出；
+      // 叠加问题已由上面的自愈预算重置解决，不再假装有自动关闭。
+      // ⚠️ 绝不设默认 timeoutAction（app.quit()）——后端可能正在跑会话，退出即丢工作。
+    })
       .catch(() => {});
   } catch { /* 弹窗失败不拦退出 */ }
 }
@@ -1373,6 +1518,8 @@ function startBootWatchdog() {
   // 单轮自检。写成函数声明（会提升）所以可以放在 setInterval 之后。
   async function watchdogTick() {
     if (!mainWindow || mainWindow.isDestroyed()) { clearInterval(bootWatchdog); bootWatchdog = null; return; }
+    // 放弃自愈后的静默期（见 giveUpWatchdog）
+    if (Date.now() < watchdogSuppressedUntil) return;
 
     // r93：休眠恢复/解锁后的静默期 —— 完全不下判断，也不累计任何计数。
     if (Date.now() < resumeGraceUntil) return;
@@ -1500,13 +1647,27 @@ let widgetWindow = null;
 function installConsoleRequestAuth(port, token) {
   if (!token) return;
   const origin = `http://127.0.0.1:${Number(port)}`;
+  // 2026-11-19 修（修复轮复核发现）：过滤器必须覆盖 /plugin-panel/*。
+  //   app.js 的 authorize 只认 x-console-token 头或 ?token= —— ① 2026-11-18 的
+  //   P1-9 给 /plugin-panel/<id>/@data/… 加了 authorize，但这里的过滤器只匹配
+  //   /api/*，面板页对 ../@data/ 的 fetch 拿不到注入头 → 全部 403（P1-9 当时的
+  //   注释"主进程会给它的请求注入 x-console-token"不成立，审计复核时也没抓到）；
+  //   ② 修复轮把 authorize 扩到整个 plugin-panel 分支（静态面板文件也要鉴权），
+  //   没有这条过滤规则面板 HTML 本身都会 403。放宽的只是 URL 前缀 —— frame
+  //   窗口归属 / 请求目标同源两道校验保留（frame 来源校验见下方 2026-11-24 说明）。
   session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: [`${origin}/api/*`] },
+    { urls: [`${origin}/api/*`, `${origin}/plugin-panel/*`] },
     (details, callback) => {
       const requestHeaders = { ...(details.requestHeaders || {}) };
       try {
-        const frameOrigin = new URL(details.frame?.url ?? '').origin;
         const requestOrigin = new URL(details.url).origin;
+        // 2026-11-24 修（面板 iframe 打不开）：原判断含 `frameOrigin === origin`，
+        //   但 iframe **导航请求**的 details.frame.url 在首次加载时是 about:blank
+        //   （origin="null"），判断失败 → 不注入 x-console-token → /plugin-panel/*
+        //   返回 403 Forbidden → 前端探活显示「页面没能加载出来」（表情库等全部面板）。
+        //   移除 frameOrigin 判断：webContentsId 已把请求钉死在本应用窗口（含其子
+        //   iframe）内，requestOrigin 再钉死目标同源，两道约束足够；主页面与面板
+        //   的 CSP 都是 default-src 'self'，无法加载第三方 frame 来借道。
         // 主控制台窗口**与桌面悬浮小窗**都放行（小窗页面 ui/widget.html 发的是
         // 同一个占位符，由这里换成进程私有真令牌）。少放行小窗 = 它轮询
         // /api/status 恒 401（配置了 server.token 时）——那是"看得到窗口、
@@ -1517,7 +1678,20 @@ function installConsoleRequestAuth(port, token) {
           || (widgetWindow
             && !widgetWindow.isDestroyed()
             && details.webContentsId === widgetWindow.webContents.id);
-        if (isCurrentConsole && frameOrigin === origin && requestOrigin === origin) {
+        // 2026-11-28 修（P1）：控制台令牌只注入主框架的 /api 请求。
+        //   插件面板是同源子框架，旧实现把同一个令牌也注入给它的 /api 请求 ——
+        //   任意面板 JS 都能读 /api/api-key、改配置、重置数据。现在子框架只允许
+        //   注入 /plugin-panel/*（静态资源与 @data）和 /api/plugin-tool（面板专用、
+        //   本身有工具白名单与来源校验），其余 /api 一律不带令牌。
+        const pathName = new URL(details.url).pathname;
+        // 2026-11-28：frame 拿不到（service worker / net.request 等）一律按子框架
+        //   处理 —— 否则恶意面板注册一个同源 worker 就能绕过子框架限制拿到 /api 令牌。
+        //   主框架的 frame.parent 为 null；子框架非空。
+        const fromSubframe = !details.frame || Boolean(details.frame.parent);
+        const injectAllowed = !fromSubframe
+          || pathName.startsWith('/plugin-panel/')
+          || pathName === '/api/plugin-tool';
+        if (isCurrentConsole && requestOrigin === origin && injectAllowed) {
           for (const key of Object.keys(requestHeaders)) {
             if (key.toLowerCase() === 'x-console-token') delete requestHeaders[key];
           }
@@ -1591,17 +1765,23 @@ function checkDuplicateAutoStart(openAtLogin) {
 }
 
 function showWindow() {
-  if (mainWindow) {
+  // 2026-11-23 修（P3）：与 createWindow 的幂等守卫口径统一——窗口已 destroy 但
+  // closed 事件尚未把引用置 null 的间隙，直接 show()/focus() 会抛 "Object has been
+  // destroyed"，冒泡到 uncaughtException → 弹致命框 → app.exit(1)。
+  if (mainWindow && !mainWindow.isDestroyed()) {
     windowHidden = false;
     windowEverShown = true;   // r93：用户主动唤出 = 已显示过（见 did-finish-load 的守卫）
     focusedOnce = true;       // r94：用户主动唤出，"该给的那次焦点"已经给过
-    mainWindow.show();
-    // 缩托盘时曾把窗口从任务栏/切换器注销（见 close 里的 setSkipTaskbar(true)），
-    // 这里要注册回来 —— show 之后立刻恢复，任务栏图标与 Alt+Tab 条目才不会缺席。
-    try { mainWindow.setSkipTaskbar(false); } catch { /* 老版本无此 API 时忽略 */ }
-    mainWindow.focus();
+    try {
+      mainWindow.show();
+      // 缩托盘时曾把窗口从任务栏/切换器注销（见 close 里的 setSkipTaskbar(true)），
+      // 这里要注册回来 —— show 之后立刻恢复，任务栏图标与 Alt+Tab 条目才不会缺席。
+      try { mainWindow.setSkipTaskbar(false); } catch { /* 老版本无此 API 时忽略 */ }
+      mainWindow.focus();
+    } catch { /* 窗口在操作瞬间被销毁：忽略，交给下一次唤出重建 */ }
   } else {
-    createWindow(core?.lastPort ?? 3210);
+    mainWindow = null;        // 清掉已销毁的悬空引用
+    createWindowWhenCoreReady();
   }
 }
 
@@ -1869,17 +2049,40 @@ ipcMain.handle('boot:open-log-dir', async () => {
 // 路径与 src/plugin-loader.js 的 SKILLS_DIR / PLUGINS_DIR 同源（都相对应用根），
 // 不在主进程另算一套，免得两处指向不同目录。
 // 只认 'skill' | 'plugin' 两个值 —— 渲染进程传不进任意路径（同 openProtocolConsole）。
-ipcMain.handle('modules:open-dir', async (_event, kind) => {
-  const dir = path.resolve(__dirname, '..', kind === 'plugin' ? 'plugins' : 'skills');
-  if (!fs.existsSync(dir)) return { ok: false, dir, reason: '目录不存在' };
-  const err = await shell.openPath(dir);   // 成功返回空串
-  return err ? { ok: false, dir, reason: err } : { ok: true, dir };
+// 「打开文件夹」：工具栏那颗打开整个 skills/ 或 plugins/；卡片上的小图标
+// 带上模块相对路径（如 skills/sticker-master），直接定位到那一个文件夹。
+// relDir 来自渲染进程，按不可信输入处理 —— 校验见 ./module-dir.js。
+ipcMain.handle('modules:open-dir', async (_event, kind, relDir) => {
+  const base = path.resolve(__dirname, '..');
+  const r = resolveModuleDir({ base, kind, relDir });
+  if (!r.ok) return { ok: false, dir: r.dir, reason: r.reason };
+  if (!fs.existsSync(r.dir)) {
+    return { ok: false, dir: r.dir, reason: relDir ? '这个模块的文件夹不存在（可能已被删除）' : '目录不存在' };
+  }
+  const err = await shell.openPath(r.dir);   // 成功返回空串
+  return err ? { ok: false, dir: r.dir, reason: err } : { ok: true, dir: r.dir };
 });
 
 // 「上报启动失败」：渲染进程把 bootLogs 尾部 + 服务是否可达 发过来，写进主进程日志。
+// 2026-11-19 修（第五轮 P3）：① sender 校验 —— 原来任意 webContents 都能写主日志
+//   （桌面桌宠的 reportError 一直有窗口归属校验，此处漏）；② 长度上限 —— 原来
+//   无条数/总长上限，任意渲染进程可把任意文本灌进 data/logs（日志投毒 + 磁盘
+//   增长）。上限：单条 400 字符 / 最多 200 条 / 总长 20KB。
 ipcMain.on('boot-failure', (_event, payload) => {
-  const alive = payload && typeof payload.alive !== 'undefined' ? payload.alive : 'unknown';
-  const logs = Array.isArray(payload?.logs) ? payload.logs.join('\n') : String(payload?.logs || '');
+  const senderWin = _event?.sender ? BrowserWindow.fromWebContents(_event.sender) : null;
+  if (!senderWin || senderWin.isDestroyed()) return;
+  // 2026-11-23 修（P3）：alive 来自渲染进程，此前无长度约束，可注入百万级文本 +
+  // 换行伪造日志行（logs 有上限但 alive 没有），与本次"日志投毒防护"口径不一致。
+  const alive = String(payload && typeof payload.alive !== 'undefined' ? payload.alive : 'unknown')
+    .replace(/[\r\n]+/g, ' ').slice(0, 40) || 'unknown';
+  const rawLogs = Array.isArray(payload?.logs) ? payload.logs : [String(payload?.logs || '')];
+  // 2026-11-27 BUGHUNT-T1 BUG-4：bootLogs 里可能含机器人昵称/群名片（「xxx」形态），
+  // 在入日志前掩码，避免昵称+QQ号组合成可识别身份。
+  const logs = rawLogs
+    .slice(0, 200)
+    .map((l) => String(l ?? '').slice(0, 400).replace(/「[^」\n]{1,40}」/g, '「[已脱敏]」'))
+    .join('\n')
+    .slice(0, 20 * 1024);
   logCritical('boot', `[启动失败卡片] 服务是否可达=${alive}\n${logs}`);
 });
 
@@ -2027,7 +2230,17 @@ ipcMain.handle('win:save-geometry', () => {
 // 本机控制台地址（127.0.0.1 / localhost / [::1] + 端口 + /）。
 // 模块级：createWindow（主窗口）与 createWidgetWindow（悬浮小窗）的
 // will-navigate 守卫共用同一个口径，避免两处正则各写各的、哪天改一头漏一头。
-const isLocalConsole = (u) => /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):\d+\//.test(String(u || ''));
+// 2026-11-19 修（第四轮 P3）：端口原来写死 \d+ —— 任意本机端口都算"自己人"，
+// 主窗口可被导航到本机其它服务伪装的控制台页面（preload 只暴露 5 个无参方法、
+// 令牌按源隔离，无权限提升，故 P3；但"替换成伪装页面 + 能关窗"仍是完整链路）。
+// 现在只认本应用真实监听的端口（createWindow 的入参在全部三个创建入口都登记）；
+// 端口未知（极端启动时序）退回旧的任意端口行为 —— 守卫宁宽，不把启动导航挡死。
+let localConsolePort = 0;
+const isLocalConsole = (u) => {
+  const m = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d+)\//.exec(String(u || ''));
+  if (!m) return false;
+  return localConsolePort ? Number(m[2]) === localConsolePort : true;
+};
 
 // 外部链接白名单（外链检查用）。模块级：createWindow（主窗口）与
 // createWidgetWindow（悬浮小窗）的导航守卫共用。
@@ -2040,7 +2253,51 @@ const externalAllowHosts = () => {
   } catch { return DEFAULT_ALLOW_HOSTS; }
 };
 
+/**
+ * core.start() 尚未完成时不要用 3210 猜端口：真实端口可能是 3211+，3210 上
+ * 可能正跑着别的本机服务。最多等 18 秒（60×300ms），等 core.lastPort 就绪再建窗。
+ */
+let coreReadyRetryTimer = null;
+function createWindowWhenCoreReady(tries = 0, isRetry = false) {
+  // 2026-11-23 修（P3）：多次 showWindow（second-instance/托盘/桌宠）会在端口未就绪时
+  // 各排一条 60×300ms 重试链，N 次双击留下 N 条并发轮询。用模块级句柄去重：
+  // 外部调用（isRetry=false）若已有在途链就直接复用；重试（isRetry=true）必须放行。
+  // 句柄贯穿整条链（回调里不清 null），只在成功建窗或放弃时置空。
+  if (!isRetry && coreReadyRetryTimer) {
+    // 2026-11-23 修（P3）：不能静默吞掉这次唤起。重试链在途时窗口可能已经
+    //   建好（只是还没 show），托盘/二次实例的“显示主界面”必须立刻生效；
+    //   窗口尚未建好则交给在途链，它会负责首次显示。
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.show();
+        try { mainWindow.setSkipTaskbar(false); } catch { /* ignore */ }
+        mainWindow.focus();
+      } catch { /* 窗口在操作瞬间被销毁：交给下一次唤出 */ }
+    }
+    return;
+  }
+  const port = Number(core?.lastPort) || 0;
+  if (port >= 1 && port <= 65535) { coreReadyRetryTimer = null; createWindow(port); return; }
+  if (tries >= 60) {
+    logCritical('window', '服务端口迟迟未就绪，放弃自动打开主窗口（请查看启动日志）');
+    coreReadyRetryTimer = null;
+    return;
+  }
+  coreReadyRetryTimer = setTimeout(() => createWindowWhenCoreReady(tries + 1, true), 300);
+  coreReadyRetryTimer.unref?.();
+}
+
 function createWindow(port) {
+  // 2026-11-23 修（P1）：启动期 core 未就绪时用户再次双击，second-instance 会
+  // 排一条 createWindowWhenCoreReady 重试链；启动链随后建好窗口后，这条链仍会
+  // 再建一个，产生第二个主窗口（孤儿窗口点 ✕ 关的是另一个）。这里做成幂等。
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.show(); mainWindow.focus(); } catch { /* 窗口已不可用 */ }
+    return mainWindow;
+  }
+  // 2026-11-19 修（第四轮 P3）：登记真实控制台端口，isLocalConsole 只认它
+  // （rebuildWindow / boot 三个创建入口都从这里过 —— 一处登记全口径生效）。
+  localConsolePort = Number(port) || localConsolePort;
   // R76：记下窗口诞生时刻。second-instance 据此判断"还在正常启动中"与"真卡住了"。
   windowBornAt = Date.now();
   // 新窗口是干净的：没吃过 WS_EX_LAYERED，标记必须一起归位，否则"从没调低过"
@@ -2139,12 +2396,23 @@ function createWindow(port) {
   // 异步的、声明早就求值完"的时序侥幸 —— 谁把 loadURL 往前挪一步就是 TDZ
   // ReferenceError。声明提前，消除隐患。
   let rendererCrashCount = 0;
+  let rendererHealthyTimer = null;
   let loadFailRetries = 0;   // R80（BUG-15）：加载失败重试计数，成功后归零
   mainWindow.webContents.on('did-finish-load', () => {
     // R80（BUG-16）：加载成功 = 渲染进程恢复健康，两个"失败预算"一起归零。
     // 旧逻辑 rendererCrashCount 只增不减，注释写的"连崩 5 次就放弃"实际变成
     // "累计崩 5 次就放弃"——长跑实例历史上崩过 5 次后，第 6 次真崩溃没人救。
-    rendererCrashCount = 0;
+    //
+    // ⚠️ 2026-11-22 修（P2）：不能每次 did-finish-load 立刻清零。页面加载成功
+    //   后立刻崩溃（crashed/oom，非 killed/IMMEDIATE_CRASH）时，下一次崩溃计数
+    //   永远是 1，`<=5` 恒真，窗口每 1.5 秒无限 reload。改成"稳定 60 秒后才恢复
+    //   健康预算"；60 秒内再崩会继续累加，达到 5 次就停止重载。
+    if (rendererHealthyTimer) clearTimeout(rendererHealthyTimer);
+    rendererHealthyTimer = setTimeout(() => {
+      rendererHealthyTimer = null;
+      rendererCrashCount = 0;
+    }, 60_000);
+    rendererHealthyTimer.unref?.();
     loadFailRetries = 0;
     // R76：缩在托盘时不弹回前台；非首次完成不抢焦点（理由见 firstFinish 注释）
     if (windowHidden) return;
@@ -2164,8 +2432,11 @@ function createWindow(port) {
       mainWindow?.focus();
     }
   });
-  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url) => {
-    logCritical('window', `[页面加载失败] code=${code} desc=${desc} url=${url}`);
+  // 第 5 参 isMainFrame 必须判：插件面板里的 iframe 加载失败同样会触发本事件，
+  // 旧实现丢掉它直接整窗 loadURL —— 用户正在填的表单/控制台状态全没（R14 P2）。
+  mainWindow.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    logCritical('window', `[页面加载失败] code=${code} desc=${desc} url=${url} mainFrame=${isMainFrame !== false}`);
+    if (isMainFrame === false) return;   // 子框架失败：只记日志，绝不动整窗
     // R80（BUG-15）：固定 2 秒无限重试 → 加上限 + 退避。服务真起不来时，
     // 旧逻辑是无限请求风暴 + 用户永远停在失败页。2s→4s→8s→16s 封顶，5 次后放弃
     // （放弃时页面自身的 45s showBootFailure 兜底会展示"重新加载界面"按钮）。
@@ -2175,7 +2446,15 @@ function createWindow(port) {
       return;
     }
     const delay = Math.min(2000 * 2 ** (loadFailRetries - 1), 16000);
-    setTimeout(() => mainWindow?.loadURL(`http://127.0.0.1:${port}/`).catch(() => {}), delay);
+    // 2026-11-17 修（H8）：闭包不能捕获 createWindow 的 port 参数。二次双击竞态下，
+    // 幽灵窗口可能用回退端口 3210 创建，而真实服务在 3211+；whenReady 虽用真实端口
+    // 重导了首屏，但这里捕获的仍是 3210，之后崩溃重载会打到无服务的端口反复失败。
+    // 运行时读 core.lastPort（whenReady 里赋值）为准，未就绪时才退回闭包 port。
+    // 2026-11-28 修（审查 P3）：定时器创建时捕获目标窗口引用 —— 原来 setTimeout
+    // 回调到点才读模块级 mainWindow，重试链在途期间窗口被看门狗重建后，重载会打到
+    // 健康的**替身窗口**上，瞬间打断正在使用的界面。
+    const winAtSchedule = mainWindow;
+    setTimeout(() => winAtSchedule?.loadURL(`http://127.0.0.1:${core?.lastPort ?? port}/`).catch(() => {}), delay);
   });
   // 渲染进程崩溃自动重载：renderer 一死窗口就变成"定格的最后一帧"——
   // 用户看到的是应用卡死（R44：卡在启动画面就是这么来的），且没有任何提示。
@@ -2197,9 +2476,15 @@ function createWindow(port) {
     // 其余原因（oom / abnormal-exit / crashed 但码不同）多半是页面自己的问题，
     // 关沙箱救不了它，不该拿安全纵深去赌。
     if (details?.reason === 'killed' || details?.exitCode === -2147483645) noteRendererCrash('main-window');
+    // 崩溃期间健康计时器作废；60 秒稳定窗口内连续崩溃会累加到 5 次后停止重载。
+    if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
     if (++rendererCrashCount <= 5) {
+      // 2026-11-28 修（审查 P3）：捕获崩溃时的窗口引用（同 did-fail-load）——
+      // 1.5 秒后窗口若已被看门狗重建，不能把重载打到健康的替身窗口上。
+      const winAtCrash = mainWindow;
       setTimeout(() => {
-        try { mainWindow?.webContents.loadURL(`http://127.0.0.1:${port}/`); } catch { /* 窗口已销毁 */ }
+        // H8：同上，运行时读真实端口，避免幽灵窗口闭包捕获的 3210 导致重载失败
+        try { winAtCrash?.webContents.loadURL(`http://127.0.0.1:${core?.lastPort ?? port}/`); } catch { /* 窗口已销毁 */ }
       }, 1500);
     }
   });
@@ -2252,7 +2537,11 @@ function createWindow(port) {
       logKey('外链拦截', `${where}：${r.reason} → ${String(raw ?? '').slice(0, 200)}`);
       return false;
     }
-    shell.openExternal(r.url);
+    // X4 BUG-3：fire-and-forget 的拒绝会冒泡成全局 unhandledRejection，
+    // 被记成 [fatal] 污染崩溃现场，用户也得不到任何反馈。
+    Promise.resolve(shell.openExternal(r.url)).catch((error) => {
+      logKey('外链打开失败', `${where}：${String(error?.message || error).slice(0, 200)}`);
+    });
     return true;
   };
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -2269,6 +2558,15 @@ function createWindow(port) {
   };
   mainWindow.webContents.on('will-navigate', guardNavigation);
   mainWindow.webContents.on('will-redirect', guardNavigation);
+  // 2026-11-27 BUGHUNT-X4：will-navigate/will-redirect 只覆盖主框架，子框架
+  // （iframe）的导航完全绕过白名单。配合 CSP 的 frame-src 'self' https:，
+  // 恶意 iframe 可加载到任意 https 站点。子框架外部导航一律阻止；不转浏览器，
+  // 避免页面用隐藏 iframe 刷起一堆外部窗口。
+  mainWindow.webContents.on('will-frame-navigate', (event, url, isMainFrame) => {
+    if (isMainFrame || isLocalConsole(url)) return;   // 主框架交给上面的守卫
+    event.preventDefault();
+    logKey('子框架导航拦截', String(url).slice(0, 200));
+  });
   // 关窗默认缩到托盘（真正退出走托盘菜单），符合"常驻机器人"的使用习惯
   // R69：这条链上原本一行日志都没有 —— "点了 ✕ 到底走了哪个分支"事后完全无从查证，
   // 偶发无响应也因此永远定位不到。现在每一步都记一笔。
@@ -2292,9 +2590,25 @@ function createWindow(port) {
       console.log('[close] 已隐藏到托盘（进程继续运行）');
     }
   });
-  mainWindow.on('closed', () => {
+  mainWindow.on('closed', function () {
     console.log('[close] 窗口已销毁（closed）');
-    if (!rebuilding) mainWindow = null;   // R69：重建窗口期间由 rebuildWindow 自己接管
+    // 2026-11-23 修（P2）：只有"被关闭的就是当前 mainWindow"时才清空引用。
+    // 若期间已重建窗口（showWindow/watchdog 先建了新窗），旧窗的异步 closed
+    // 事件不能把新窗引用抹成 null。this 是触发事件的 BrowserWindow。
+    const closedWin = this;
+    if (mainWindow !== closedWin) return;
+    if (!rebuilding) {
+      mainWindow = null;
+      // ⚠️ 2026-11-18 修（P1-14）：`closeToTray === false` 的语义是"关窗即退出"，
+      //   但 window-all-closed **只在所有窗口都关掉时**才触发，而悬浮窗/桌宠是独立
+      //   顶层 BrowserWindow（无 parent）。只关主窗口时它不会发 → app.quit() 不执行
+      //   → 进程继续跑、OneBot 还连着、机器人在群里继续回话，而用户以为已经退了。
+      //   这里显式退出，不去依赖"窗口数归零"这个不可靠的判据。
+      if (!quitting && core?.getConfig().server?.closeToTray === false) {
+        console.log('[close] closeToTray=false → 显式退出（残留的悬浮窗/桌宠不阻止退出）');
+        try { app.quit(); } catch { /* ignore */ }
+      }
+    }
   });
   // 最大化状态回推：渲染进程据此把右上角按钮的图标切成"还原"。
   // 不只我们点的按钮会改状态 —— Win+↑、双击拖拽区、Aero Snap 拖到屏幕边缘都会，
@@ -2778,10 +3092,18 @@ function applyWidgetOption(patch) {
  *        重建窗口（改了"真透明"）时传入旧位置 —— 透明度只能建窗时决定，
  *        改了必须重建，但用户拖好的位置不能丢。
  */
-function createWidgetWindow(keepBounds) {
+function createWidgetWindow(keepBounds, tries = 0) {
   if (!core) return;                              // 服务没起来（启动失败）时不开窗
   if (widgetWindow && !widgetWindow.isDestroyed()) return;
-  const port = core?.lastPort ?? 3210;
+  const port = Number(core?.lastPort) || 0;
+  if (!port) {
+    // core.start() 还没给出真实端口：稍后重试，别用 3210 猜。
+    if (tries < 60) {
+      const t = setTimeout(() => createWidgetWindow(keepBounds, tries + 1), 300);
+      t.unref?.();
+    }
+    return;
+  }
   const w = widgetCfg();
   const size = WIDGET_SIZE_ORDER.includes(w.size) ? w.size : 'm';
   const saved = keepBounds || readWidgetBounds(size) || widgetDefaultBounds(size);
@@ -2875,12 +3197,21 @@ function createWidgetWindow(keepBounds) {
     event.preventDefault();
     try {
       const r = checkExternalUrl(url, externalAllowHosts());
-      if (r.ok) shell.openExternal(r.url);
-      else logKey('外链拦截', `widget：${r.reason} → ${String(url).slice(0, 200)}`);
+      if (r.ok) {
+        Promise.resolve(shell.openExternal(r.url)).catch((error) => {
+          logKey('widget 外链打开失败', String(error?.message || error).slice(0, 200));
+        });
+      } else logKey('外链拦截', `widget：${r.reason} → ${String(url).slice(0, 200)}`);
     } catch { /* 拦截失败也不该让导航继续 */ }
   };
   win.webContents.on('will-navigate', guardWidgetNav);
   win.webContents.on('will-redirect', guardWidgetNav);
+  // X4：子框架导航同样要拦（will-navigate 只管主框架）
+  win.webContents.on('will-frame-navigate', (event, url, isMainFrame) => {
+    if (isMainFrame || isLocalConsole(url)) return;
+    event.preventDefault();
+    logKey('widget 子框架导航拦截', String(url).slice(0, 200));
+  });
   // window.open 一律拒绝并经外链检查转系统浏览器（与主窗口 setWindowOpenHandler 同口径）
   win.webContents.setWindowOpenHandler(({ url }) => {
     guardWidgetNav({ preventDefault: () => {} }, url);
@@ -3008,7 +3339,35 @@ function startWidgetSync() {
   }, 300);
 }
 
+// 2026-11-23 修（用户反馈「有时候卡片莫名其妙变宽很多」）：
+// 根因是 Chromium 默认的页面视觉缩放 —— 误按 Ctrl+= / Ctrl+- 或触控板捏合后，
+// 整页被放大（会话卡文字与边距一起变大、看起来"变宽"），且缩放状态被记住、
+// 跨窗口持续，直到手动 Ctrl+0 复位。项目原本完全没处理缩放。
+// 在 Chromium 层把视觉缩放锁死为 1:1，一次性覆盖所有窗口（主窗/悬浮窗/桌宠/
+// 插件面板等现在和将来创建的 webContents），比逐个窗口设 setZoomFactor 更可靠。
+app.on('web-contents-created', (_event, contents) => {
+  try {
+    // 只锁页面自身的视觉缩放；不改 userZoom（应用内若有"缩放"设置仍可走 setZoomFactor）。
+    contents.setVisualZoomLevelLimits(1, 1);
+  } catch { /* 某些特殊 contents（如 devtools）不支持，忽略 */ }
+  // 复位此前误触遗留的缩放：Chromium 会把每站点 zoom 记在偏好里，
+  // 只设 limits 不会清掉已存的放大状态，加载完成后强制回 100%。
+  contents.once('did-finish-load', () => {
+    try { contents.setZoomFactor(1); } catch { /* ignore */ }
+  });
+});
+
 app.whenReady().then(async () => {
+  // 2026-11-19 修（第四轮 P3）：默认 session 权限全拒。桌宠的 petSession 早有
+  // setPermissionRequestHandler(false) + setPermissionCheckHandler(false)
+  // （desktop-pet.js:535-536），主窗口的 defaultSession 两者都没设 —— Electron
+  // 无处理器时按默认策略放行多数权限请求。控制台只加载本机页面，实际风险低；
+  // 但结合"可被导航到任意本机端口"那条（isLocalConsole 同轮已收紧），
+  // "任意本机页面 + 静默拿到设备授权"就成了完整链路。照桌宠那份关掉。
+  try {
+    session.defaultSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
+    session.defaultSession.setPermissionCheckHandler(() => false);
+  } catch { /* 极端环境 session API 缺席时忽略 */ }
   // 重复实例 / 自愈重启交接期：上面那条链已经决定让路并退出，
   // 这里绝不能再把服务起起来 —— 否则窗口建了又拆，用户只看到闪退。
   if (bootAborted) return;
@@ -3054,12 +3413,51 @@ app.whenReady().then(async () => {
     // 上一次「应用内更新」的收尾：助手进程跑在旧 exe 镜像上删不掉 .update-old，
     // 只能由新进程在这里清；同时读 .update-result.json 把结果落日志，方便排查。
     // 必须尽力而为：任何失败都只记录，绝不阻塞启动链。
+    let janitor = null;
     try {
       const updateRoot = resolveRootDir(app.getAppPath());
-      const janitor = runJanitor(updateRoot, (m) => console.log(`[self-update] ${m}`));
+      janitor = runJanitor(updateRoot, (m) => console.log(`[self-update] ${m}`));
       if (janitor.cleanedOld) console.log('[self-update] 已清理上次更新的旧版本备份（.update-old）');
     } catch (error) {
       console.log(`[self-update] janitor 失败（不影响启动）：${error?.message ?? error}`);
+    }
+    // 更新失败不能静默（2026-11-29）：用户点过「一键更新」、退出后重启回旧版，
+    // 旧实现只往日志写一行 —— 界面上什么都不说，用户只会以为"更新没反应"。
+    // 结果文件 janitor 读完即删，所以这条提示只出现这一次。
+    // 挂父窗口（有了主窗口再弹，避免无父框占任务栏）；不设超时：这是给用户看的
+    // 失败原因，不该被定时器强行收走（dialog-safe 的默认超时动作是 app.quit）。
+    try {
+      const jr = janitor && janitor.result;
+      if (jr && jr.ok !== true) {
+        const partial = jr.rolledBackPartial === true || String(jr.rolledBackPartial).toLowerCase() === 'true';
+        const ver = jr.version ? `v${jr.version}` : '新版本';
+        const message = partial
+          ? `更新到 ${ver} 时中途失败，部分文件没能自动还原。\n\n`
+            + '旧版本备份还保留在安装目录的 .update-old 里，请不要删除它，'
+            + '并把 data/logs 下当天的日志发给维护者。'
+          : `更新到 ${ver} 没有成功，已自动还原到原版本。\n\n`
+            + `原因：${jr.error || '未知'}\n\n`
+            + '可以稍后重试，或到 GitHub 发布页手动下载安装包。';
+        let tries = 0;
+        const notifyUpdateFailed = () => {
+          try {
+            if (!mainWindow && tries < 30) { tries += 1; setTimeout(notifyUpdateFailed, 500); return; }
+            showDialog({
+              type: partial ? 'error' : 'warning',
+              title: partial ? '更新失败：部分文件未还原' : '更新没有完成',
+              message,
+              buttons: ['知道了'],
+              defaultId: 0,
+              noLink: true
+            }, { parent: mainWindow ?? null });
+          } catch (error) {
+            console.log(`[self-update] 失败提示弹窗异常：${error?.message ?? error}`);
+          }
+        };
+        setTimeout(notifyUpdateFailed, 2000);
+      }
+    } catch (error) {
+      console.log(`[self-update] 组装失败提示异常：${error?.message ?? error}`);
     }
     const { createApp } = await import('../src/app.js');
     // 桌宠宿主先建、再注入 core：core 通过它挂 /api/desktop-pet/*，
@@ -3118,10 +3516,20 @@ app.whenReady().then(async () => {
       if (NO_SANDBOX_ESCAPE) return { ok: true, alreadyOn: true };
       const ok = patchRenderConfig(RENDER_DATA_DIR, {
         sandbox: false,
+        // 手动开启必须写明来源：不写 sandboxOffBy 会留下 '' + sandbox:false，
+        // 正好命中 shouldRevokeCrashCompat 的自动撤销判据，健康启动满 3 次后
+        // 沙箱被重新打开 →「沙箱开 + 软件渲染 + 桌宠」闪崩 → 自愈循环（R14 P2）。
+        sandboxOffBy: 'manual',
         sandboxOffReason: '用户在「桌宠」页手动开启兼容模式（软件渲染下启用 Live2D 需要软件 GL）',
         sandboxOffAt: new Date().toISOString()
       });
       if (!ok) return { ok: false, error: '写入 data/render-config.json 失败，请检查安装目录权限' };
+      // 用户主动降级是对「本机健康」的否定证据：健康计数清零，
+      // 否则攒够阈值依旧会在下次启动撤销这次手动选择。
+      patchRenderHealth(RENDER_DATA_DIR, {
+        consecutiveHealthyBoots: 0,
+        lastDowngradeAt: new Date().toISOString()
+      });
       // 400ms 是给 IPC 返回值留的时间：前端要先拿到 { restarting: true } 才被重启打断。
       // 这条路径同样要交还锁（用户点「开启兼容模式」重启时若撞上旧锁，会看到一个
       // "已经在运行"的框而窗口不出现，与崩溃自愈那条同源）；也正因为要保证一定走到
@@ -3175,7 +3583,7 @@ app.whenReady().then(async () => {
       logCritical('desktop-pet', `桌宠已跳过：软件渲染 + 渲染沙箱（${KEEP_SANDBOX ? 'QQ_AGENT_KEEP_SANDBOX=1 强制保留' : '自动兼容写盘失败'}）。` + why);
     } else {
       try {
-        await desktopPetHost.start({ port, consoleToken: core.getConfig().server?.token || '' });
+        await desktopPetHost.start({ port, consoleToken: core.getRendererAuthToken?.() || core.getConfig().server?.token || '' });
       } catch (error) {
         // 原来只 console.error —— 打包版没有终端接管 stdout，桌宠起不来这件事
         // 在 data/logs 里一行都没有，只能靠"桌宠不见了"反推。必须落盘。
@@ -3301,6 +3709,26 @@ app.whenReady().then(async () => {
   // 这里只防"catch 自身抛错 / 回调尾部异常"漏网 —— 主进程的 unhandledRejection
   // 没有别的出口，一旦漏就是静默停在半启动状态。
   logCritical('boot', `[启动链未捕获异常] ${describeError(error)}`);
+  // 2026-11-19：只落日志的话，安装包缺文件（例如 undici 的 data-url.js 被
+  // `--exclude=data-*` 误删）时，进程会停在"没有窗口、没有提示"的状态 ——
+  // 用户体感就是「双击 exe 毫无反应」。这里补一个可见的错误框：30 秒自动关，
+  // 关掉或超时后退出，至少让人知道是安装不完整、日志在哪。
+  try {
+    showDialog({
+      type: 'error',
+      title: 'QQ Agent 启动失败',
+      message: '程序没能完成启动，通常是安装包文件缺失或被覆盖安装破坏。',
+      detail: `${String(error?.stack ?? error?.message ?? error)}\n\n`
+        + '建议：彻底退出 QQ Agent（任务管理器确认没有 QQ Agent.exe），再用**完整包**重新解压。\n'
+        + 'data 文件夹（配置、聊天记录、记忆）重新解压不会动。\n'
+        + '完整日志见安装目录下 data/logs 里的当日日志。',
+      buttons: ['退出']
+    }, { parent: null, autoCloseMs: DIALOG_TIMEOUT.startupFailed, timeoutAction: () => app.exit(1) })
+      .catch(() => {})
+      .finally(() => app.exit(1));
+  } catch {
+    app.exit(1);
+  }
 });
 
 // 退出清理：core.stop() 是 async（要 abortAll / 关 SSE / 关 server / 释放单实例锁），
@@ -3322,6 +3750,10 @@ const STOP_TIMEOUT_MS = 8000;
 // 出路就只剩任务管理器。
 const QUIT_HARD_LIMIT_MS = 4000;
 let shuttingDown = false;
+// 只有第一次 cleanup 的 .finally 真正放行 app.quit() 时置真。
+// 否则用户在清理期间再点一次退出，第二次 before-quit 会把 Electron 直接放走，
+// core.stop() 的存档 flush / abortAll 被半途截断。
+let quitCleanupDone = false;
 
 // 注：原 killKnownChildren()（同步结束内置 SnowLuma 子进程）已删除 ——
 // 2026-10-23 协议端解耦后 QQ Agent 不再拉起任何子进程，协议端（SnowLuma /
@@ -3330,12 +3762,23 @@ let shuttingDown = false;
 app.on('before-quit', (event) => {
   quitting = true;
   clearHealthyBootTimer();               // 健康哨兵别在退出途中还挂着（2026-11-13）
+  // 2026-11-24 修（工作流第 1 轮 P3）：看门狗定时器也要在退出时收掉，否则清理期间
+  // 还可能开新一轮 tick。已在途的 tick（正 await 在 1.2s 复核/探针上）清不掉，
+  // 由 rebuildWindow 入口的 quitting/shuttingDown 守卫兜住。
+  if (bootWatchdog) { clearInterval(bootWatchdog); bootWatchdog = null; }
   flushWindowState();                    // R66：真退出前把窗口几何落盘
   // R69：这里原本一行日志都没有，退出到底卡在哪一步全靠猜。现在进出都记，
   // 并给 core.stop() 计时 —— 万一真的挂住，日志里能直接看出是挂在 stop 上。
-  if (shuttingDown || !core) {
-    logKey('quit', `before-quit：放行（shuttingDown=${shuttingDown} core=${!!core}）`);
-    return;                               // 第二次进入（自己触发的 quit）直接放行
+  if (!core) {
+    logKey('quit', 'before-quit：放行（core 不存在）');
+    return;
+  }
+  if (shuttingDown) {
+    // 清理还没走完时再次 app.quit()（托盘连点 / window-all-closed）必须继续拦。
+    // 等第一次 cleanup 的 .finally 置 quitCleanupDone 后再放行最终退出。
+    if (!quitCleanupDone) event.preventDefault();
+    logKey('quit', `before-quit：清理进行中，${quitCleanupDone ? '放行' : '继续等待 core.stop()'}`);
+    return;
   }
   event.preventDefault();
   shuttingDown = true;
@@ -3373,6 +3816,7 @@ app.on('before-quit', (event) => {
     .finally(() => {
       // 无论哪条路先到，都要把超时定时器清掉 —— 否则进程退出被这个未决 timer 拖着
       try { clearTimeout(stopTimer); } catch { /* 已触发就无需清 */ }
+      quitCleanupDone = true;
       app.quit();
       // ★ 最后一道（2026-10-17）：已经从托盘拿掉了"强制退出"，所以这里必须兜住
       //   "app.quit() 卡在 will-quit / 某个窗口不配合"的情况。正常退出时进程已经没了，
@@ -3384,6 +3828,31 @@ app.on('before-quit', (event) => {
       hardTimer.unref?.();
     });
 });
+
+// 2026-11-29（LIFECYCLE BUG-3）：POSIX 上守护脚本 / systemd / docker stop 发来的
+// SIGTERM 此前被 src/instance-lock.js 的 no-op handler 吞掉 —— 它故意什么都不做，
+// 指望「优雅退出 handler 紧随其后」，但 Electron 主进程从来没有注册过。结果是
+// 进程既不退也不走 before-quit → core.stop() 的存档 flush / abortAll / 花名册落盘
+// 全不执行，30 秒后保险丝 process.exit(1) 以「崩溃」结束（外层误判 + 数据丢失）。
+// 这里补上 SIGTERM/SIGINT：直接触发 app.quit() 走**同一条** before-quit 清理链
+//（8s 超时 + 4s 硬兜底 + shuttingDown/quitCleanupDone 双闸），不重复造轮子。
+// 与 instance-lock 的 30s 保险丝并存、互不冲突：正常路径下清理链先跑完并退出，
+// 保险丝 unref 不触发；只有清理链整个挂死时保险丝才作为最后兜底进程.exit(1)。
+function gracefulQuitFromSignal(signal) {
+  logKey('quit', `收到 ${signal}，转入 before-quit 优雅退出链`);
+  // 复用 before-quit 的双闸：清理已彻底放行（quitCleanupDone）说明在途退出会完成，
+  // 不重复触发；清理进行中（shuttingDown 且未完成）时 app.quit() 会被 before-quit
+  // 继续 preventDefault，也安全。
+  if (quitCleanupDone) return;
+  try {
+    app.quit();
+  } catch (error) {
+    logCritical('quit', `[${signal} 退出失败] ${describeError(error)}，强制结束`);
+    try { app.exit(0); } catch { /* 无能为力 */ }
+  }
+}
+process.on('SIGTERM', () => { gracefulQuitFromSignal('SIGTERM'); });
+process.on('SIGINT', () => { gracefulQuitFromSignal('SIGINT'); });
 
 // R69：显式注册而不是交给 Electron 默认行为 —— 默认行为一样是退出（非 macOS），
 // 但那样就没有任何记录。这里保持同样的行为，只补一行日志。

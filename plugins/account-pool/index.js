@@ -22,7 +22,7 @@ import { withinWindow } from '../../src/elapsed.js';
 let cfg = () => ({});
 let log = () => {};
 
-// accountId -> { latencyEWMA, errorCount, weight, lastUsed, lastErrorAt, totalCalls, rateLimited }
+// accountId -> { latencyEWMA, errorCount, weight, lastUsed, lastErrorAt, rateLimitedAt, totalCalls, rateLimited }
 const runtime = new Map();
 
 function accounts() {
@@ -35,6 +35,9 @@ function accountView(a, maskKey = true) {
   const r = runtime.get(a.id) || {};
   const cooldownMs = Number(cfg().cooldownMs) || 60000;
   const lastErrorAt = r.lastErrorAt || 0;
+  // 冷却锚点只认最近一次**限流**时刻，不受冷却期内并发在途的超时/5xx 影响。
+  // 老记录没有 rateLimitedAt → 回退到 lastErrorAt（向后兼容）。
+  const rateLimitedAt = Number(r.rateLimitedAt) || lastErrorAt;
   // 只有"限流类错误"才进入冷却；其它错误（超时、4xx、5xx）只降权，不冷却。
   const rateLimited = !!r.rateLimited;
   return {
@@ -51,7 +54,7 @@ function accountView(a, maskKey = true) {
     totalCalls: r.totalCalls || 0,
     lastUsed: r.lastUsed || 0,
     lastErrorAt,
-    coolingDown: rateLimited && cooldownMs > 0 && lastErrorAt > 0 && withinWindow(lastErrorAt, cooldownMs)
+    coolingDown: rateLimited && cooldownMs > 0 && rateLimitedAt > 0 && withinWindow(rateLimitedAt, cooldownMs)
   };
 }
 
@@ -87,6 +90,15 @@ export function pickAccount() {
   } else if (strategy === 'round-robin') {
     // 最久没用的优先 —— 等价于轮流，且不需要维护游标
     chosen = pool.reduce((min, a) => (a.lastUsed < min.lastUsed ? a : min));
+    // ⚠️ 2026-11-23 修（P2）：选中后必须**立刻占位**。旧实现只在请求成功/失败
+    //   回报时才写 lastUsed，多群同时唤醒（并发 5 个请求）时它们都读到同一个
+    //   "最久没用"的账号，全挤到第一个 → 429 后才集体落到第二个。
+    //   这里把 lastUsed 推进到严格大于当前值，下一次并发 pick 会自然选另一个。
+    const prev = runtime.get(chosen.id) || {};
+    runtime.set(chosen.id, {
+      ...prev,
+      lastUsed: Math.max(Date.now(), Number(prev.lastUsed) || 0) + 1
+    });
   } else {
     const minWeight = Number(c.minWeight) || 0.1;
     const weights = pool.map((a) => Math.max(minWeight, Number(a.weight) || 1.0));
@@ -133,7 +145,11 @@ export function recordLatency(accountId, latencyMs) {
     ...prev,
     latencyEWMA,
     weight,
-    lastUsed: Date.now(),
+    // 2026-11-29：延迟上报只更新性能指标，**不再推进 lastUsed**。
+    //   轮转是按 lastUsed 选"最久没用"的；如果请求完成时把 lastUsed 改成 now，
+    //   一个刚被选过的账号会显得比另一个更"新"，下一轮又选另一个 → 同一账号连庄。
+    //   占位时间戳由 pickAccount 负责，这里原样保留（老记录缺字段时按 0）。
+    lastUsed: Number(prev.lastUsed) || 0,
     totalCalls: (prev.totalCalls || 0) + 1
   });
 }
@@ -154,15 +170,19 @@ export function recordError(accountId, isRateLimited) {
   const now = Date.now();
   const prev = runtime.get(accountId) || {};
   const base = Number(prev.weight ?? 1.0);
-  const rateLimited = !!isRateLimited
-    || (prev.rateLimited === true && (now - (prev.lastErrorAt || 0)) < cooldownMs);
+  // 粘性判定用 rateLimitedAt（最近一次限流时刻），老记录回退到 lastErrorAt。
+  const prevLimitedAt = Number(prev.rateLimitedAt) || Number(prev.lastErrorAt) || 0;
+  const sticky = prev.rateLimited === true && withinWindow(prevLimitedAt, cooldownMs, now);
+  const rateLimited = !!isRateLimited || sticky;
   runtime.set(accountId, {
     ...prev,
     errorCount: (prev.errorCount || 0) + 1,
     weight: Math.max(minWeight, base * 0.8),
     rateLimited,
-    lastErrorAt: now,
-    lastUsed: now
+    lastErrorAt: now,                                   // 任意错误的最新时刻（仅展示）
+    // 冷却锚点：仅限流错误刷新；非限流的在途错误不得"续期"一个本该自然过期的冷却窗口。
+    rateLimitedAt: isRateLimited ? now : prevLimitedAt,
+    lastUsed: Math.max(now, Number(prev.lastUsed) || 0)
   });
 }
 

@@ -64,7 +64,9 @@ export const PROVIDER_DOCS = {
     verdict: 'vision',
     note: 'GLM-5.3-Flash 为 GLM-5 系列首个原生多模态模型，支持图片/视频输入。来源：docs.bigmodel.cn/cn/guide/models/vlm/glm-5.3-flash'
   },
-  'a6api|||DeepSeek-V4-Flash-0731': {
+  // 2026-11-25 覆盖盲区修复：键统一小写（norm() 会 toLowerCase），
+  // 原混合大小写写法永不可达，是一份死配置。
+  'a6api|||deepseek-v4-flash-0731': {
     verdict: 'no-vision',
     note: '日期快照能力冻结在 07-31：不支持图片输入。主模型 deepseek-v4-flash 自 2026-09 起已支持图片，看图请换主模型。来源：api-docs.deepseek.com'
   },

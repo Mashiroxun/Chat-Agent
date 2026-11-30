@@ -48,10 +48,10 @@
   //    c.total / c.lastText / c.lastTs / c.unread —— 少一个就渲染成「undefined 条」。
   //    （真机由后端补齐，只有预览 mock 会缺，属于预览失真而非产品 bug，但仍要修对。）
   const CHATS = [
-    { key: 'group:7366472001', chatName: 'AI 工具交流群', total: 14, unread: 2, lastText: '这周末天气不错，正好。', lastTs: now - 12 * 60e3 },
-    { key: 'group:284590001',  chatName: '小鱼的开发日常', total: 9,  unread: 0, lastText: '先不用了。', lastTs: now - 48 * 60e3 },
-    { key: 'private:10001',    chatName: '张同学',        total: 8,  unread: 1, lastText: '可以点「整理本群记忆」立刻跑一次，平时也会定期整理。', lastTs: now - 5 * 60e3 },
-    { key: 'group:918273645',  chatName: '机器人测试群',   total: 5,  unread: 0, lastText: '好，收工。', lastTs: now - 90 * 60e3 }
+    { key: 'group:1000000001', chatName: '演示群·AI 工具', total: 14, unread: 2, lastText: '这周末天气不错，正好。', lastTs: now - 12 * 60e3 },
+    { key: 'group:1000000002',  chatName: '演示群·日常', total: 9,  unread: 0, lastText: '先不用了。', lastTs: now - 48 * 60e3 },
+    { key: 'private:10001',    chatName: '演示用户甲',        total: 8,  unread: 1, lastText: '可以点「整理本群记忆」立刻跑一次，平时也会定期整理。', lastTs: now - 5 * 60e3 },
+    { key: 'group:1000000003',  chatName: '演示群·测试',   total: 5,  unread: 0, lastText: '好，收工。', lastTs: now - 90 * 60e3 }
   ];
 
   // ── OneBot 群 / 好友列表模拟（GET /api/onebot/groups | /friends，r62）──
@@ -59,17 +59,17 @@
   //    这里给两份小列表，其中若干已在 CHATS 里（故意留"已添加"的重复项，
   //    好验证弹窗里"已添加"会被禁选）。
   const MOCK_ONEBOT_GROUPS = [
-    { id: '7366472001', name: 'AI 工具交流群' },
-    { id: '284590001',  name: '小鱼的开发日常' },
-    { id: '918273645',  name: '机器人测试群' },
-    { id: '667788990',  name: '摸鱼划水群' },
-    { id: '556677889',  name: '深夜技术沙龙' },
-    { id: '223344556',  name: '摄影交流群' }
+    { id: '1000000001', name: '演示群·AI 工具' },
+    { id: '1000000002',  name: '演示群·日常' },
+    { id: '1000000003',  name: '演示群·测试' },
+    { id: '1000000005',  name: '演示群·闲聊' },
+    { id: '1000000006',  name: '演示群·技术' },
+    { id: '1000000007',  name: '演示群·摄影' }
   ];
   const MOCK_ONEBOT_FRIENDS = [
-    { id: '10001', name: '张同学' },
-    { id: '10086', name: '李老师' },
-    { id: '12345670', name: '小鱼' }
+    { id: '10001', name: '演示用户甲' },
+    { id: '10086', name: '演示用户乙' },
+    { id: '2000000004', name: '演示用户己' }
   ];
 
   // ── 存档消息模拟（GET /api/chats/<key 下划线格式>/messages）──
@@ -78,48 +78,48 @@
   //    （从「会话选择」左栏点「存档」时看着就像"没反应"）。
   //    模拟数据按会话生成，行数足够触发分页与滚动加载。
   const PV_ARCH = {
-    'group:7366472001': [
-      ['阿凯', '有没有好用的本地跑大模型的工具？显存 12G 够不够。'],
-      ['小鱼', '12G 跑 7B / 8B 的量化版没压力，14B 用 Q4 也塞得下，就是上下文别开太大。'],
-      ['小鹿', '我一般直接用 ollama，装完就能跑，省心。'],
-      ['老王', '@小鱼 那 vLLM 和 llama.cpp 怎么选？'],
-      ['小鱼', '要并发吞吐选 vLLM，单机偶尔跑跑选 llama.cpp。你这种自己玩儿的，llama.cpp 就够了。'],
-      ['阿凯', '记下了，周末试一下。'],
-      ['小鹿', '对了周六下午的线下分享有人去吗？'],
-      ['小鱼', '周六 14:00 那场我有登记，报名的已经 9 个人了。'],
-      ['老王', '我去，顺便把上次说的那套提示词带过去。'],
-      ['阿凯', '带上我。'],
-      ['小鹿', '好，那到时候群里喊一声。'],
-      ['小鱼', '收到，周五晚上我会在群里提醒一次。'],
-      ['阿凯', '辛苦了。'],
-      ['小鹿', '这周末天气不错，正好。']
+    'group:1000000001': [
+      ['演示用户丙', '有没有好用的本地跑大模型的工具？显存 12G 够不够。'],
+      ['演示用户己', '12G 跑 7B / 8B 的量化版没压力，14B 用 Q4 也塞得下，就是上下文别开太大。'],
+      ['演示用户丁', '我一般直接用 ollama，装完就能跑，省心。'],
+      ['演示用户戊', '@演示用户己 那 vLLM 和 llama.cpp 怎么选？'],
+      ['演示用户己', '要并发吞吐选 vLLM，单机偶尔跑跑选 llama.cpp。你这种自己玩儿的，llama.cpp 就够了。'],
+      ['演示用户丙', '记下了，周末试一下。'],
+      ['演示用户丁', '对了周六下午的线下分享有人去吗？'],
+      ['演示用户己', '周六 14:00 那场我有登记，报名的已经 9 个人了。'],
+      ['演示用户戊', '我去，顺便把上次说的那套提示词带过去。'],
+      ['演示用户丙', '带上我。'],
+      ['演示用户丁', '好，那到时候群里喊一声。'],
+      ['演示用户己', '收到，周五晚上我会在群里提醒一次。'],
+      ['演示用户丙', '辛苦了。'],
+      ['演示用户丁', '这周末天气不错，正好。']
     ],
-    'group:284590001': [
-      ['张同学', '存档页现在能看到未读标记了吗？'],
-      ['小鱼', '能了，未读的行左边会标一个「未读」，标为已读之后就没了。'],
-      ['张同学', '那「仅屏蔽」和「标为已读」区别是啥？'],
-      ['小鱼', '标为已读只是清标记；仅屏蔽还会让这条会话不再触发回复，消息本身留着。'],
-      ['张同学', '明白了。'],
-      ['小鱼', '另外清空存档是不可恢复的，点之前会弹确认。'],
-      ['张同学', '好，我注意。'],
-      ['小鱼', '需要的话我可以手动发一条测试消息进去，验证链路。'],
-      ['张同学', '先不用了。']
+    'group:1000000002': [
+      ['演示用户甲', '存档页现在能看到未读标记了吗？'],
+      ['演示用户己', '能了，未读的行左边会标一个「未读」，标为已读之后就没了。'],
+      ['演示用户甲', '那「仅屏蔽」和「标为已读」区别是啥？'],
+      ['演示用户己', '标为已读只是清标记；仅屏蔽还会让这条会话不再触发回复，消息本身留着。'],
+      ['演示用户甲', '明白了。'],
+      ['演示用户己', '另外清空存档是不可恢复的，点之前会弹确认。'],
+      ['演示用户甲', '好，我注意。'],
+      ['演示用户己', '需要的话我可以手动发一条测试消息进去，验证链路。'],
+      ['演示用户甲', '先不用了。']
     ],
     'private:10001': [
-      ['张同学', '在吗'],
-      ['小鱼', '在的。'],
-      ['张同学', '帮我记一下，明天九点提醒我复盘。'],
-      ['小鱼', '记好了，明天 9:00 提醒你复盘。'],
-      ['张同学', '谢谢。'],
-      ['小鱼', '客气。'],
-      ['张同学', '顺便问下记忆整理是自动的吗？'],
-      ['小鱼', '可以点「整理本群记忆」立刻跑一次，平时也会定期整理。']
+      ['演示用户甲', '在吗'],
+      ['演示用户己', '在的。'],
+      ['演示用户甲', '帮我记一下，明天九点提醒我复盘。'],
+      ['演示用户己', '记好了，明天 9:00 提醒你复盘。'],
+      ['演示用户甲', '谢谢。'],
+      ['演示用户己', '客气。'],
+      ['演示用户甲', '顺便问下记忆整理是自动的吗？'],
+      ['演示用户己', '可以点「整理本群记忆」立刻跑一次，平时也会定期整理。']
     ],
-    'group:918273645': [
+    'group:1000000003': [
       ['测试号', '连通性测试 01'],
-      ['小鱼', '收到，链路正常。'],
+      ['演示用户己', '收到，链路正常。'],
       ['测试号', '连通性测试 02（带图）'],
-      ['小鱼', '图片通道也正常。'],
+      ['演示用户己', '图片通道也正常。'],
       ['测试号', '好，收工。']
     ]
   };
@@ -129,7 +129,7 @@
     return rows.map((r, i) => ({
       id: 90000 + i,
       ts: base + i * 137e3,
-      self: r[0] === '小鱼',
+      self: r[0] === '演示用户己',
       senderName: r[0],
       text: r[1],
       read: i < rows.length - 2          // 末尾两条留成未读，好看清未读样式
@@ -142,7 +142,7 @@
   //    "Cannot read properties of undefined"，切过去看到的是空页（预览模式一度如此）。
   // 预览用的内置人设文本。**必须与 MOCK_CONFIG.persona.roleText 完全一致** ——
   // 「选择人设」是拿当前角色设定文本去反查命中的模板，不一致就永远显示"点击选择人设"。
-  const PV_PERSONA_TEXT = '你是「小鱼」，一个活跃在 QQ 群里的 AI 伙伴。说话口语化、简短，一次别超过三句；群里聊得热闹时可以发表情包凑趣。';
+  const PV_PERSONA_TEXT = '你是「演示用户己」，一个活跃在 QQ 群里的 AI 伙伴。说话口语化、简短，一次别超过三句；群里聊得热闹时可以发表情包凑趣。';
 
   // 人设模板：2 个内置 + 1 个自定义。选择/添加/删除人设 全读它 ——
   // 不 mock 的话预览下点「选择人设」永远弹"人设列表为空"，
@@ -152,7 +152,7 @@
   ];
   function mockPersonaTemplates() {
     const builtins = [
-      { id: 'xiaojingyu', name: '小鲸鱼（内置）', text: PV_PERSONA_TEXT, builtin: true },
+      { id: 'xiaojingyu', name: '演示助手（内置）', text: PV_PERSONA_TEXT, builtin: true },
       { id: 'lengmian', name: '冷面吐槽役（内置）', text: '你话很少，只在关键处插一句，句子短、信息密度高，不寒暄。', builtin: true }
     ];
     const customs = pvCustomPersonas.map((p, i) => ({
@@ -174,7 +174,7 @@
     // ⚠️ 后端白名单权威格式是**裸号**（src/store.js allowed() / routes.js 直接
     //    includes(String(id))）。这里以前写的是带前缀的 chatKey —— 于是预览下
     //    设置页输入框会显示 group:xxx、选择弹窗勾选态也对不上，与真机契约不一致。
-    allow: { groups: ['7366472001', '284590001', '918273645'], private: ['10001'] },
+    allow: { groups: ['1000000001', '1000000002', '1000000003'], private: ['10001'] },
     allowAllWhenEmpty: false,
     webSearch: {
       enabled: true,
@@ -197,8 +197,8 @@
     proactive: { enabled: true, checkIntervalMinMs: 900000, checkIntervalMaxMs: 1500000, probability: 0.25 },
     sticker: { enabled: true, encourage: 2, promptMaxStickers: 12 },
     persona: {
-      botName: '小鱼',
-      selfNickname: '小鱼Bot',
+      botName: '演示用户己',
+      selfNickname: '演示助手',
       participation: 'medium',
       roleText: PV_PERSONA_TEXT,   // 与内置人设 xiaojingyu 一致，选择器才认得出
       customRules: '',
@@ -209,8 +209,8 @@
     // 故意一个用纯 id 作键、一个用 chatKey 作键 —— 同时覆盖后端 personaForChat
     // 认的两种格式（只认一种会出现"设了却不生效"）。没列的群跟随全局（普通群友）。
     personaByChat: {
-      '7366472001': { participation: 'high' },        // AI 工具交流群 → 活跃型
-      'group:284590001': { participation: 'low' }      // 小鱼的开发日常 → 安静型
+      '1000000001': { participation: 'high' },        // 演示群·AI 工具 → 活跃型
+      'group:1000000002': { participation: 'low' }      // 演示群·日常 → 安静型
     },
     memory: {
       enabled: true,                     // r43 快捷开关「记忆功能」总开关
@@ -227,11 +227,11 @@
     store: {
       unifiedTier: false,                                    // 分群档位模式：档位下拉才会出现
       contextSliderPos: 100,                                 // 全局兜底 = 4 档全响应
-      groupSliderPos: { '7366472001': 100, '284590001': 15 },// AI 工具交流群=4 档；开发日常=2 档(≤20)
+      groupSliderPos: { '1000000001': 100, '1000000002': 15 },// 演示群·AI 工具=4 档；开发日常=2 档(≤20)
       groupPeakPos: {}
     },
-    commandMute: { enabled: true, command: '/安静', durationMin: 30, active: { '284590001': 0 } }, // 开发日常手动禁言中
-    blocklist: { '7366472001': ['10086', '10087', '10088'] }, // AI 工具交流群屏蔽了 3 人
+    commandMute: { enabled: true, command: '/安静', durationMin: 30, active: { '1000000002': 0 } }, // 开发日常手动禁言中
+    blocklist: { '1000000001': ['10086', '10087', '10088'] }, // 演示群·AI 工具屏蔽了 3 人
     // 2026-10-23：snowluma 块 → protocol（协议端由用户自装，配置里只剩端点与令牌）。
     protocol: {
       wsUrl: 'ws://127.0.0.1:3901',
@@ -303,7 +303,7 @@
       { id: 'cross-group-memory', name: '跨群记忆（避免换个群就认不出来）', author: 'kondius', version: '1.2.0', category: 'knowledge', categoryName: '知识库', status: 'approved', downloads: 1240, installCode: 'XM8K9Q', updatedAt: iso(2), description: '把不同群的同一用户识别为一个人，长期记忆跨群共享。装完在设置里选择要合并的群即可。' },
       { id: 'web-screenshot', name: '网页截图', author: '风语', version: '2.0.0', category: 'media', categoryName: '媒体与多媒体', status: 'approved', downloads: 318, installCode: 'WS2T7Y', updatedAt: iso(0.5), description: '给一个网址，直接把网页渲染成图片发出来。群友丢链接说「截个图看看」时特别好用。' },
       { id: 'sticker-master', name: '表情包大师', author: 'gulugulu', version: '1.2.0', category: 'message', categoryName: '消息与身份', status: 'approved', downloads: 5600, installCode: 'ST4R5E', updatedAt: iso(6), description: '按聊天氛围自动挑表情包，支持收藏与备注。（这条与本机已装技能同 id，预览里用于验证「已安装」卡片态。）' },
-      { id: 'mood-core', name: '情绪内核', author: '小鱼', version: '1.0.4', category: 'model', categoryName: '模型与推理', status: 'approved', downloads: 12, installCode: 'MO6D8E', updatedAt: iso(13), description: '给机器人加一层情绪状态：心情好时更活泼，被惹到时会顶嘴。状态会影响回复语气而非内容事实。' },
+      { id: 'mood-core', name: '情绪内核', author: '演示用户己', version: '1.0.4', category: 'model', categoryName: '模型与推理', status: 'approved', downloads: 12, installCode: 'MO6D8E', updatedAt: iso(13), description: '给机器人加一层情绪状态：心情好时更活泼，被惹到时会顶嘴。状态会影响回复语气而非内容事实。' },
       { id: 'twenty-q', name: '动漫20问小游戏', author: 'gulugulu', version: '1.1.0', category: 'utility', categoryName: '工具与运行控制', status: 'approved', downloads: 37, installCode: 'TQ9F0G', updatedAt: iso(0.1), description: '让机器人当出题人玩「20问」：谜底由程序从内置动漫词库随机抽，只有机器人知道；最多问 20 个只能用「是/不是/不确定」回答的问题来猜。' },
       { id: 'game-card-lookup', name: '游戏王卡片效果查询', author: 'duelist', version: '1.0.1', category: 'other', categoryName: '其他', status: 'approved', downloads: 3, installCode: 'GC1H2J', updatedAt: iso(20), description: '群友报卡名或效果关键词，查出正式卡面效果与调整信息。数据来自公开卡池。' },
       { id: 'owner-persona', name: '主人改人设', author: '康仔', version: '0.9.0', category: 'message', categoryName: '消息与身份', status: 'approved', downloads: 10, installCode: 'OP3K4L', updatedAt: iso(5), description: '只有「主人」（配置里指定的 QQ 号）才允许通过聊天直接修改机器人的人设与白名单。' },
@@ -326,39 +326,39 @@
     { id: 'report_feedback',      category: 'system',    icon: '📣', name: '汇报反馈',   description: '把运行中的问题汇报给作者。', defaultEnabled: true }
   ];
 
-  const SYSPROMPT = '你是「小鱼」，一个活跃在 QQ 群里的 AI 伙伴。说话口语化、简短，一次别超过三句；'
+  const SYSPROMPT = '你是「演示用户己」，一个活跃在 QQ 群里的 AI 伙伴。说话口语化、简短，一次别超过三句；'
     + '群里聊得热闹时可以发表情包凑趣。涉及事实性问题时先用联网搜索核实再回答。'
     + '记住群友告诉你的事（用记忆工具）。不讨论政治敏感话题，不发广告。';
 
   // ── 记忆页模拟（loadMemoryView 需要 /api/memory-files；
   //    详情需要 /api/memory-files/<chatKey 下划线格式>）──
   const MOCK_MEMORY_FILES = [
-    { chatKey: 'group:7366472001', memberCount: 3, impressionCount: 7, updatedAt: now - 3 * 864e5 },
-    { chatKey: 'group:284590001',  memberCount: 2, impressionCount: 4, updatedAt: now - 9 * 864e5 },
+    { chatKey: 'group:1000000001', memberCount: 3, impressionCount: 7, updatedAt: now - 3 * 864e5 },
+    { chatKey: 'group:1000000002',  memberCount: 2, impressionCount: 4, updatedAt: now - 9 * 864e5 },
     { chatKey: 'private:10001',    memberCount: 1, impressionCount: 5, updatedAt: now - 12 * 864e5 },
-    { chatKey: 'group:918273645',  memberCount: 0, impressionCount: 0, updatedAt: now - 30 * 864e5 }
+    { chatKey: 'group:1000000003',  memberCount: 0, impressionCount: 0, updatedAt: now - 30 * 864e5 }
   ];
   // 键为 chatKey 里的 ":" 换成 "_"（与 loadMemoryDetail 的 .replace(':', '_') 一致）
   const MOCK_MEMORY = {
-    'group_7366472001': {
+    'group_1000000001': {
       members: [
-        { userId: '208812345', name: '阿凯', updatedAt: now - 2 * 864e5, impressions: [{ content: '常在群里问活动安排，语气随意。', createdAt: now - 6 * 864e5 }, { content: '对 AI 工具很感兴趣，喜欢追新。', createdAt: now - 2 * 864e5 }] },
-        { userId: '208866666', name: '小鹿', updatedAt: now - 5 * 864e5, impressions: [{ content: '周六下午比较闲，常参与线下活动。', createdAt: now - 5 * 864e5 }] },
-        { userId: '208877777', name: '老王', updatedAt: now - 1 * 864e5, impressions: [{ content: '爱吐槽游戏，发言频率高。', createdAt: now - 9 * 864e5 }, { content: '不太喜欢被 @，介意时直接说。', createdAt: now - 4 * 864e5 }, { content: '对价格敏感，问过几次性价比。', createdAt: now - 1 * 864e5 }] }
+        { userId: '2000000001', name: '演示用户丙', updatedAt: now - 2 * 864e5, impressions: [{ content: '常在群里问活动安排，语气随意。', createdAt: now - 6 * 864e5 }, { content: '对 AI 工具很感兴趣，喜欢追新。', createdAt: now - 2 * 864e5 }] },
+        { userId: '2000000002', name: '演示用户丁', updatedAt: now - 5 * 864e5, impressions: [{ content: '周六下午比较闲，常参与线下活动。', createdAt: now - 5 * 864e5 }] },
+        { userId: '2000000003', name: '演示用户戊', updatedAt: now - 1 * 864e5, impressions: [{ content: '爱吐槽游戏，发言频率高。', createdAt: now - 9 * 864e5 }, { content: '不太喜欢被 @，介意时直接说。', createdAt: now - 4 * 864e5 }, { content: '对价格敏感，问过几次性价比。', createdAt: now - 1 * 864e5 }] }
       ]
     },
-    'group_284590001': {
+    'group_1000000002': {
       members: [
-        { userId: '10001', name: '张同学', impressions: [{ content: '让机器人明天 9 点提醒复盘（已记）。' }, { content: '关注开发进度，常问下一步计划。' }] },
+        { userId: '10001', name: '演示用户甲', impressions: [{ content: '让机器人明天 9 点提醒复盘（已记）。' }, { content: '关注开发进度，常问下一步计划。' }] },
         { userId: '10002', name: '李工', impressions: [{ content: '负责后端，偏好简洁的技术方案。' }] }
       ]
     },
     'private_10001': {
       members: [
-        { userId: '10001', name: '张同学', impressions: [{ content: '私聊里比较客气，开场常问"在吗"。' }, { content: '希望机器人能帮他总结聊天记录。' }, { content: '对提醒类功能有需求。' }] }
+        { userId: '10001', name: '演示用户甲', impressions: [{ content: '私聊里比较客气，开场常问"在吗"。' }, { content: '希望机器人能帮他总结聊天记录。' }, { content: '对提醒类功能有需求。' }] }
       ]
     },
-    'group_918273645': { members: [] }
+    'group_1000000003': { members: [] }
   };
 
   // ── 会话（列表与详情共用同一批对象）──
@@ -370,29 +370,30 @@
 
   const pvSessions = [
     {
-      id: 'pv-run-1', chatKey: 'group:7366472001', status: 'running',
-      trigger: '群消息：@小鱼Bot 周末的活动定在几点来着？', triggerSummary: '群消息 · @小鱼Bot',
+      id: 'pv-run-1', chatKey: 'group:1000000001', status: 'running',
+      trigger: '群消息：@演示助手 周末的活动定在几点来着？', triggerSummary: '群消息 · @演示助手',
       startedAt: now - 2 * 60e3, endedAt: null, rounds: 1, webSearchCount: 0,
       activity: '正在思考…', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(2, 5640, 342), error: null, finishReason: null,
       systemPrompt: SYSPROMPT,
-      userPrompt: '【群 AI 工具交流群 的最新消息】\n阿凯：@小鱼Bot 周末的活动定在几点来着？\n小鹿：好像周六下午?\n\n（请回复上面与你相关的提问。）',
+      userPrompt: '【群 演示群·AI 工具 的最新消息】\n演示用户丙：@演示助手 周末的活动定在几点来着？\n演示用户丁：好像周六下午?\n\n（请回复上面与你相关的提问。）',
       messages: [
         { role: 'assistant', content: '有群友在问周末活动的时间……我记得群里之前讨论过，先翻一下最近的聊天记录确认。' }
       ],
       sent: []
     },
     {
-      id: 'pv-done-1', chatKey: 'group:284590001', status: 'done',
-      trigger: '群消息：@小鱼Bot 明天提醒我复盘', triggerSummary: '群消息 · @小鱼Bot',
+      id: 'pv-done-1', chatKey: 'group:1000000002', status: 'done',
+      trigger: '群消息：@演示助手 明天提醒我复盘', triggerSummary: '群消息 · @演示助手',
       startedAt: now - 26 * 60e3, endedAt: now - 24 * 60e3, rounds: 2, webSearchCount: 0,
       activity: '', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(3, 9640, 612), error: null, finishReason: 'stop',
       systemPrompt: SYSPROMPT,
-      userPrompt: '【群 小鱼的开发日常 的最新消息】\n张同学：@小鱼Bot 明天提醒我复盘\n\n（请回复上面与你相关的提问。）',
+      userPrompt: '【群 演示群·日常 的最新消息】\n演示用户甲：@演示助手 明天提醒我复盘\n\n（请回复上面与你相关的提问。）',
       messages: [
-        { role: 'assistant', content: '张同学要一个明天的提醒……先把这件事写进记忆，再跟他确认时间。' },
-        { toolCall: { name: 'memory_append', args: { text: '提醒张同学明天 9:00 复盘' }, result: '已记住（记忆 #128）', isError: false } },
+        { role: 'assistant', content: '演示用户甲要一个明天的提醒……先把这件事写进记忆，再跟他确认时间。',
+          reasoning: '演示用户甲在群里 @我，说要明天复盘。需要做两件事：\n1. 把"明天 9:00 提醒演示用户甲复盘"写进长期记忆；\n2. 回复里约好时间，语气像群里接话，不要太正式。\n提醒类请求容易忘，先落记忆再发消息。' },
+        { toolCall: { name: 'memory_append', args: { text: '提醒演示用户甲明天 9:00 复盘' }, result: '已记住（记忆 #128）', isError: false } },
         { role: 'assistant', content: '好了，跟用户确认一下时间就发出去。' },
         { toolCall: { name: 'send_message', args: { text: '好，明天早上 9 点我会在群里提醒你复盘。' }, result: '已发送', isError: false } }
       ],
@@ -404,17 +405,17 @@
       startedAt: now - 40e3, endedAt: null, rounds: 0, webSearchCount: 0,
       activity: '', model: MODEL_ID, waitUntil: now + 52e3,
       usage: null, error: null, finishReason: null,
-      systemPrompt: SYSPROMPT, userPrompt: '【私聊 张同学】\n张同学：在吗\n\n（等待冷却结束再处理。）',
+      systemPrompt: SYSPROMPT, userPrompt: '【私聊 演示用户甲】\n演示用户甲：在吗\n\n（等待冷却结束再处理。）',
       messages: [], sent: []
     },
     {
-      id: 'pv-noreply-1', chatKey: 'group:918273645', status: 'noreply',
+      id: 'pv-noreply-1', chatKey: 'group:1000000003', status: 'noreply',
       trigger: '群消息（未 @）：这游戏真难玩', triggerSummary: '群消息 · 未 @',
       startedAt: now - 55 * 60e3, endedAt: now - 54 * 60e3, rounds: 1, webSearchCount: 0,
       activity: '', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(1, 3120, 96), error: null, finishReason: 'noreply',
       systemPrompt: SYSPROMPT,
-      userPrompt: '【群 机器人测试群 的最新消息】\n老王：这游戏真难玩\n\n（消息未 @ 你；判断是否需要接话。）',
+      userPrompt: '【群 演示群·测试 的最新消息】\n演示用户戊：这游戏真难玩\n\n（消息未 @ 你；判断是否需要接话。）',
       messages: [
         { role: 'assistant', content: '他们在聊游戏吐槽，没 @ 我而且聊得正热闹，这时候插话不合适，保持沉默。' }
       ],
@@ -423,8 +424,8 @@
     {
       // r88：这条刻意用**用户截图里那条真实报错**，用来验证「说人话」卡片。
       // errorHuman / errorRaw 的形状与后端 src/error-l10n.js 产出的完全一致。
-      id: 'pv-err-1', chatKey: 'group:7366472001', status: 'error',
-      trigger: '群消息：@小鱼Bot 帮我算下这个', triggerSummary: '群消息 · @小鱼Bot',
+      id: 'pv-err-1', chatKey: 'group:1000000001', status: 'error',
+      trigger: '群消息：@演示助手 帮我算下这个', triggerSummary: '群消息 · @演示助手',
       startedAt: now - 88 * 60e3, endedAt: now - 87 * 60e3, rounds: 1, webSearchCount: 0,
       activity: '⚠️ 出错：模型名填错了', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(1, 4880, 0), finishReason: null,
@@ -436,7 +437,7 @@
         target: 'settings-api'
       },
       errorRaw: '模型 API HTTP 400：{"error":{"message":"The supported API model names are deepseek-flash, deepseek-v4-pro, but you passed DS v41f. (request_id: 2f8cb36b-cd39-4504-9b95-9d33e3698f62)","type":"invalid_request_error","param":null,"code":"invalid_request_error"}}',
-      systemPrompt: SYSPROMPT, userPrompt: '【群 AI 工具交流群】\n阿凯：@小鱼Bot 帮我算下这个\n\n（模型请求超时。）',
+      systemPrompt: SYSPROMPT, userPrompt: '【群 演示群·AI 工具】\n演示用户丙：@演示助手 帮我算下这个\n\n（模型请求超时。）',
       messages: [], sent: []
     },
     {
@@ -447,17 +448,17 @@
       startedAt: now - 150 * 60e3, endedAt: now - 149 * 60e3, rounds: 1, webSearchCount: 0,
       activity: '⚠️ 出错：模型请求超时（30s），已放弃本次处理。', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(1, 4880, 0), error: '模型请求超时（30s），已放弃本次处理。', finishReason: null,
-      systemPrompt: SYSPROMPT, userPrompt: '【与 小鹿 的私聊】\n小鹿：在吗',
+      systemPrompt: SYSPROMPT, userPrompt: '【与 演示用户丁 的私聊】\n演示用户丁：在吗',
       messages: [], sent: []
     },
     {
-      id: 'pv-done-2', chatKey: 'group:7366472001', status: 'done',
-      trigger: '群消息：@小鱼Bot 最近有什么 AI 新消息？', triggerSummary: '群消息 · @小鱼Bot',
+      id: 'pv-done-2', chatKey: 'group:1000000001', status: 'done',
+      trigger: '群消息：@演示助手 最近有什么 AI 新消息？', triggerSummary: '群消息 · @演示助手',
       startedAt: now - 132 * 60e3, endedAt: now - 128 * 60e3, rounds: 3, webSearchCount: 1,
       activity: '', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(5, 14280, 1035), error: null, finishReason: 'stop',
       systemPrompt: SYSPROMPT,
-      userPrompt: '【群 AI 工具交流群 的最新消息】\n小鹿：@小鱼Bot 最近有什么 AI 新消息？\n\n（先联网核实再回答。）',
+      userPrompt: '【群 演示群·AI 工具 的最新消息】\n演示用户丁：@演示助手 最近有什么 AI 新消息？\n\n（先联网核实再回答。）',
       messages: [
         { role: 'assistant', content: '要聊"最近的新消息"必须先联网，不能凭印象说。' },
         { toolCall: { name: 'web_search', args: { query: '本周 AI 领域 重要发布' }, result: '返回 5 条结果（3 篇新闻 + 2 个官方公告）。', isError: false } },
@@ -474,7 +475,7 @@
   const RUNNING_STEPS = [
     { activity: '正在翻聊天记录…', rounds: 2, msg: { toolCall: { name: 'get_recent_messages', args: { count: 20 }, result: '（最近 20 条群消息已注入）周末活动在周六 14:00，地点未定。', isError: false } } },
     { activity: '正在查记忆…', rounds: 3, msg: { toolCall: { name: 'memory_query', args: { query: '周末活动' }, result: '命中 2 条：周六 14:00 线下分享；周日全天自由交流。', isError: false } } },
-    { activity: '正在联网核实地点…', rounds: 4, search: true, msg: { toolCall: { name: 'web_search', args: { query: 'AI 工具交流群 周六 活动 地点' }, result: '返回 3 条结果，已作为参考。', isError: false } } },
+    { activity: '正在联网核实地点…', rounds: 4, search: true, msg: { toolCall: { name: 'web_search', args: { query: '演示群·AI 工具 周六 活动 地点' }, result: '返回 3 条结果，已作为参考。', isError: false } } },
     { activity: '正在组织回复…', rounds: 4, msg: { role: 'assistant', content: '信息齐了：周六下午 2 点，地点还在等组织者确认。整理成两句话发到群里。' } }
   ];
 
@@ -490,18 +491,18 @@
   function currentRunning() { return pvSessions.find((s) => s.status === 'running'); }
 
   function pushNewRunningSession() {
-    const chatKeys = ['group:7366472001', 'group:918273645', 'private:10001', 'group:284590001'];
+    const chatKeys = ['group:1000000001', 'group:1000000003', 'private:10001', 'group:1000000002'];
     const chatKey = chatKeys[sim.runSeq % chatKeys.length];
     const triggers = [
-      '群消息：@小鱼Bot 在吗，问个事',
+      '群消息：@演示助手 在吗，问个事',
       '私聊消息：帮我总结下昨天聊的',
       '群消息（未 @）：机器人还没睡？',
-      '群消息：@小鱼Bot 讲个笑话'
+      '群消息：@演示助手 讲个笑话'
     ];
     pvSessions.unshift({
       id: `pv-run-${sim.runSeq}`, chatKey, status: 'running', stepIdx: 0,
       trigger: triggers[sim.runSeq % triggers.length],
-      triggerSummary: chatKey.startsWith('private') ? '私聊消息' : '群消息 · @小鱼Bot',
+      triggerSummary: chatKey.startsWith('private') ? '私聊消息' : '群消息 · @演示助手',
       startedAt: Date.now(), endedAt: null, rounds: 1, webSearchCount: 0,
       activity: '正在思考…', model: MODEL_ID, waitUntil: null,
       usage: mkUsage(1, 1850, 64), error: null, finishReason: null,
@@ -693,7 +694,7 @@
       // r42：补 diagnosis 字段 —— routes.js 未连接时会给出四种人话原因之一，
       // 「连接」页的诊断行与 OneBot 卡都读它。预览默认已连接（diagnosis 为空串），
       // 探针用外层 fetch 包装改写 connected:false 来测未连接分支。
-      onebot: (() => { const on = pvOnline(); return { connected: on, everConnected: on, diagnosis: on ? '' : '等待协议端上报连接', self: { nickname: '小鱼Bot', user_id: 12345670 } }; })(),
+      onebot: (() => { const on = pvOnline(); return { connected: on, everConnected: on, diagnosis: on ? '' : '等待协议端上报连接', self: { nickname: '演示助手', user_id: 2000000004 } }; })(),
       // ⚠️ 这几项必须给全：设置页「连接 QQ」与连接页都会读 ready/running/pid/dir/source。
       //    少给一项就会渲染出自相矛盾的画面（比如"运行中"却又提示"请先运行 npm run setup"）。
       // r90：ready 语义已变成"有能启动的 QQ"，所以 local 形态也是 ready:true ——

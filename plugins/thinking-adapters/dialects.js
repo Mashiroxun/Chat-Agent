@@ -24,7 +24,12 @@ const LOCAL_HOSTS = /^(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|host\.docker\.i
  */
 export const MODEL_RULES = [
   // 本地端点优先（域名命中就不管模型名了）
-  { dialect: 'ollama', host: LOCAL_HOSTS, model: null, supports: ['off', 'on'] },
+  // ⚠️ 2026-11-23 修（P1）：两条 host 相同的规则，旧实现第一条 ollama 永远命中，
+  //   local-openai（supports: []，本意“自建网关什么都不发”）不可达 —— 任何
+  //   127.0.0.1/localhost 的 OpenAI 兼容服务（llama.cpp / LM Studio / vLLM）
+  //   都会被塞 `think: true`，严格网关直接 400。现在 Ollama 只认默认 11434 端口，
+  //   其它本地端口一律落到 local-openai。
+  { dialect: 'ollama', host: LOCAL_HOSTS, port: 11434, model: null, supports: ['off', 'on'] },
   { dialect: 'local-openai', host: LOCAL_HOSTS, model: null, supports: [] },
 
   // DeepSeek 官方同时支持「开关」和「强度」（2026-11-12 按官方文档补 effort）。
@@ -36,6 +41,12 @@ export const MODEL_RULES = [
   // light 会发 reasoning_effort:low，既能省又不至于零思考。
   { dialect: 'deepseek', host: /deepseek\.com$/i, model: /deepseek.*(reasoner|thinking|v4|v3\.\d)/i, supports: ['off', 'on', 'effort'] },
   { dialect: 'deepseek', host: /deepseek\.com$/i, model: /deepseek/i, supports: ['off', 'on', 'effort'] },
+  // 2026-11-26 白板审查：中转站/自建网关域名不是 deepseek.com，但模型名仍是
+  // deepseek-*。没有 host:null 兜底时第二轮匹配落空，判成 generic → 思考参数
+  // 一个都不发（用户设置里选 off/on/强度全部静默失效），full 档缓存优化也失效。
+  // 其它家（qwen/glm/kimi/...）早有同类兜底，唯独 deepseek 漏了。
+  { dialect: 'deepseek', host: null, model: /deepseek.*(reasoner|thinking|v4|v3\.\d)/i, supports: ['off', 'on', 'effort'] },
+  { dialect: 'deepseek', host: null, model: /deepseek/i, supports: ['off', 'on', 'effort'] },
   // ── 千问（阿里云百炼 / DashScope）────────────────────────────────────
   // qwen4 起改用 reasoning_effort（low/medium/xhigh，默认 xhigh），且官方明确
   // **reasoning_effort 与 thinking_budget 不能同时设置**；qwen3.5~3.8 仍用
@@ -128,14 +139,28 @@ export function hostOf(baseUrl) {
   }
 }
 
+/** 取端点端口（默认端口也返回；解析不出返回空串）。 */
+export function portOf(baseUrl) {
+  const raw = String(baseUrl || '').trim();
+  if (!raw) return '';
+  try {
+    const u = new URL(raw.includes('://') ? raw : `http://${raw}`);
+    return u.port || (u.protocol === 'https:' ? '443' : '80');
+  } catch {
+    return '';
+  }
+}
+
 export function isLocalEndpoint(baseUrl) {
   const host = hostOf(baseUrl);
   return Boolean(host) && LOCAL_HOSTS.test(host);
 }
 
 export function isOllamaEndpoint(baseUrl) {
+  // 只有默认的 11434 端口才当 Ollama；本地其它端口（llama.cpp / LM Studio /
+  // vLLM）归 local-openai，不能发 Ollama 的 think 参数。2026-11-23 修。
   const host = hostOf(baseUrl);
-  return Boolean(host) && LOCAL_HOSTS.test(host);
+  return Boolean(host) && LOCAL_HOSTS.test(host) && portOf(baseUrl) === '11434';
 }
 
 /**
@@ -150,9 +175,11 @@ export function isOllamaEndpoint(baseUrl) {
  */
 export function detectDialect({ baseUrl = '', model = '' } = {}) {
   const host = hostOf(baseUrl) || String(baseUrl || '').toLowerCase();
+  const port = portOf(baseUrl);
   const id = String(model || '');
   const match = (rule) => {
     if (rule.host && !rule.host.test(host)) return false;
+    if (rule.port != null && String(rule.port) !== String(port)) return false;
     if (rule.model && !rule.model.test(id)) return false;
     return true;
   };
@@ -296,8 +323,14 @@ export function buildThinkingParams({ mode = 'auto', dialect = 'generic', effort
     case 'sensenova': {
       // off 用平台明确接受的 'none' 关闭思考；on 默认 low（不发 max/xhigh，实测会 400）。
       // 不动 temperature：关掉思考后采样参数重新生效，删掉会悄悄改变回复风格。
+      // 2026-11-25 修（P2）：平台只接受 low/medium/high/xhigh/none，而本插件
+      // 的 effort 词表含 minimal —— 旧实现直接透传，minimal 会触发 400。
+      // 与 deepseek / glm-forced 分支同口径，把 minimal 折叠为最低合法档 low。
       if (m === 'off') { params.reasoning_effort = 'none'; applied = true; }
-      else if (m === 'on') { params.reasoning_effort = eff || 'low'; applied = true; }
+      else if (m === 'on') {
+        params.reasoning_effort = (eff === 'minimal' || eff === 'low') ? 'low' : (eff || 'low');
+        applied = true;
+      }
       break;
     }
     case 'anthropic': {

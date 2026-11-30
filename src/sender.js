@@ -6,14 +6,43 @@
 import fs from 'node:fs';
 import { getConfig, DEFAULT_CONFIG, isChatAllowed } from './config.js';
 import { sleep, randInt, createSendChain, formatClockTime } from './util.js';
-import { mdToPlain, splitForQQ, unwrapStrayBrackets } from './md-to-plain.js';
+import { mdToPlain, splitForQQ, unwrapStrayBrackets, humanizeChatText } from './md-to-plain.js';
 import { logger } from './logger.js';
 import { noteSendRejected } from './ban-state-client.js';
-import { withinWindow } from './elapsed.js';
+import { withinWindow, expiredSince } from './elapsed.js';
 
 // 限频回退值统一取自 DEFAULT_CONFIG，杜绝"代码默认 80 / 回退值 8 / UI 回退 8"三处打架。
 const DEFAULT_MAX_PER_MINUTE = DEFAULT_CONFIG.send.maxPerMinute;
 const DEFAULT_MAX_PER_HOUR = DEFAULT_CONFIG.send.maxPerHour;
+
+/**
+ * 发送结果是否“不确定”：响应超时/连接被掐断时，协议端可能已经收完并发出去了。
+ * 这种情况绝不能在同一调用里再走一次 base64 回退 —— 否则群里会出现两份。
+ * 文本路径一直是“标记后抛错”，图片/媒体/表情必须同口径。
+ *
+ * 2026-11-28 修（P3）：不含 ETIMEDOUT —— TCP connect 超时是"根本连不上"，
+ * 不可能已经送达；把它算成"不确定"会让图片/表情被误标记为已发，8 秒内重试
+ * 直接被去重拒绝，表现成"图丢了"。
+ */
+function isAmbiguousSendError(error) {
+  return /超时|timeout|timed out|ECONNRESET|socket hang up|EPIPE/i
+    .test(String(error?.message ?? error));
+}
+
+/**
+ * 长消息分片的去重指纹（2026-11-26 终审 P2）。
+ * 为什么要指纹而不是直接拿原文：原文可能有几十万字，直接拼进 Map 的 key
+ * 会长时间占住大块内存；这里用「长度 + FNV-1a 32 位」标识整条原文，
+ * 再加上分片序号，保证同一条消息的不同分片互不判重、跨调用重试仍能判重。
+ */
+function fragmentFingerprint(wholeText) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < wholeText.length; i++) {
+    h ^= wholeText.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return `${wholeText.length}:${h.toString(16)}`;
+}
 
 /**
  * 本地路径 → OneBot 能识别的 file URI。
@@ -49,6 +78,13 @@ function fileUriToPath(uri) {
     const u = new URL(uri);
     let p = decodeURIComponent(u.pathname);
     if (/^\/[A-Za-z]:[\\/]/.test(p)) p = p.slice(1);   // file:///C:/... → C:/...
+    // 2026-11-25 修（P2）：UNC 路径生成的 file://server/share/a.png 里，
+    // host 是 server、pathname 只有 /share/a.png。旧实现只看 pathname →
+    // 返回 /share/a.png，base64 回退时 existsSync 为 false、静默失效。
+    // 把主机名拼回成 \\server\share\a.png（Node 的 fs 认这个格式）。
+    if (u.host && !/^[A-Za-z]:$/.test(u.host)) {
+      return `\\\\${u.host}${p.replace(/\//g, '\\')}`;
+    }
     return p;
   } catch {
     return '';
@@ -95,6 +131,22 @@ export class SendQueue {
     hour.push(now);
     this.minuteTimes.set(chatKey, minute);
     this.hourTimes.set(chatKey, hour);
+    return now;   // 供 #refundRate 在发送失败时精确回滚
+  }
+
+  /**
+   * 2026-11-29 BUGHUNT-Z1 BUG-3（P2）：发送失败时回滚本次配额。
+   * 原实现 #checkRate 在发送前扣配额、失败不回滚 —— 引用/at 畸形导致整批失败时，
+   * 几次重试就把分钟配额打光，之后正常消息也被限流（会话"锁死"一分钟）。
+   */
+  #refundRate(chatKey, ts) {
+    if (!Number.isFinite(ts)) return;
+    const dropOne = (arr) => {
+      const i = arr.lastIndexOf(ts);
+      if (i >= 0) arr.splice(i, 1);
+    };
+    dropOne(this.minuteTimes.get(chatKey) || []);
+    dropOne(this.hourTimes.get(chatKey) || []);
   }
 
   /**
@@ -108,9 +160,12 @@ export class SendQueue {
   #dedupeWindow() {
     const raw = getConfig().send?.dedupeWindowMs;
     // 0 是明确的关闭值，不能用 `|| 8000` 把它误当默认值。
-    if (raw === null || raw === undefined || raw === '') return 8000;
+    // 2026-11-29 BUGHUNT-Z1 BUG-1（P2）：默认 8 秒短于"部分失败 → 模型稍后重试"的
+    //   实际间隔（探针实测 10.5 秒），重发整条时已送达的分片全部重发 → 群里刷屏。
+    //   放大到 30 秒覆盖典型重试节奏；仍可经 send.dedupeWindowMs 调整（0 关闭）。
+    if (raw === null || raw === undefined || raw === '') return 30000;
     const n = Number(raw);
-    return Number.isFinite(n) ? Math.max(0, n) : 8000;
+    return Number.isFinite(n) ? Math.max(0, n) : 30000;
   }
 
   /**
@@ -118,8 +173,8 @@ export class SendQueue {
    * ⚠️ 绝不在发送前记账 —— 发送失败（OneBot 报错/限频）的消息必须允许重试，
    * 提前记账会把合法重试误判为重复、导致消息静默丢失。
    */
-  #isDuplicate(chatKey, text) {
-    const win = this.#dedupeWindow();
+  #isDuplicate(chatKey, text, windowMs = null) {
+    const win = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : this.#dedupeWindow();
     if (!win) return false;
     const last = this.recentSent.get(`${chatKey}::${String(text)}`);
     return Boolean(last && withinWindow(last, win));
@@ -134,7 +189,7 @@ export class SendQueue {
     // 顺手清理过期条目，避免 Map 无限增长
     if (this.recentSent.size > 500) {
       for (const [k, t] of this.recentSent) {
-        if (now - t > win) this.recentSent.delete(k);
+        if (expiredSince(t, win, now)) this.recentSent.delete(k);   // 2026-11-27：时钟回拨安全
       }
     }
   }
@@ -182,7 +237,9 @@ export class SendQueue {
     const cfg = getConfig().send;
     const min = Math.max(200, Number(cfg.minGapMs) || 1000);
     const max = Math.max(min, Number(cfg.maxGapMs) || 3000);
-    if (isLast) return 0;
+    // 2026-11-29 BUGHUNT-Z1 BUG-5（P3）：末片此前零间隔，与前一片几乎同毫秒到达，
+    //   群里看起来像"一口气刷两条"。给末片也留一个较小的间隔（单片发送不受影响）。
+    if (isLast) return Math.max(200, Math.floor(min * 0.4));
     const byLength = Math.min(8000, (String(text || '').length) * (Number(cfg.byLengthMs) || 20));
     return Math.min(15000, Math.max(min, randInt(min, max) * 0.5 + byLength * 0.5));
   }
@@ -216,8 +273,14 @@ export class SendQueue {
     if (!list.length) throw new Error('消息列表为空');
     const hardSplitAt = Number(getConfig().send?.hardSplitAt) || 0;
     const parts = [];
+    // 2026-11-29 BUGHUNT-Z1 BUG-4（P3）：去重键此前只有正文，不含 @/引用 ——
+    //   "发同样的话但 @ 不同人"会被判成重复、静默丢掉 @，回执却报成功。
+    //   把 @ 对象与引用目标一并纳入指纹。
+    // （审查员另提"同批同文只发一条"为 BUG-7，但现有语义与测试都要求批内相同文本
+    //   只发一次 —— 模型重复传同样内容更可能是失误，保留去重，不采纳。）
+    const atReplyFp = `@${options.atUserId ?? ''}|r${options.replyToMessageId ?? ''}`;
     for (const m of list) {
-      const plain = this.plainTextFor(String(m ?? ''));
+      const plain = humanizeChatText(this.plainTextFor(String(m ?? '')));
       if (!plain) continue;
       // 兜底剥壳（2026-10-20）：模型偶尔照着上下文里的 [图片]/[引用…] 媒体标记，
       // 把自己的整条回复包进一层方括号（实锤：send_message 参数 "[那不就是纯躺平了]"）。
@@ -226,38 +289,88 @@ export class SendQueue {
       // 最后防线：任何上游畸形路径漏下来的 "[object Object]" 到这儿直接拦掉，
       // 用户永远不该在 QQ 里看到这串字符。全被拦 → 下方抛"消息内容为空"回给模型。
       if (/^\[object Object\]$/.test(cleaned)) continue;
-      if (hardSplitAt > 0 && cleaned.length > hardSplitAt) parts.push(...this.splitTextFor(cleaned, hardSplitAt));
-      else parts.push(cleaned);
+      if (hardSplitAt > 0 && cleaned.length > hardSplitAt) {
+        // 2026-11-26 终审（P2）：分片的去重键必须带“原消息 + 分片序号”。
+        //   只按分片文本去重时，12000 个相同字符切成 3 段会互相判重，
+        //   结果只发第 1 段却报告 3 段已发（静默丢内容）。原文用指纹代替，
+        //   避免超长文本常驻去重 Map。
+        const wholeFp = fragmentFingerprint(cleaned);
+        this.splitTextFor(cleaned, hardSplitAt).forEach((text, partIndex) => {
+          parts.push({ text, dedupeKey: `${wholeFp}${atReplyFp}#${partIndex}` });
+        });
+      } else {
+        // 未切分的短消息沿用原文做键：与历史行为一致（同文窗口内只发一次）。
+        parts.push({ text: cleaned, dedupeKey: `${cleaned}${atReplyFp}` });
+      }
     }
     if (!parts.length) throw new Error('消息内容为空');
 
     const chain = this.#chain(chatKey);
     const promises = [];
+    // 2026-11-28：允许调用方为这一批单独放大去重窗口（提醒重试用）。
+    //   默认不传 → 仍按 send.dedupeWindowMs。
+    const dedupeWindowMs = Number(options.dedupeWindowMs) > 0 ? Number(options.dedupeWindowMs) : null;
+    // 2026-11-27 BUGHUNT-T2 BUG-3：@ / 引用只在"第一片实际发出"时挂，
+    // 而不是固定挂在 i===0。原实现里若第 0 片被去重跳过，整批的 @ 与 reply
+    // 就一起消失（后续片 i!==0 不带），机器人回复变成"自说自话"。
+    let atReplyPending = Boolean(options.atUserId || options.replyToMessageId != null);
     for (let i = 0; i < parts.length; i++) {
-      const text = parts[i];
+      const { text, dedupeKey } = parts[i];
       const isLast = i === parts.length - 1;
-      const gap = this.#gap(text, isLast);
+      // 单片发送不引入额外延迟；多片时末片也留一个小间隔（Z1 BUG-5）
+      const gap = parts.length === 1 ? 0 : this.#gap(text, isLast);
       promises.push(chain(async () => {
-        this.#checkRate(chatKey);
-        if (gap > 0) await sleep(gap);
+        // 2026-11-19 修（第九轮 P3-6）：白名单闸在链内**复查**。原实现只在入队前
+        // 查一次（#ensureAllowed），链内闭包只调 #checkRate —— 多段发送的间隙里
+        // 群被移出白名单，剩余段照发。其余 8 个出站方法全部在链内复查，唯此一处
+        // 例外（回归型缺口）。失败按该段失败记录；**其余段仍会继续尝试**（各自
+        // 独立记失败），不会因为一段失败就丢弃后面的内容。
+        this.#ensureAllowed(chatKey);
         // 发送去重：窗口期内 identical 文本跳过（防模型重复调用/超时重试造成的重复发言）
         //
         // ⚠️ `options.dedupe === false` 可关掉（2026-10-08 加）：
         //   "进度提示"这类内容**天生就该重复**（开发模式的「正在连接 X…」每轮都发同一句），
         //   走默认去重会被 8 秒窗口静默吃掉 —— 表现就是"有时有提示、有时没有"。
         //   调用方（插件 notify）自己负责限流，所以这里放行是安全的。
+        // 去重判定放在等待之前：命中重复就不该白等这一段 gap（长消息分段时最明显）。
         const dedupeOn = options.dedupe !== false;
-        if (dedupeOn && this.#isDuplicate(chatKey, text)) {
-          console.warn(`[sender] 跳过重复消息（${this.#dedupeWindow()}ms 内已发过相同内容）：${String(text).slice(0, 30)}`);
+        if (dedupeOn && this.#isDuplicate(chatKey, dedupeKey, dedupeWindowMs)) {
+          console.warn(`[sender] 跳过重复消息（${dedupeWindowMs || this.#dedupeWindow()}ms 内已发过相同内容）：${String(text).slice(0, 30)}`);
           return { text, messageId: null, at: formatClockTime(Date.now()), deduped: true };
         }
-        const data = await this.onebot.sendText(kind, id, text, {
-          replyToMessageId: i === 0 ? options.replyToMessageId : null, // 引用挂在第一条上：回的就是那条
-          atUserId: i === 0 ? options.atUserId : null
-        });
+        // BUGHUNT-T2 BUG-2：限流判定放在去重之后 —— 被去重跳过的消息不该消耗配额，
+        // 否则配额耗尽时连"本应无害跳过"的重复消息都抛频率超限，诱发模型重试风暴。
+        const rateTs = this.#checkRate(chatKey);
+        if (gap > 0) await sleep(gap);
+        let data;
+        // BUGHUNT-T2 BUG-3：@/引用挂到"第一片真正发出的"分片上。
+        // 这里在发之前读取 pending（此时前面若有被去重的片，pending 仍为 true）。
+        const attachAtReply = atReplyPending;
+        try {
+          data = await this.onebot.sendText(kind, id, text, {
+            replyToMessageId: attachAtReply ? options.replyToMessageId : null,
+            atUserId: attachAtReply ? options.atUserId : null
+          });
+        } catch (error) {
+          // Z1 BUG-3：失败的发送不该消耗配额（原实现回滚缺失 → 重试几次就打光配额、
+          // 连累后续正常消息被限流）。
+          this.#refundRate(chatKey, rateTs);
+          // ⚠️ 2026-11-23 修（P2）：发送超时/连接中断时，消息**可能已经送达**
+          //   （协议端收完 body、正在上传腾讯，只是响应没回来）。旧实现只在成功
+          //   后记去重窗口，上层重试会再发一遍 → 群里两条一样的话。
+          //   对"结果不确定"的失败先占住去重窗口；确定性失败（被拒/未连接）不占，
+          //   避免把真正没发出去的补救也挡掉。
+          if (dedupeOn && /超时|timeout|timed out|ECONNRESET|socket hang up|EPIPE/i.test(String(error?.message ?? error))) {
+            this.#markSent(chatKey, dedupeKey);
+            console.warn(`[sender] 发送结果不确定（${String(error?.message ?? error).slice(0, 80)}），已记入去重窗口防止重试重复发送`);
+          }
+          throw error;
+        }
+        // 发送成功后才消费 @/引用标记；失败时留给下一片重试挂上
+        if (attachAtReply) atReplyPending = false;
         // 只有 OneBot 成功返回后才记入去重窗口；关了去重的也不记账
         //（否则这一条会把后续同文的正常发送一起挡掉）
-        if (dedupeOn) this.#markSent(chatKey, text);
+        if (dedupeOn) this.#markSent(chatKey, dedupeKey);
         const ts = Date.now();
         this.store.appendSelf(chatKey, { text, ts, mid: data?.message_id ?? null });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
@@ -275,7 +388,7 @@ export class SendQueue {
       // 原先 failed 里只有 error，没有任何定位信息。
       // raw：保留原始错误对象（带 retcode 等结构化字段），F4 禁言签名识别要用 ——
       // 聚合成字符串后 retcode 就丢了，只能靠 message 兜底匹配。
-      else failed.push({ index: i, text: parts[i], error: String(r.reason?.message ?? r.reason), raw: r.reason ?? null });
+      else failed.push({ index: i, text: parts[i].text, error: String(r.reason?.message ?? r.reason), raw: r.reason ?? null });
     }
     // 部分成功也要让调用方知道：原先只在"全败"时抛错，部分成功会静默丢消息
     if (failed.length > 0) {
@@ -321,6 +434,15 @@ export class SendQueue {
     const chain = this.#chain(chatKey);
     return chain(async () => {
       this.#ensureAllowed(chatKey);   // 白名单硬闸
+      // 2026-11-26 白板审查（P2）：sendImage / sendMedia 都有跨调用去重 + 超时占窗，
+      // 唯独表情漏了 —— 弱模型在 8s 窗口内两次发同一张、或超时后重试，群里会出两张。
+      // 与文件头「图片/媒体/表情必须同口径」的声明对齐：键用稳定的表情 id，
+      // 没有 id 时退回图片地址（与 sendImage 的 dedupeKey 口径一致）。
+      const primary = String(sticker.url || '').trim();
+      const dedupeKey = String(sticker.id || primary || sticker.md5 || '');
+      if (this.#isDuplicate(chatKey, `__sticker__${dedupeKey}`)) {
+        throw new Error('这张表情刚刚发过，已跳过（避免重复刷屏）');
+      }
       this.#checkRate(chatKey);
       await sleep(randInt(600, 1500)); // 发表情前真人式的短暂停顿
       // ── 发送回退链（修"表情包经常发送失败"）────────────────────────────
@@ -336,12 +458,22 @@ export class SendQueue {
         atUserId: options.atUserId ?? null
       });
       let data;
-      const primary = String(sticker.url || '').trim();
       if (!primary) throw new Error(`表情 ${sticker.id} 没有可发送的图片地址`);
-      const isFile = primary.toLowerCase().startsWith('file:///');
+      // 2026-11-28 修（审查 P3）：只认 file:///（三斜杠）时，UNC 形态
+      // file://server/share/... 被当成"http 直链"走 get_image/safeFetchBinary
+      // 回退（对 file:// 必败），base64 兜底（fileUriToPath 已支持 UNC）没机会跑。
+      const isFile = primary.toLowerCase().startsWith('file://');
       try {
         data = await sendVia(primary);
       } catch (firstError) {
+        // 2026-11-26 外部审查（P2）：超时/连接中断可能已送达，直接抛，不再走
+        //   get_image / base64 回退 —— 否则同一张表情会在本次调用里发两次。
+        // 白板审查补：与 sendImage/sendMedia 同口径，抛出前先占住去重窗口，
+        // 避免调用方重试时再发一张（结果不确定 = 可能已经送出去了）。
+        if (isAmbiguousSendError(firstError)) {
+          this.#markSent(chatKey, `__sticker__${dedupeKey}`);
+          throw firstError;
+        }
         if (isFile) {
           // 本地文件被协议端拒绝（跨机/沙箱读不到本机路径、权限不足）：我们手里
           // 就有字节，读回来走 base64 内联 —— 与 sendImage 一致，不该比 http 还脆弱。
@@ -382,6 +514,7 @@ export class SendQueue {
         }
       }
       const ts = Date.now();
+      this.#markSent(chatKey, `__sticker__${dedupeKey}`);   // 成功才记账（与发图/媒体同口径）
       this.store.appendSelf(chatKey, { text: `[表情包:${sticker.desc || sticker.localNote || sticker.id}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: `[表情包]`, messageId: data?.message_id ?? null, sticker: sticker.id });
       return { message_id: data?.message_id ?? null };
@@ -434,9 +567,17 @@ export class SendQueue {
       try {
         data = await this.onebot.sendImage(kind, id, ref, {
           replyToMessageId: options.replyToMessageId ?? null,
-          atUserId: options.atUserId ?? null
+          atUserId: options.atUserId ?? null,
+          caption: options.caption ?? ''
         });
       } catch (error) {
+        // 2026-11-26 外部审查（P2）：超时/连接中断是“结果不确定”（可能已送达）。
+        //   旧实现先标记去重、**仍继续**走 base64 回退，本次调用就会再发一张；
+        //   去重窗口挡不住内部的第二次发送。这里与文本路径对齐：标记后直接抛。
+        if (isAmbiguousSendError(error)) {
+          this.#markSent(chatKey, `__img__${dedupeKey}`);
+          throw error;
+        }
         // 本地路径被协议端拒绝（跨机 / 沙箱读不到本机路径 / 权限不足）：分级兜底 ——
         // 1) 手里就有字节，读回来转 base64 内联（与 sendSticker 对称，上限 15MB）；
         // 2) 否则若调用方还给了 dataUrl 备份，用 base64 内联（原行为，不能丢）；
@@ -450,7 +591,8 @@ export class SendQueue {
               this.log?.(`[sender] 本地图片路径发送失败（${error?.message ?? error}），改 base64 发送`);
               data = await this.onebot.sendImage(kind, id, `base64://${buf.toString('base64')}`, {
                 replyToMessageId: options.replyToMessageId ?? null,
-                atUserId: options.atUserId ?? null
+                atUserId: options.atUserId ?? null,
+                caption: options.caption ?? ''
               });
             }
           } catch { /* 读不到就走下面的 dataUrl 回退 */ }
@@ -458,7 +600,8 @@ export class SendQueue {
             this.log?.(`本地路径发送失败（${error?.message ?? error}），回退 base64 重试一次`);
             data = await this.onebot.sendImage(kind, id, dataUrl, {
               replyToMessageId: options.replyToMessageId ?? null,
-              atUserId: options.atUserId ?? null
+              atUserId: options.atUserId ?? null,
+              caption: options.caption ?? ''
             });
           }
           if (!data) throw error;
@@ -468,7 +611,8 @@ export class SendQueue {
           this.log?.(`本地路径发送失败（${error?.message ?? error}），回退 base64 重试一次`);
           data = await this.onebot.sendImage(kind, id, dataUrl, {
             replyToMessageId: options.replyToMessageId ?? null,
-            atUserId: options.atUserId ?? null
+            atUserId: options.atUserId ?? null,
+            caption: options.caption ?? ''
           });
         }
       }
@@ -517,6 +661,12 @@ export class SendQueue {
       try {
         data = await this.onebot.sendSegments(kind, id, segs);
       } catch (error) {
+        // 2026-11-26 外部审查（P2）：同 sendImage —— 超时可能已送达，标记后直接抛，
+        //   不能在本调用里再走 base64 重发（否则同一段媒体发两份）。
+        if (isAmbiguousSendError(error)) {
+          this.#markSent(chatKey, `__media__${dedupeKey}`);
+          throw error;
+        }
         // 本地文件段被协议端拒绝（跨机 / 沙箱读不到本机路径）：把其中的图片段读回字节
         // 转 base64 内联重发一次 —— 与 sendImage/sendSticker 对称。视频/音频/文件段内联
         // base64 会过大（可能上百 MB，撞发送超时），不做内联、保持原段；若整体仍失败则
@@ -582,7 +732,11 @@ export class SendQueue {
       const data = await this.onebot.sendPoke(kind, id, targetUserId);
       const ts = Date.now();
       const target = kind === 'group' && targetUserId != null ? ` ${targetUserId}` : '对方';
-      this.store.appendSelf(chatKey, { text: `[拍一拍] 你拍了拍${target}`, ts, mid: data?.message_id ?? null });
+      // 2026-11-26：自己的拍一拍记录必须用第一人称。旧文案「你拍了拍X」在
+      // 【过去状态】里会渲染成「我：[拍一拍] 你拍了拍 X」—— 视角自相矛盾，
+      // 模型会以为是别人拍的/自己没拍成，进而重复拍。与收到的
+      // 「[拍一拍] X 拍了拍 我」保持同一视角。
+      this.store.appendSelf(chatKey, { text: `[拍一拍] 我拍了拍${target}`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: `[拍一拍]${target}`, messageId: null });
       return data;
     });
@@ -607,7 +761,11 @@ export class SendQueue {
       const data = await this.onebot.setMsgEmojiLike(messageId, emojiId, set);
       const ts = Date.now();
       const action = set ? '点了表情' : '取消了表情';
-      this.store.appendSelf(chatKey, { text: `[表情回应] 你给 #${messageId} ${action} ${emojiId}`, ts, mid: null });
+      // 2026-11-26 修（P3）：这是机器人**自己**做的动作，appendSelf 后下一轮
+      // 会渲染成「我：[表情回应] 你给 …」—— 第一/二人称冲突，模型会把自身行为
+      // 误读成他人行为。与 :672 的 poke（「我拍了拍」）以及 prompt.js 的
+      // `m.self ? '我' : …` 统一口径。
+      this.store.appendSelf(chatKey, { text: `[表情回应] 我给 #${messageId} ${action} ${emojiId}`, ts, mid: null });
       this.onSent?.({ chatKey, text: `[表情回应] #${messageId}`, messageId: null });
       return data;
     });
@@ -622,6 +780,14 @@ export class SendQueue {
    *   ② 归属校验不在这里做。协议端只认 message_id、不管是谁的，所以"只能撤自己的"
    *      必须由调用方（recall_message 工具）用 store 里的 self 标记先挡一道。
    */
+  /** 清掉某会话的全部去重记录（撤回后允许原样重发同一句）。 */
+  #clearDedupe(chatKey) {
+    const prefix = `${chatKey}::`;
+    for (const k of this.recentSent.keys()) {
+      if (k.startsWith(prefix)) this.recentSent.delete(k);
+    }
+  }
+
   recall(chatKey, messageId) {
     const chain = this.#chain(chatKey);
     return chain(async () => {
@@ -629,12 +795,16 @@ export class SendQueue {
       await sleep(randInt(120, 400));
       const data = await this.onebot.deleteMsg(messageId);
       const ts = Date.now();
+      // 2026-11-29 BUGHUNT-Z1 BUG-2（P2）：撤回后不清去重窗口 —— 用户/模型紧接着
+      //   重发同一句时，#isDuplicate 命中、回执写 deduped:true 并提示"不要重试"，
+      //   消息永久消失（一字节不达）。撤回意味着"这条不算了"，必须允许重发。
+      this.#clearDedupe(chatKey);
       // 主动在本地标记撤回，**不依赖协议端回推 recall 事件**：
       // 自己撤自己的消息，服务端未必推 group_recall，等不到事件的话那条消息
       // 会一直留在存档里喂给模型，它下一轮还在引用一句群里已经看不见的话。
       try { this.store.markRecalled(chatKey, messageId); } catch { /* 不在存档里就算了 */ }
       // 留档：不写这条的话，下一轮读历史会以为那条消息还在群里
-      this.store.appendSelf(chatKey, { text: `[撤回] 你撤回了 #${messageId}`, ts, mid: null });
+      this.store.appendSelf(chatKey, { text: `[撤回] 我撤回了 #${messageId}`, ts, mid: null });
       this.onSent?.({ chatKey, text: `[撤回] #${messageId}`, messageId: null });
       return data;
     });

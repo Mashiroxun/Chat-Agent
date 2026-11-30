@@ -233,3 +233,25 @@ test('status 走通一遍：单个 QQ → can-inject，且带上目标昵称', a
   assert.equal(s.stage, STAGE.CAN_INJECT);
   assert.equal(s.target.nickname, '小号');
 });
+
+test('connect：输入密码错误但配置旧密码成功时，不覆盖保存的旧密码（2026-11-22 修 P1）', async () => {
+  const logins = [];
+  const { onboard, saved } = makeOnboard({
+    config: { webui: { password: 'correct-pw' } },
+    client: {
+      login: async (pw) => {
+        logins.push(pw);
+        return pw === 'correct-pw'
+          ? { ok: true, kind: LOGIN_KIND.OK, token: 'tk', mustChangePassword: false }
+          : { ok: false, kind: STAGE.NEED_PASSWORD };
+      },
+      processes: async () => ({ ok: true, list: [proc()] }),
+      load: async () => ({ ok: true, process: proc({ injected: true }) }),
+      unload: async () => ({ ok: true })
+    }
+  });
+  const r = await onboard.connect({ password: 'typo-pw' });
+  assert.equal(r.ok, true);
+  assert.deepEqual(logins.slice(0, 2), ['typo-pw', 'correct-pw']);
+  assert.equal(saved.webui.password, 'correct-pw');
+});

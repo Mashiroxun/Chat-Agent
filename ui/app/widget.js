@@ -6,6 +6,13 @@
 //     页面与主进程之间不架 IPC 桥（少一个桥就少一类"渲染进程指哪打哪"的面）。
 //   · 所有 DOM 查询都做空值兜底：卡片在窗口极小/显示异常时也不该整页抛白。
 'use strict';
+// 2026-11-27：时钟回拨安全的窗口判据（等价于 src/elapsed.js 的 withinWindow）。
+// ⚠️ classic script 共享全局词法环境，顶层 const 同名会 SyntaxError（收敛复核 P1），
+//    故用 window 属性幂等定义，调用处一律写 window.__elapsedWithin(...)。
+if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function') {
+  window.__elapsedWithin = (at, ms, t) => { const d = (t === undefined ? Date.now() : t) - Number(at); return Number.isFinite(d) && d >= 0 && d < ms; };
+}
+
 (function () {
   const $ = (id) => document.getElementById(id);
 
@@ -73,7 +80,7 @@
     // 但它同时会吃掉主进程 widget:prefs-changed 推送带来的那次补拉 ——
     // 用户拖完设置页滑条，推送到了、去重还没过期，卡片继续不更新。
     // 主进程现在只在配置真的变了才推，1000ms 已经足够挡掉重复请求。
-    if (!force && now - lastPrefsAt < 1000) return;   // 1s 内不重复拉
+    if (!force && window.__elapsedWithin(lastPrefsAt, 1000, now)) return;   // 1s 内不重复拉（2026-11-27 时钟回拨安全）
     lastPrefsAt = now;
     try {
       const res = await fetch('/api/config', { headers: { 'x-console-token': CONSOLE_MARKER } });
@@ -249,22 +256,33 @@
    *  这种时候弹菜单用户是看不见的 —— 先把它展开，下次右键才是菜单。 */
   function mostlyOffScreen() {
     try {
-      const sw = window.screen?.availWidth || window.screen?.width || 0;
-      const sh = window.screen?.availHeight || window.screen?.height || 0;
+      const scr = window.screen || {};
+      const sw = scr.availWidth || scr.width || 0;
+      const sh = scr.availHeight || scr.height || 0;
       if (!sw || !sh) return false;
-      const x = window.screenX || 0;
-      const y = window.screenY || 0;
-      return (x + window.innerWidth < 40) || (y + window.innerHeight < 40)
-        || (x > sw - 40) || (y > sh - 40);
+      // 2026-11-29 修（审查 P2）：screenX/Y 是**桌面全局**坐标，availWidth/Height
+      // 是窗口**所在屏幕自己的**尺寸 —— 多显示器上副屏原点非 0（如 1920、-1080），
+      // 直接比会把完整可见的窗口误判成"基本在屏幕外"，右键菜单在副屏上永远
+      // 打不开（主屏原点恒 0,0 不受影响）。先把全局坐标平移回当前屏的局部坐标
+      //（availLeft/Top 是该屏在桌面上的原点）再套 40px 阈值。
+      const lx = (window.screenX || 0) - (scr.availLeft || 0);
+      const ly = (window.screenY || 0) - (scr.availTop || 0);
+      return (lx + window.innerWidth < 40) || (ly + window.innerHeight < 40)
+        || (lx > sw - 40) || (ly > sh - 40);
     } catch { return false; }
   }
 
   function openMenu() { const m = menuEl(); if (!m) return; renderMenu(); m.hidden = false; }
-  function closeMenu() {
+  // 2026-11-25 修（逐行补审 P2）：右键关菜单时不能清掉去重时间戳。
+  // 一次右键会先后触发 mousedown(button=2) 与 contextmenu 两个监听：
+  // 第一个 closeMenu() 若把 menuToggleAt 清零，第二个就会绕过 300ms 去重，
+  // 把刚关掉的菜单又打开 —— 用户右键再也关不掉。
+  // keepDebounce=true 用于"右键关闭"路径（保留时间戳挡住同伴事件）；
+  // 点菜单项 / Escape / 移出窗boundary仍传 false，清零以便用户马上能再右键开。
+  function closeMenu(keepDebounce = false) {
     const m = menuEl();
     if (m) m.hidden = true;
-    // 点了菜单项而关闭的：清掉去重窗口，用户马上再右键要能立刻开
-    menuToggleAt = 0;
+    if (!keepDebounce) menuToggleAt = 0;
   }
 
   /** 经桥改设置。失败不抛给页面（下次轮询会用真值覆盖回来）。 */
@@ -294,9 +312,9 @@
     // "两条都到 → 开了又立刻关"变成"点了没反应"。
     const toggleMenu = () => {
       const now = Date.now();
-      if (now - menuToggleAt < 300) return;
+      if (window.__elapsedWithin(menuToggleAt, 300, now)) return;
       menuToggleAt = now;
-      if (menuOpen()) { closeMenu(); return; }
+      if (menuOpen()) { closeMenu(true); return; }   // 2026-11-25：保留去重，挡住同伴的 contextmenu/mousedown
       // 收起态（只剩一条缝）时右键 = 先展开：菜单开在屏幕外等于没有
       if (mostlyOffScreen()) { widgetCommand('expand'); return; }
       openMenu();

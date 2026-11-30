@@ -145,6 +145,18 @@ function openPersonaHelpModal() {
     </div>`;
 }
 
+/**
+ * 会话设置右栏里的“切换/使用/删除人设”重画时，必须沿用当前宿主与 compact 模式。
+ * 2026-11-23 修（P2）：旧代码直接 renderPersonasPage()，会把右栏画成完整页版式，
+ * 并继承主页面的筛选（刚启用的人设在“未使用”档下直接消失）。
+ */
+function rerenderPersonasAfterChange(keepScroll = false) {
+  const box = personasHost || personaHostEl();
+  if (!box) return;
+  const compact = box.id !== 'personas-page';
+  renderPersonasPage({ box, compact, keepScroll });
+}
+
 function renderPersonasPage(opts) {
   const o = opts || {};
   const box = o.box || personaHostEl();
@@ -325,7 +337,7 @@ function renderPersonasPage(opts) {
       ${perChatActive ? `<div class="hint" style="color:var(--orange);margin:0 0 12px">⚠️ 有 <b>${perChatActive}</b> 个会话配了独立人设（优先级高于全局）—— 在这里切换对它们<b>不生效</b>，要改得去那个会话的设置里改。</div>` : ''}
       ${ownerOn ? '<div class="hint" style="color:var(--orange);margin:0 0 12px">⚠️ 主人识别插件已启用「主人专属人设」—— 主人发言时优先用它，这里的切换对主人<b>不生效</b>。</div>' : ''}
       ${overrideNoRole ? '<div class="hint" style="color:var(--orange);margin:0 0 12px">⚠️ 你覆盖了<b>系统提示词</b>，但里面没有 <code>{roleText}</code> 占位符 —— 人设正文没有注入点，<b>在这里切换不会有任何效果</b>。去「设置 → 人设与记忆」把占位符加回去。</div>' : ''}
-      ${filterBar}
+      ${compact ? '' : filterBar}
       <div class="ps-grid">${cards || `<div class="empty-hint" style="grid-column:1/-1">${
         all.length ? '这一档里没有条目。' : '还没有任何人设 —— 去「人设下载」装一个，或点上面「＋ 添加人设」自己写一个。'
       }</div>`}</div>
@@ -377,9 +389,14 @@ function personaStatOf() {
 
 async function loadPersonasPage(opts) {
   const force = !!(opts && opts.force);
-  const compact = !!(opts && opts.compact);
-  const box = (opts && opts.box) || document.getElementById('personas-page');
+  // ⚠️ 2026-11-20 修（P1）：默认宿主原来写死 #personas-page —— 在「会话设置」右栏
+  //    （compact 渲染）里删除/编辑完，操作后的 loadPersonasPage({force:true}) 会
+  //    把 personasHost 改回后台那个**隐藏**的人设页，且 compact 也丢了：
+  //    右栏那张卡不消失、后续开关全部画到看不见的页面上。
+  //    默认改为「当前可见的宿主」，compact 随宿主推断（右栏 = 非页面容器）。
+  const box = (opts && opts.box) || personaHostEl();
   if (!box) return;
+  const compact = (opts && opts.compact != null) ? !!opts.compact : (box.id !== 'personas-page');
   personasHost = box;
   bindPersonasPage(box);
 
@@ -416,6 +433,9 @@ function bindPersonasPage(host) {
     // 状态筛选（全部 / 使用中 / 未使用）
     const flt = e.target.closest('[data-ps-filter]');
     if (flt) {
+      // 2026-11-25 修（P2）：compact（会话设置右栏）不参与筛选 —— 否则无参
+      //   renderPersonasPage() 会把完整页版式画进窄栏，并污染全局 personasFilter。
+      if (box.id !== 'personas-page') return;
       if (personasFilter !== flt.dataset.psFilter) {
         personasFilter = flt.dataset.psFilter;
         renderPersonasPage();
@@ -537,7 +557,13 @@ function personaApplyPatch(tpl) {
 }
 
 async function personaUseInstalled(id, btn) {
-  if (personasSwitching) return;
+  // 2026-11-29（S2-6）：与卡片开关同族 —— 上一次切换未回来时静默 return，
+  //   用户点别的卡毫无反应、按钮也没被禁用。给提示并把列表画回真实状态。
+  if (personasSwitching) {
+    personaToast('上一次切换还在处理中，请稍候再点', 'warn');
+    rerenderPersonasAfterChange();
+    return;
+  }
   const tpl = state.personaTemplates && state.personaTemplates[id];
   if (!tpl) return;
   const prevId = personaCurrentId();
@@ -553,13 +579,21 @@ async function personaUseInstalled(id, btn) {
       state.config.persona.roleText = tpl.text;
       if (tpl.customRules) state.config.persona.customRules = tpl.customRules;
     }
+    // 2026-11-23 修（P2）：用户主动换人设后，市场上那条「↩ 还原试用人设」
+    //   就过期了。不清掉的话点它会覆盖刚选的这一张。
+    try {
+      if (typeof personaTryBackup !== 'undefined' && personaTryBackup) {
+        personaTryBackup = null;
+        if (typeof syncPersonaTrialBar === 'function') syncPersonaTrialBar();
+      }
+    } catch { /* 忽略 */ }
     personaToast(
       prevId && prevId !== id
         ? `已换成「${tpl.name}」，「${prevName || '原人设'}」已自动关闭`
         : `已换成「${tpl.name}」`,
       'ok'
     );
-    renderPersonasPage({ keepScroll: true });
+    rerenderPersonasAfterChange(true);
   } catch (e) {
     personaToast(`切换失败：${e && e.message ? e.message : e}`, 'err');
     if (btn) { btn.disabled = false; btn.textContent = old; }
@@ -577,13 +611,19 @@ async function personaUseInstalled(id, btn) {
  * 与「选择人设」弹窗里删掉正在使用的人设时的回落口径完全一致。
  */
 async function personaToggleUse(id, checked) {
-  if (personasSwitching) return;            // 上一次切换还没回来，忽略这次点击
+  // 2026-11-29 BUGHUNT-Z5 P3：连点被静默忽略、开关却已翻到新状态 —— UI 与实际
+  //   不符。这里给提示并把开关画回真实状态，用户才知道"这次没生效"。
+  if (personasSwitching) {
+    personaToast('上一次切换还在处理中，请稍候再点', 'warn');
+    rerenderPersonasAfterChange();
+    return;
+  }
   const tpl = state.personaTemplates && state.personaTemplates[id];
   if (!tpl) return;
   const next = checked ? tpl : (state.personaTemplates && state.personaTemplates.xiaojingyu);
   if (!next) {
     personaToast('没有可回落的内置人设', 'err');
-    renderPersonasPage();          // 把开关画回去
+    rerenderPersonasAfterChange();          // 把开关画回去
     return;
   }
   // 记下"原来是哪一个"，用来在提示里明说"它已经自动关了" —— 单选语义要讲出来，
@@ -595,7 +635,7 @@ async function personaToggleUse(id, checked) {
   // "开关自己弹回去了"。这里直接说清，不做无效 POST。
   if (checked && prevId && prevId !== id && String(tpl.text || '').trim() === personaCurrentText()) {
     personaToast(`「${tpl.name}」的正文和当前人设完全相同，切换不会有变化`, 'warn');
-    renderPersonasPage();
+    rerenderPersonasAfterChange();
     return;
   }
   personasSwitching = true;
@@ -613,10 +653,10 @@ async function personaToggleUse(id, checked) {
         : `已回落到「${next.name || '内置默认'}」`,
       'ok'
     );
-    renderPersonasPage({ keepScroll: true });
+    rerenderPersonasAfterChange(true);
   } catch (e) {
     personaToast(`切换失败：${e && e.message ? e.message : e}`, 'err');
-    renderPersonasPage();          // 失败要把开关状态画回去
+    rerenderPersonasAfterChange();          // 失败要把开关状态画回去
   } finally {
     personasSwitching = false;
   }
@@ -639,7 +679,7 @@ async function personaDeleteInstalled(id) {
     if (personaIsCurrent(id)) {
       const fallback = state.personaTemplates && state.personaTemplates.xiaojingyu;
       if (fallback) {
-        await api('/api/config', { method: 'POST', body: JSON.stringify({ persona: { roleText: fallback.text } }) })
+        await api('/api/config', { method: 'POST', body: JSON.stringify({ persona: { roleText: fallback.text, customRules: '' } }) })
           .catch(() => { /* 回落失败不阻塞列表刷新：至少人设已经删掉了 */ });
       }
     }

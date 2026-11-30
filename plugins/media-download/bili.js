@@ -1,4 +1,4 @@
-﻿// B站访问与下载公共库
+// B站访问与下载公共库
 //
 // 供 data/plugins/ 下 B站相关插件共用：
 //   · bilibili-video  —— 群友分享 B站视频 → 自动下载发送
@@ -262,18 +262,23 @@ export async function getWbiMixinKey(sessdata) {
 /**
  * 给参数加 WBI 签名：剔除 w_rid/wts，value 过滤 `!'()*`，按 key 字典序 urlencode，
  * 加 wts=当前秒，w_rid = md5(query + mixin_key)。
+ * 2026-11-24 修（P2）：① wts 必须计入 md5 —— 原先先 delete p.wts 再对不含 wts 的
+ *   query 做签名，B 站按含 wts 的规范重算即拒签（同参数同 wts 实测：旧形态 -352/-403，
+ *   计入后 code=0，两轮复现）；② 空格改用 encodeURIComponent（%20），与公开算法一致
+ *   （URLSearchParams 生成 '+'）。
  */
 export function signWbi(params, mixin) {
   const p = { ...params };
   delete p.w_rid;
   delete p.wts;
-  const query = new URLSearchParams();
-  for (const [k, v] of Object.entries(p)) query.set(k, String(v).replace(/[!'()*]/g, ''));
-  const entries = [...query.entries()].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
-  const qs = new URLSearchParams(entries).toString();
   const wts = Math.floor(Date.now() / 1000);
+  p.wts = wts;
+  const entries = Object.entries(p)
+    .map(([k, v]) => [String(k), String(v).replace(/[!'()*]/g, '')])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const qs = entries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   const w_rid = crypto.createHash('md5').update(qs + mixin).digest('hex');
-  return { ...p, wts, w_rid };
+  return { ...p, w_rid };
 }
 
 /**
@@ -485,6 +490,9 @@ export async function downloadStreamToFile(streamUrl, outPath, maxBytes, bvid, s
           timeoutMs: 240000,   // 大文件给足下载时间
           headers: biliHeaders(referer, hostAllowedForCookie(urls[i]) ? sessdata : '')
         });
+        // safeFetchToFile 把底层异常吞成 {ok:false, error} 而非抛出 —— 不检查 ok 的话，
+        // 超时/403/超限的真实原因会被错报成"流为空"，且重试正则匹配不到错误码 → 重试失效。
+        if (!res.ok) throw new Error(res.error || '视频流下载失败');
         if (!res.bytes) throw new Error('下载到的视频流为空');
         if (i > 0) logger.info('bili', `主 CDN 不可用，已改用备用节点 ${i + 1}/${urls.length} 下载成功`);
         return res;
@@ -611,10 +619,20 @@ export async function downloadAndSend(bvid, { onebot, kind, chatId, params = {},
         // 会被静默截断成半截音频（safeFetchBinary 截断返回的老行为），合出来视频短一截
         const vFile = outPath + '.v', aFile = outPath + '.a';
         try {
-          await Promise.all([
+          // 2026-11-24 修（P3）：对齐抖音侧已落地的修法 —— Promise.all 首个拒绝立即进
+          //   finally，另一条流还在写盘，Windows 句柄占用让 unlinkSync 静默失败，
+          //   media-cache 残留最大 2×上限的 .v/.a 直到下一次下载触发清扫。改
+          //   allSettled 等两条流都退出（句柄释放）后再统一抛错/清理；失败流自己的
+          //   半截文件由 safe-fetch.js 的 safeFetchToFile（downloadStreamToFile 内部）
+          //   的 finally 兑底删除。
+          const [vRes, aRes] = await Promise.allSettled([
             downloadStreamToFile(vUrl, vFile, maxBytes, bvid, sessdata),
             downloadStreamToFile(aUrl, aFile, maxBytes, bvid, sessdata)
           ]);
+          let firstErr = null;
+          if (vRes.status === 'rejected') firstErr = vRes.reason;
+          else if (aRes.status === 'rejected') firstErr = aRes.reason;
+          if (firstErr) throw firstErr;
           // 内容校验：DASH 分段与 MP4 同为 ftyp；CDN 返回风控页/HTML 在这里拦下（对齐抖音侧）
           for (const [label, f] of [['视频流', vFile], ['音频流', aFile]]) {
             if (!fileMagicType(f)) throw new Error(`下载到的${label}不是音视频内容（CDN 可能返回了风控页）`);
@@ -667,7 +685,19 @@ export async function downloadAndSend(bvid, { onebot, kind, chatId, params = {},
       await onebot.sendSegments(kind, chatId, segments);
     }
     // L 级（2026-10-14）：unref —— 纯清理用途的定时器不该拖住进程退出
-    const biliCleanupTimer = setTimeout(() => { try { fs.unlinkSync(outPath); } catch { /* 两分钟后清理缓存；文件已被移走/删除都算正常 */ } }, 120000);
+    // 2026-11-19 修（第七轮 P3）：清理定时器加 mtime 门卫 —— outPath 是固定
+    // 路径（safeName(title)_bvid），同一个 BV 号 2 分钟内被第二次请求时第二次
+    // 复用同一路径；inFlight 只防**并发**重复、不防**先后**，第一次的定时器若
+    // 无条件删，可能删掉第二次刚写好的文件 → 发送失败。删除前比对 mtime：
+    // 文件在我落盘之后被重写（第二次下载已完成）就跳过，交给第二次自己的
+    // 定时器 / 定期清扫。
+    const armedAt = (() => { try { return fs.statSync(outPath).mtimeMs; } catch { return 0; } })();
+    const biliCleanupTimer = setTimeout(() => {
+      try {
+        if (armedAt && fs.statSync(outPath).mtimeMs !== armedAt) return;
+        fs.unlinkSync(outPath);
+      } catch { /* 两分钟后清理缓存；文件已被移走/删除都算正常 */ }
+    }, 120000);
     biliCleanupTimer.unref?.();
 
     return { title, dur, filePath: outPath };

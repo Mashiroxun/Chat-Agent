@@ -19,6 +19,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createSkillApi } from '../plugin-loader.js';
 import { SKILL_API_VERSION } from '../skills/manifest.js';
+// 2026-11-29（P3-8）：注入给内置模块的 dataRoot 也走 config 真源 ——
+// 原来 `env || '.'` 在 headless / cwd≠app 根时指向错误位置，doctor 会扫空会话。
+import { DATA_DIR } from '../config.js';
 
 import * as doctor from './doctor/index.js';
 import * as fix from './fix/index.js';
@@ -99,7 +102,7 @@ export function registerHarness({ skillManager, log = console.log } = {}) {
     const manifest = buildManifest(module, meta);
     const mod = module.mod;
     try {
-      const base = createSkillApi(module.id, module.permissions);
+      const base = createSkillApi(module.id, module.permissions, { core: true });
       const api = {
         ...base,
         // 收集本次 setup 注册的工具 id：skill.toolIds 是孤儿清扫的唯一依据，
@@ -112,7 +115,7 @@ export function registerHarness({ skillManager, log = console.log } = {}) {
         // 路径由宿主注入：内置模块的 import.meta 层级和插件期不同，
         // 各自反推 appRoot 一定会算错（src/harness/<mod> → src → app 才是根）
         appRoot: APP_ROOT,
-        dataRoot: path.join(String(process.env.QQ_AGENT_DATA_DIR || '').trim() || '.'),
+        dataRoot: DATA_DIR,
         core: true
       };
       if (!bootstrapped && typeof mod.setup === 'function') mod.setup(api);

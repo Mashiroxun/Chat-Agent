@@ -120,7 +120,10 @@ function qaPrompt(...args) {
   });
   const input = overlay.querySelector('.qa-input');
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); overlay.querySelector('.qa-ok').click(); }
+    // 中文输入法用 Enter 选候选词时不要提交：
+    // isComposing=true 是组字中；部分输入法在提交候选词后会发 isComposing=false
+    // 但 keyCode=229 的尾随 keydown，同样不能当成"用户确认"。
+    if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); overlay.querySelector('.qa-ok').click(); }
   });
   return new Promise((resolve) => {
     let settled = false;
@@ -173,10 +176,42 @@ function qaSelect({ title = '请选择', message = '', options = [], cancelText 
   });
 }
 
+// 轻量非阻塞提示（2026-11-26）：成功/信息类反馈不再弹模态框。
+// 与 qaAlert 的分工：需要用户确认或必须停下来看的错误 → qaAlert/qaConfirm；
+// “已复制 / 已删除 / 已刷新 / 已保存”这类 → qaToast，2~3 秒自动消失。
+function qaToast(message, opts = {}) {
+  const tone = ['ok', 'err', 'info'].includes(opts.tone) ? opts.tone : 'info';
+  const timeout = Math.max(800, Number(opts.timeout) || 2600);
+  let box = document.getElementById('qa-toasts');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'qa-toasts';
+    box.setAttribute('role', 'status');
+    box.setAttribute('aria-live', 'polite');
+    document.body.appendChild(box);
+  }
+  const el = document.createElement('div');
+  el.className = `qa-toast qa-toast--${tone}`;
+  el.textContent = String(message == null ? '' : message);
+  box.appendChild(el);
+  while (box.children.length > 3) box.firstElementChild.remove();
+  let timer = 0;
+  const kill = () => {
+    if (!el.isConnected) return;
+    if (timer) clearTimeout(timer);
+    el.classList.add('out');
+    setTimeout(() => el.remove(), 180);
+  };
+  timer = setTimeout(kill, timeout);
+  el.addEventListener('click', kill);
+  return el;
+}
+
 // 显式挂到 window，确保跨脚本（defer 经典脚本）一定可访问。
 if (typeof window !== 'undefined') {
   window.qaAlert = qaAlert;
   window.qaConfirm = qaConfirm;
   window.qaPrompt = qaPrompt;
   window.qaSelect = qaSelect;
+  window.qaToast = qaToast;
 }

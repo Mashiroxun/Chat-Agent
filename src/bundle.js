@@ -31,7 +31,7 @@ import { SKILLS_DIR, PLUGINS_DIR, isBuiltinModuleDir } from './plugin-loader.js'
 import { buildZip } from './zip-build.js';
 import { parseZip } from './zip-install.js';
 import { logger } from './logger.js';
-import { scanSource } from './migrate.js';
+import { scanSource, getActiveImportSource } from './migrate.js';
 
 export const BUNDLE_FORMAT = 'qq-agent-bundle';
 export const BUNDLE_VERSION = 1;
@@ -76,18 +76,127 @@ const DATA_CATEGORIES = [
     desc: '按成员合并、按内容去重。派生索引（memory-v3）不打包，导入后自动重建。'
   },
   {
-    key: 'usage', label: '用量统计', dirs: [], files: ['usage-daily.json', 'usage-archived-days.json', 'usage-today.json'],
-    desc: '每日用量只补缺；成本/调用累计在接收端相加。'
+    key: 'usage', label: '用量统计', dirs: [], files: ['usage-daily.json', 'usage-archived-days.json', 'usage-today.json', 'cost-guard.json', 'telemetry-totals.json'],
+    desc: '每日用量只补缺；归档/今日用量按天补齐；成本/调用累计在接收端相加。'
   },
   {
-    key: 'reminders', label: '提醒', dirs: [], files: ['reminders.json'],
-    desc: '待触发的提醒事项。'
+    key: 'reminders', label: '提醒（仅随包备份，接收端暂不自动导入）', dirs: [], files: ['reminders.json'],
+    desc: '待触发的提醒事项。当前接收端导入只处理会话/印象/统计；提醒需解压后手动放回 data/。'
   },
   {
-    key: 'stickers', label: '表情配置', dirs: [], files: ['stickers.json'],
-    desc: '表情包索引（素材本体在各插件自己的存储里，不随包走）。'
+    key: 'stickers', label: '表情配置（仅随包备份，接收端暂不自动导入）', dirs: [], files: ['stickers.json'],
+    desc: '表情包索引（素材本体在各插件自己的存储里，不随包走）。当前接收端导入暂不合并表情库；需解压后手动放回 data/。'
   }
 ];
+
+/* ── PII 脱敏（2026-11-27 BUGHUNT-T1 BUG-1）─────────────────────────────
+ * 整包导出的定位是"发给别人"，UI 也承诺不含 QQ 号。但 messages/memory/
+ * reminders 里天然含群友 QQ 号、昵称、手机号、邮箱、真名 —— 此前原样进 zip。
+ * 这里统一脱敏：数字身份换成稳定假 ID（保留可合并语义），昵称/正文里的
+ * 可识别串掩码。只作用于导出副本，不动磁盘上的真实数据。
+ * ───────────────────────────────────────────────────────────────────────── */
+const PII_NAME_KEYS = new Set(['senderName', 'name', 'nickname', 'selfName', 'who', 'remark', 'title', 'ownerName']);
+// 身份类字段：值无论 string 还是 number 都整体哈希（QQ 号 / 群号 / 消息 id）。
+// 注意不含本地自增 id、时间戳 ts —— 那些是结构元数据，脱敏会破坏会话排序与合并。
+const PII_ID_KEYS = new Set([
+  'mid', 'messageId', 'senderId', 'userId', 'user_id', 'groupId', 'group_id',
+  'chatId', 'selfId', 'self_id', 'operatorId', 'targetId', 'atUserId', 'ownerId'
+]);
+// 自由文本字段：正文/印象/提醒内容，用文本正则掩码其中夹带的号码邮箱。
+const PII_TEXT_KEYS = new Set([
+  'text', 'content', 'note', 'body', 'message', 'desc', 'description', 'title',
+  'impressions', 'summary', 'caption', 'detail', 'name',
+  // 2026-11-27：表情配置里的“上次使用上下文”和本地备注也是自由文本，
+  // 常带昵称/QQ 号/手机号。
+  'lastContext', 'localNote'
+]);
+
+function stableAnonId(raw) {
+  const h = crypto.createHash('sha1').update(String(raw)).digest('hex').slice(0, 10);
+  return `anon_${h}`;
+}
+
+/** 对一段自由文本做 PII 掩码（QQ号/手机号/邮箱/长数字）。 */
+function redactPiiText(text) {
+  return String(text ?? '')
+    .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]')                 // 邮箱
+    .replace(/1[3-9]\d{9}/g, '[手机号]')                            // 中国大陆手机号
+    .replace(/\b[1-9]\d{4,11}\b/g, (m) => stableAnonId(m));         // QQ号/群号等长数字
+}
+
+/**
+ * 递归脱敏一个 JSON 值。按字段名分类处理（2026-11-27 自查修正）：
+ *   · 身份字段 → 整体哈希（含数字类型 mid）；
+ *   · 昵称字段 → [已脱敏]；
+ *   · 文本字段 → 掩码其中夹带的号码/邮箱；
+ *   · 其他字段（ts / 本地 id / 计数等）→ 原样保留，绝不破坏会话结构。
+ */
+export function redactPiiValue(value, key = '') {   // 2026-11-27：导出以便脱敏行为测试
+  if (value == null) return value;
+  // 2026-11-27 修（P1 隐私）：消息文件顶层是 { chatKey: 'group:1000000001', ... }，
+  // chatKey 不在原 PII_ID_KEYS 里 —— 导出整包时群号会原样带出去，和 UI
+  // “已脱敏”的承诺矛盾。只替换其中的数字段，保留 group:/private: 前缀，
+  // 并与 redactBundlePath 的文件名替换用同一个 stableAnonId（同号同假 ID）。
+  if (key === 'chatKey' || key === 'chat_key') {
+    return typeof value === 'string'
+      ? value.replace(/\d{5,12}/g, (m) => stableAnonId(m))
+      : value;
+  }
+  // 2026-11-27 修（P1 隐私）：消息里的 media.url / media.file 常带发送者 QQ 号、
+  // 群号（如 gchatpic_new/1000000002/1000000003-...）和带 rkey 的下载地址。
+  // 这些数字无法像 chatKey 那样“换假 ID 后仍有意义”—— 改了 URL 就打不开，
+  // 留着又泄漏身份。脱敏副本里直接清空，保留 kind 等结构字段。
+  if (/(url|file|path)$/i.test(key)
+      && typeof value === 'string' && /\d{5,12}/.test(value)) {
+    return '';
+  }
+  // 2026-11-27 修（P1 隐私）：表情配置（stickers.json）里的 id/resId 形如
+  // `1000000005_0_0_...`，开头是添加者 QQ 号；url/localFile 还带本机用户目录。
+  // 只换开头的数字段，保留后面的 md5/结构；路径类字段由上面统一清空。
+  if ((key === 'id' || key === 'resId')
+      && typeof value === 'string'
+      && /^(?:\d{5,12}_|collected_-?\d{5,12})/.test(value)) {
+    return value.replace(/\d{5,12}/g, (m) => stableAnonId(m));
+  }
+  // 2026-11-27 修（P1 隐私）：usage-daily.json 的 aggregates.chats[].key 是
+  // "group:1000000004" 这种群号；用量文件此前被当作“不含个人信息”原样打包。
+  // 只动形如 group:/private: 的 key，数值统计字段保持原样。
+  if (key === 'key' && typeof value === 'string' && /^(group|private):\d+$/.test(value)) {
+    return value.replace(/\d{5,12}/g, (m) => stableAnonId(m));
+  }
+  if (PII_NAME_KEYS.has(key)) return typeof value === 'string' ? '[已脱敏]' : value;
+  if (typeof value === 'string' || typeof value === 'number') {
+    if (PII_ID_KEYS.has(key)) return stableAnonId(value);
+    if (PII_TEXT_KEYS.has(key)) return redactPiiText(value);
+    return value;
+  }
+  if (typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map((v) => redactPiiValue(v, key));
+  const out = {};
+  for (const [k, v] of Object.entries(value)) out[k] = redactPiiValue(v, k);
+  return out;
+}
+
+/** 把导出用的文件内容脱敏：JSON 文件解析后递归处理，非 JSON 退回文本掩码。 */
+function redactBundleFile(abs, rel) {
+  let raw;
+  // 2026-11-29（静默失败专项）：读失败原来返回空 Buffer —— 导出包里多出一个 0 字节
+  //   的同名文件，看起来"导出成功"，实际那份数据全丢。改为抛出，由调用方跳过并计数。
+  try { raw = fs.readFileSync(abs, 'utf8'); }
+  catch (e) { throw new Error(`读取失败：${rel}（${e?.code || e?.message || e}）`); }
+  if (/\.json$/i.test(rel)) {
+    try {
+      const parsed = JSON.parse(raw);
+      return Buffer.from(`${JSON.stringify(redactPiiValue(parsed), null, 2)}\n`, 'utf8');
+    } catch { /* 落到文本掩码 */ }
+  }
+  return Buffer.from(redactPiiText(raw), 'utf8');
+}
+
+/** 文件名/路径里若含长数字（群号、QQ号文件名），也换成假 ID。 */
+function redactBundlePath(rel) {
+  return rel.replace(/\d{5,12}/g, (m) => stableAnonId(m));
+}
 
 /* ── 基础工具 ───────────────────────────────────────────────────────────── */
 
@@ -105,15 +214,26 @@ function readManifest(dir) {
   return null;
 }
 
-function walkFiles(root, { limit = BUNDLE_MAX_FILES } = {}) {
+function walkFiles(root, { limit = BUNDLE_MAX_FILES, maxTotal = BUNDLE_MAX_TOTAL } = {}) {
   const out = [];
   let total = 0;
+  // ⚠️ 2026-11-25 修（审计 #17）：原来触到 20000 文件 / 512MB / 单文件 64MB 上限时
+  //   直接 return/continue 静默丢弃，包和 bundle.json 都不声明，接收端以为拿到了全量。
+  //   现在把被截断的计数挂在返回数组上（普通调用方照常按数组用），由 exportBundle
+  //   汇总写进 manifest 与返回值。
+  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
   const walk = (dir, depth) => {
     if (depth > 10) return;
     let ents = [];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    // 确定性遍历：打包内容顺序稳定，也让"超限后仍收小文件"的行为可复现/可测。
+    ents.sort((a, b) => a.name.localeCompare(b.name));
     for (const e of ents) {
-      if (out.length >= limit) return;
+      if (out.length >= limit) {
+        // 文件数已满：剩余候选文件逐个计入截断（目录本身不算文件，其内容不再递归）。
+        if (!e.isDirectory()) truncated.byFileCount += 1;
+        continue;
+      }
       const abs = path.join(dir, e.name);
       if (e.isDirectory()) {
         if (SKIP_DIR.has(e.name)) continue;
@@ -124,14 +244,23 @@ function walkFiles(root, { limit = BUNDLE_MAX_FILES } = {}) {
       if (SKIP_FILE.has(e.name)) continue;
       let st = null;
       try { st = fs.statSync(abs); } catch { continue; }
-      if (st.size > MAX_FILE_BYTES) continue;
+      if (st.size > MAX_FILE_BYTES) { truncated.byLargeFile += 1; continue; }
+      // 2026-11-25 修（#17 回归）：先判再加。原实现 `total += st.size` 在超限
+      //   跳过之前就把这份体积算进预算 → 一个超限文件会把后面所有更小的文件
+      //   一起"毒死"（它们明明还能放进 512MB 预算）。跳过只应影响这一份。
+      if (total + st.size > maxTotal) { truncated.byTotalBytes += 1; continue; }
       total += st.size;
-      if (total > BUNDLE_MAX_TOTAL) return;
       out.push({ rel: path.relative(root, abs).replace(/\\/g, '/'), abs, bytes: st.size });
     }
   };
   walk(root, 0);
+  out.truncated = truncated;
   return out;
+}
+
+/** 测试用：直接验证文件遍历/预算逻辑（生产代码不要用）。 */
+export function __walkFilesForTest(root, opts = {}) {
+  return walkFiles(root, opts);
 }
 
 function dirSize(files) {
@@ -187,10 +316,13 @@ export function listBundleOptions() {
   const data = DATA_CATEGORIES.map((c) => {
     let files = 0;
     let bytes = 0;
+    // 2026-11-25 修（审计 #17）：把截断计数暴露给界面（bundle.js 内即可，不需改 UI 文件）。
+    const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
     for (const d of c.dirs) {
       const list = walkFiles(path.join(DATA_DIR, d));
       files += list.length;
       bytes += dirSize(list);
+      if (list.truncated) for (const k of Object.keys(truncated)) truncated[k] += list.truncated[k] || 0;
     }
     for (const f of c.files) {
       try {
@@ -198,7 +330,7 @@ export function listBundleOptions() {
         if (st.isFile()) { files += 1; bytes += st.size; }
       } catch { /* 不存在 */ }
     }
-    return { key: c.key, label: c.label, desc: c.desc, files, bytes };
+    return { key: c.key, label: c.label, desc: c.desc, files, bytes, truncated };
   });
 
   return { ok: true, modules, data, exportsDir: EXPORT_ROOT, importDir: IMPORT_ROOT };
@@ -221,6 +353,12 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
   const entries = [];
   const manifestModules = [];
   let dataFiles = 0;
+  // 2026-11-25 修（审计 #17）：汇总各目录 walkFiles 的截断计数，写进 manifest 与返回值。
+  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
+  const noteTruncation = (list) => {
+    if (!list?.truncated) return;
+    for (const k of Object.keys(truncated)) truncated[k] += Number(list.truncated[k]) || 0;
+  };
 
   for (const key of picked) {
     const [kind, dir] = String(key).split(':');
@@ -231,6 +369,7 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
     const m = readManifest(base);
     if (!m) continue;
     const files = walkFiles(base);
+    noteTruncation(files);
     if (!files.length) continue;
     const prefix = `modules/${kind}s/${dir}/`;
     for (const f of files) {
@@ -256,10 +395,21 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
     for (const d of cat.dirs) {
       const root = path.join(DATA_DIR, d);
       const files = walkFiles(root);
+      noteTruncation(files);
       for (const f of files) {
-        entries.push({ name: `data/${d}/${f.rel}`, data: fs.readFileSync(f.abs) });
-        n += 1;
-        bytes += f.bytes;
+        // BUGHUNT-T1 BUG-1：只对含 PII 的三类数据脱敏（会话/印象/提醒），
+        // 用量统计等不含个人信息的文件保持原样，避免破坏数值精度。
+        const needRedact = d === 'messages' || d === 'memory';
+        try {
+          entries.push({
+            name: `data/${d}/${needRedact ? redactBundlePath(f.rel) : f.rel}`,
+            data: needRedact ? redactBundleFile(f.abs, f.rel) : fs.readFileSync(f.abs)
+          });
+          n += 1;
+          bytes += f.bytes;
+        } catch (e) {
+          console.error(`[bundle] 跳过读取失败的数据文件 ${f.rel}：${String(e?.message ?? e)}`);
+        }
       }
     }
     for (const f of cat.files) {
@@ -267,9 +417,16 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
       try {
         const st = fs.statSync(abs);
         if (!st.isFile()) continue;
-        entries.push({ name: `data/${f}`, data: fs.readFileSync(abs) });
-        n += 1;
-        bytes += st.size;
+        // 提醒文本可能含真名/手机号/QQ 号；用量统计带群号 key；表情配置带
+        // 添加者 QQ 号与本机用户目录 —— 三类都必须脱敏。
+        const needRedact = ['reminders', 'usage', 'stickers'].includes(cat.key);
+        try {
+          entries.push({ name: `data/${f}`, data: needRedact ? redactBundleFile(abs, f) : fs.readFileSync(abs) });
+          n += 1;
+          bytes += st.size;
+        } catch (e) {
+          console.error(`[bundle] 跳过读取失败的数据文件 ${f}：${String(e?.message ?? e)}`);
+        }
       } catch { /* 不存在 */ }
     }
     if (n) {
@@ -289,6 +446,8 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
     note: String(note || '').slice(0, 500),
     modules: manifestModules,
     data: manifestData,
+    // 2026-11-25 修（审计 #17）：被上限跳过的文件不再静默消失，接收端可据此提示不完整。
+    truncated,
     // 写进包里的一行承诺：接收端可以据此告诉用户"里面没有凭据"
     excludes: ['config.json（含 API Key / QQ 号 / 网关 token）', 'plugin-data（插件私有存储，可能含账号凭据）',
       'logs / cache / *.lock（运行态）']
@@ -303,7 +462,9 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
   }
 
   fs.mkdirSync(EXPORT_ROOT, { recursive: true });
-  const name = `qqagent-bundle-${stamp()}.zip`;
+  // ⚠️ 2026-11-25 修（审计 #16）：stamp() 只到分钟，同一分钟导出两次后一个会静默覆盖前一个。
+  //   补上秒 + 随机段（与 import-bundles 的 manual-<ts>-<rand> 同口径），同分钟内多次导出互不覆盖。
+  const name = `qqagent-bundle-${stamp()}-${String(new Date().getSeconds()).padStart(2, '0')}-${crypto.randomBytes(3).toString('hex')}.zip`;
   const file = path.join(EXPORT_ROOT, name);
   fs.writeFileSync(file, zip);
   logger.info('bundle', `导出整包：${name}（${manifestModules.length} 个扩展 / ${dataFiles} 个数据文件 / ${(zip.length / 1024).toFixed(0)}KB）`);
@@ -314,6 +475,7 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
     bytes: zip.length,
     modules: manifestModules.length,
     dataFiles,
+    truncated,
     manifest
   };
 }
@@ -329,8 +491,21 @@ function newBundleId() {
 /** 只保留最近 N 个解包临时区，避免 data 目录越堆越大。 */
 function pruneImportRoot(keep = 5) {
   try {
+    // 2026-11-29（BACKUP-4）：导入跨 await rebuildChat（秒级）期间，另一次
+    // inspect 触发的 prune 会把正在读取的源解包目录删掉 —— 导入一半报
+    // 「源文件读取失败」，用户处在"已备份+写了一半"的不完整状态。
+    // 正在导入的源 data 目录是 <IMPORT_ROOT>/<bundleId>/data，其父目录名即
+    // bundleId；清理时无条件保留它（连同 manual 副本），等导入结束后下次再清。
+    const activeSrc = getActiveImportSource();
+    const activeBundle = activeSrc ? path.basename(path.dirname(activeSrc)) : '';
     const ents = fs.readdirSync(IMPORT_ROOT, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
+      // 2026-11-25 修（P2）：旧实现只清理解包目录，漏掉了 inspectBundle 从
+      // 外部路径导入时复制进来的 manual-*.zip（桌面端选文件/拖放是常态路径）。
+      // 这些副本单包可达 256MB、永不删除，多次导入会占满磁盘。把文件也纳入
+      // 按 mtime 保留最近 keep 个的清理范围（只认 manual-*.zip，不误删其它）。
+      .filter((e) => e.isDirectory() || /^manual-[\w-]+\.zip$/i.test(e.name))
+      // BACKUP-4：正在导入的 bundle 绝不清理；其余按 mtime 排序。
+      .filter((e) => !(activeBundle && e.name === activeBundle))
       .map((e) => ({ name: e.name, at: fs.statSync(path.join(IMPORT_ROOT, e.name)).mtimeMs }))
       .sort((a, b) => b.at - a.at);
     for (const e of ents.slice(keep)) {
@@ -351,6 +526,11 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
   let buf = buffer;
   if (!Buffer.isBuffer(buf)) {
     if (!p) return { ok: false, error: '缺少包文件路径' };
+    // 2026-11-28 修（P2）：不接受 UNC / 设备路径 —— Windows 上 realpath/stat 会
+    //   发起 SMB 连接（NTLM 凭据泄露风险）并可能长时间卡住主进程。
+    if (/^[\\/]{2}/.test(p) || /^[A-Za-z]:[\\/]?$/.test(p)) {
+      return { ok: false, error: '不支持网络共享、设备或盘符根路径，请选择具体的 zip 文件' };
+    }
     const abs = path.resolve(p);
     // 只允许读导出 / 导入目录里的包：这条接口此前直接 resolve + readFile，
     // 任意绝对路径都能读，错误还把绝对路径回给调用方（2026-11-16 审计修）。
@@ -358,7 +538,26 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
     try { real = fs.realpathSync(abs); }
     catch { return { ok: false, error: '文件不存在或不可读' }; }
     if (!READ_ROOTS().some((root) => pathWithin(real, root))) {
-      return { ok: false, error: '包文件路径不在允许的目录内（仅支持导出目录与导入目录）' };
+      // ⚠️ 2026-11-22 修（P1-23）：桌面端「选择 zip 文件」/拖放拿到的是用户
+      //   任意目录下的真实路径，旧实现一律以"不在允许目录"拒绝 —— 而 UI 又没有
+      //   把文件复制进 data/exports 的入口，等于整包导入在桌面端只能手工搬文件。
+      //   这里先把文件复制到受控的 import-bundles/（与解包临时区同一根），
+      //   再走原读取链路；仍然不接受直接读任意路径，边界保持不变。
+      let st0 = null;
+      try { st0 = fs.statSync(real); } catch { return { ok: false, error: '文件不存在或不可读' }; }
+      if (!st0.isFile()) return { ok: false, error: '文件不存在或不是普通文件' };
+      if (st0.size > MAX_BUNDLE_ZIP_BYTES) {
+        return { ok: false, error: `包体积 ${(st0.size / 1048576).toFixed(1)}MB 超过上限 ${Math.round(MAX_BUNDLE_ZIP_BYTES / 1048576)}MB` };
+      }
+      try {
+        fs.mkdirSync(IMPORT_ROOT, { recursive: true });
+        const copied = path.join(IMPORT_ROOT,
+          `manual-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.zip`);
+        fs.copyFileSync(real, copied);
+        real = fs.realpathSync(copied);
+      } catch (error) {
+        return { ok: false, error: `复制包文件到导入目录失败：${error?.message ?? error}` };
+      }
     }
     let st = null;
     try { st = fs.statSync(real); } catch { /* 不存在 */ }
@@ -406,7 +605,11 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
   try {
     fs.mkdirSync(root, { recursive: true });
     for (const e of entries) {
-      if (e.name === 'bundle.json') continue;
+      // 2026-11-29（BACKUP-1）：bundle.json 必须解包到 <root>/bundle.json。
+      // migrate.js 用它的 createdAt|appVersion|note 当**稳定来源指纹**做整包重复导入
+      // 去重。旧实现 continue 跳过它，导致指纹永远回落到随机临时目录 → 同一 zip
+      // 每次 inspect 指纹都不同 → 重复导入时 costGuard / telemetryTotals 终身累计
+      // 反复翻倍（42→84→126）。inspect 上方已校验过 manifest，这里落盘可靠。
       const rel = safeRel(e.name);
       if (!rel) continue;
       const dest = path.join(root, ...rel.split('/'));
@@ -477,14 +680,25 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
       note: manifest.note || '',
       modules: manifest.modules || [],
       data: manifest.data || [],
-      excludes: manifest.excludes || []
+      excludes: manifest.excludes || [],
+      // 2026-11-29（BACKUP-3）：bundle.json 里如实写了导出时被上限截断的文件数，
+      // 但这里此前只挑了几个字段，把 truncated 丢了 —— 接收端 UI 拿不到，
+      // 无法提示"这个包不完整"。原样带回（老包没有该字段则用全零兜底）。
+      truncated: manifest.truncated || { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 }
     },
     modules,
     data: (manifest.data || []).map((d) => ({
       ...d,
-      present: fs.existsSync(path.join(root, 'data')) && (
-        DATA_CATEGORIES.find((c) => c.key === d.key)?.dirs || []
-      ).some((dir) => fs.existsSync(path.join(root, 'data', dir)))
+      // 2026-11-23 修（P2）：file-only 类别（用量/提醒/表情）原来只查 dirs，
+      //   永远 present:false，检查结果与实际包内容矛盾。目录或文件任一存在即算有。
+      present: fs.existsSync(path.join(root, 'data')) && (() => {
+        const cat = DATA_CATEGORIES.find((c) => c.key === d.key);
+        if (!cat) return false;
+        const dirs = cat.dirs || [];
+        const files = cat.files || [];
+        return dirs.some((dir) => fs.existsSync(path.join(root, 'data', dir)))
+          || files.some((f) => fs.existsSync(path.join(root, 'data', f)));
+      })()
     })),
     files,
     bytes,
@@ -497,7 +711,14 @@ export function moduleZipOf(bundleId, key) {
   const id = String(bundleId || '').replace(/[^a-zA-Z0-9-]/g, '');
   const [kind, dir] = String(key || '').split(':');
   if (!id || (kind !== 'skill' && kind !== 'plugin') || !dir) return null;
-  const base = path.join(IMPORT_ROOT, id, 'modules', `${kind}s`, dir);
+  // 与 exportBundle:228 同口径：dir 必须是单段安全名字。
+  // 原来零校验允许 `plugin:../../..` 逃出 IMPORT_ROOT 把任意目录打进草稿，
+  // 锻造台面板可读 = 持控制台令牌即可读任意文件（R14 P2）。
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(dir)) return null;
+  const modulesRoot = path.join(IMPORT_ROOT, id, 'modules', `${kind}s`);
+  const base = path.join(modulesRoot, dir);
+  const rel = path.relative(modulesRoot, base);
+  if (!rel || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return null;
   if (!fs.existsSync(base)) return null;
   const files = walkFiles(base);
   if (!files.length) return null;

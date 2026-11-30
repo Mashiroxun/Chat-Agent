@@ -4,7 +4,7 @@ import { getConfig } from './config.js';
 import { dispatcherFor } from './proxy-agent.js';
 import { resolveModelPrice, priceAt } from './model-prices.js';
 import { skillManager } from './skills/manager.js';
-import { describeNetError } from './providers.js';
+import { describeNetError, guardedProviderFetch } from './providers.js';
 import { annotateApiError } from './error-l10n.js';
 import { normalizeProtocol, buildProtocolRequest, parseProtocolResponse, protocolModelsRequest, parseProtocolModels } from './api-protocols.js';
 import { logger } from './logger.js';
@@ -12,11 +12,31 @@ import crypto from 'node:crypto';
 
 // （joinUrl 已随多协议改造移入 api-protocols.js —— llm.js 不再自己拼端点 URL）
 
-function authHeaders(apiKey, baseUrl = '', model = '') {
-  const h = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+/**
+ * 判断一次 HTTP 错误是否是「上下文超长」。
+ * 2026-11-23：原来只认 OpenAI 措辞且只认 400 —— Anthropic 的
+ * `prompt is too long: ... tokens > ... maximum`、Google 的
+ * `input token count exceeds...` 都不命中，于是不触发 orchestrator 的裁剪自愈。
+ */
+export function isContextLengthError(status, text) {
+  if (status !== 400 && status !== 413) return false;
+  return /context[_ ]length|maximum context|too many tokens|reduce the length|prompt is too long|input token count exceeds|maximum number of tokens|上下文超|超出.*上限/i
+    .test(String(text ?? ''));
+}
+
+export function authHeaders(apiKey, baseUrl = '', model = '', protocol = 'openai') {
+  // 与 api-protocols.js 的 bearerHeader 同口径：前端回传的掩码不是 Key，
+  // 不能因为 extraHeaders 后于 bearerHeader 展开就把它重新写回 authorization。
+  // ⚠️ 2026-11-22 修（P1）：Google 原生协议只认 x-goog-api-key，多带一个
+  //   `Authorization: Bearer` 会被当成 OAuth 凭据直接 401；Anthropic 同理
+  //   只认 x-api-key。Bearer 只给 OpenAI 家族。
+  const proto = String(protocol || 'openai').toLowerCase();
+  const openaiFamily = proto === 'openai' || proto === 'openai-responses' || proto === 'mistral';
+  const key = String(apiKey ?? '').trim();
+  const h = (openaiFamily && key && key !== '******') ? { authorization: `Bearer ${key}` } : {};
   // OpenCode Go 强制要求会话头做路由（缺了直接 400）。注意不能只认域名：
   // 走中转站转发时 baseUrl 不是 opencode.ai，只能靠模型 id 的 opencode-go/ 前缀识别。
-  if (/opencode\.ai/i.test(String(baseUrl)) || /^opencode-go\//i.test(String(model || ''))) {
+  if (openaiFamily && (/opencode\.ai/i.test(String(baseUrl)) || /^opencode-go\//i.test(String(model || '')))) {
     h['x-opencode-session'] = getOpencodeSessionId();
     h['user-agent'] = 'qq-agent/0.3';   // 官方文档要求客户端自报身份，别用通用库名
   }
@@ -30,6 +50,35 @@ function getOpencodeSessionId() {
     opencodeSessionId = `qqagent-${crypto.randomUUID()}`;
   }
   return opencodeSessionId;
+}
+
+/**
+ * 合并两次真实请求的 usage（升额重试 / 兜底重发时用）。
+ * 口径：prompt/completion/total 相加；cached 取两侧 prompt_tokens_details 之和。
+ * 任一侧缺失就直接返回另一侧 —— 绝不能让"有一次没记账"变成"两次都没记"。
+ */
+export function mergeUsage(a, b) {
+  if (!a) return b || null;
+  if (!b) return a;
+  // 2026-11-24 修（第五轮 P3）：合并前按 addUsage 同口径归一 —— 缓存字段认
+  //   prompt_tokens_details.cached_tokens / prompt_cache_hit_tokens / 顶层 cached_tokens
+  //   三种形态（usageHasCacheField 明确承认三种都在野外存在）；total 缺失按
+  //   prompt+completion 回填。原先只认第一种、total 缺失按 0 计，空正文升额重试合并后
+  //   缓存命中少记、total 偏小 → 命中率偏低、estimateCost 把缓存输入按全价计。
+  const cachedOf = (u) => Number(u?.prompt_tokens_details?.cached_tokens ?? u?.prompt_cache_hit_tokens ?? u?.cached_tokens) || 0;
+  const totalOf = (u) => Number(u?.total_tokens) || ((Number(u?.prompt_tokens) || 0) + (Number(u?.completion_tokens) || 0));
+  const cachedA = cachedOf(a);
+  const cachedB = cachedOf(b);
+  const merged = {
+    ...b,
+    prompt_tokens: (Number(a.prompt_tokens) || 0) + (Number(b.prompt_tokens) || 0),
+    completion_tokens: (Number(a.completion_tokens) || 0) + (Number(b.completion_tokens) || 0),
+    total_tokens: totalOf(a) + totalOf(b)
+  };
+  if (cachedA + cachedB > 0) {
+    merged.prompt_tokens_details = { ...(b.prompt_tokens_details || {}), cached_tokens: cachedA + cachedB };
+  }
+  return merged;
 }
 
 // ── 工具集合看门狗（2026-10-16）────────────────────────────────────────
@@ -51,6 +100,24 @@ function getOpencodeSessionId() {
 //
 // 只记工具**名**不记 description：description 可能因参数微调而变，但那不影响
 // 「工具在不在」这个判断维度，混进来会产生大量无意义告警。
+// 2026-11-19 修（第八轮 P3，与 listModels 2026-11-16 的修法对齐口径）：
+// HTTP 错误体 / 响应预览原来原样回显进 error/logs/UI —— 中转端错误页常带
+// 内网地址 / 凭据（同文件 listModels 已经"不回显响应体"，主聊天路径却原样
+// 带出，两处口径相反）。这里不能整段删 —— isRetryableError 靠 message 里的
+// /HTTP 429|rate limit|quota/ 分类重试 —— 改为**脱敏后回显**：URL、IPv4:port、
+// 括号 IPv6、Bearer/sk- 前缀与 key/token 赋值形态的凭据、邮箱一律替换为
+// 占位符，再按调用方要的长度截断。
+function redactErrorBody(text, limit = 500) {
+  const s = String(text ?? '')
+    .replace(/https?:\/\/[^\s"'<>`]+/gi, '[URL已隐去]')
+    .replace(/\b\d{1,3}(?:\.\d{1,3}){3}(?::\d{2,5})?/g, '[IP已隐去]')
+    .replace(/\[[0-9a-fA-F:]+\](:\d{2,5})?/g, '[IPv6已隐去]')
+    .replace(/\b(?:bearer\s+|sk-)[^\s"',;]+/gi, '[凭据已隐去]')
+    .replace(/\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token|authorization)\s*[:=]\s*\S+/gi, '[凭据已隐去]')
+    .replace(/\b[\w.+-]+@[\w-]+\.[\w.]+\b/g, '[邮箱已隐去]');
+  return s.length > limit ? s.slice(0, limit) : s;
+}
+
 const toolsWatch = { sig: '', count: 0 };
 
 /**
@@ -380,6 +447,39 @@ function protocolForProvider(cfg, providerId) {
 }
 
 /**
+ * 解析**本次请求端点**的协议：显式 protocol > provider id > 与 baseUrl 相同的提供商。
+ *
+ * 2026-11-23 修（P1）：记忆整理、doctor、forge、fix、harness 等"独立模型"调用只传
+ * `{baseUrl, apiKey, model}`。旧逻辑在 overrides 缺 protocol 时一路回落到**全局主
+ * 提供商**的协议 —— 主模型与独立模型跨协议（OpenAI ⇄ Anthropic/Gemini）时必然拿错
+ * URL/body，表现为 404/400，看起来却像用户填错了配置。
+ *
+ * 返回 '' 表示"没查出来"，交给调用方继续回落（保持老数据兼容）。
+ * 注意：provider 上**显式写了** openai 也算查出来（返回 'openai'），不能返回 ''
+ * 否则又会被全局的 anthropic 覆盖。
+ */
+function protocolOfEndpoint(cfg, api) {
+  const explicit = String(api?.protocol ?? '').trim();
+  if (explicit) return normalizeProtocol(explicit);
+  const list = Array.isArray(cfg?.providers) ? cfg.providers : [];
+  const declared = (p) => String(p?.apiProtocol ?? p?.api ?? '').trim();
+  const pid = String(api?.provider ?? '').trim();
+  if (pid) {
+    const p = list.find((x) => x.id === pid);
+    const d = declared(p);
+    if (d) return normalizeProtocol(d);
+  }
+  const norm = (v) => String(v ?? '').trim().replace(/\/+$/, '').toLowerCase();
+  const base = norm(api?.baseUrl ?? api?.baseURL);
+  if (base) {
+    const hit = list.find((x) => norm(x.baseURL ?? x.baseUrl) === base);
+    const d = declared(hit);
+    if (d) return normalizeProtocol(d);
+  }
+  return '';
+}
+
+/**
  * 解析当前 api 配置里真正该用的 API Key。
  *
  * 优先级：**当前选中的目录提供商的 Key > 顶层 api.apiKey**。
@@ -425,6 +525,11 @@ export function hasApiProvider() {
 /** 测试用：直接拿当前生效的 api 目标（不要在生产代码里用）。 */
 export function __effectiveApiForTest() {
   return effectiveApi();
+}
+
+/** 测试用：验证协议解析的优先级（生产代码不要用）。 */
+export function __protocolOfEndpointForTest(cfg, api) {
+  return protocolOfEndpoint(cfg, api);
 }
 
 function effectiveApi() {
@@ -561,7 +666,11 @@ export function resolveSpecializedRoute(messages, cfg, api) {
     api: {
       ...api,
       baseUrl: ep.baseUrl,
-      apiKey: ep.apiKey || api.apiKey,
+      // 2026-11-27 BUGHUNT-Y2 BUG-1：这是跨 provider 分支（baseURL 不同），
+      // ep.apiKey || api.apiKey 会在专用模型所属 provider 没配 Key 时，把主
+      // provider 的 Key 发往第三方端点 —— 凭据泄露。跨 provider 绝不能 fallback，
+      // 空就是没配（让请求按未鉴权失败，而不是带着别人的 Key 出门）。
+      apiKey: ep.apiKey,
       protocol: ep.protocol,
       provider: hit.id,
       model: forced
@@ -649,8 +758,13 @@ export function isRetryableError(error) {
   if (/aborted|中止|已取消|cancel/i.test(msg)) return false;
 
   // 明确的客户端错误：重试也不会变好，只会白烧额度
-  if (/HTTP\s*(401|400|403|404|405|409|413|422)/i.test(msg)) return false;
+  // （2026-11-24 第五轮 P3：补 402 欠费 —— 原先报错体含 "quota" 被 :755 判可重试，
+  //   确定性失败每条消息多退避重试 3 次）
+  if (/HTTP\s*(401|400|402|403|404|405|409|413|422)/i.test(msg)) return false;
   if (/unauthorized|forbidden|invalid api.?key|incorrect api.?key/i.test(msg)) return false;
+  // 2026-11-24 修（第五轮 P3）：baseUrl 非法（漏 https://）时 joinUrl 吞错、fetch 抛
+  //   URL 解析异常被 :760 的「模型请求失败」兜底判可重试 —— 配置错误永远修不好，不该重试。
+  if (/Invalid URL|Failed to parse URL/i.test(msg)) return false;
 
   // 明确的暂时性故障（408 请求超时同样值得退避重试一次 —— 2026-09-25 补）
   if (/HTTP\s*(5\d\d|408)/i.test(msg)) return true;                  // 5xx + 408
@@ -693,6 +807,31 @@ export function isRetryableError(error) {
  *   （M3，2026-10-14 加）。orchestrator 用它做"单次唤醒请求预算"的实时扣减 ——
  *   轮级扣减会低估 (1+重试)×(备选数) 倍的计费请求量。
  */
+// ── 短期降级记忆（2026-11-29 BUGHUNT-Z2 BUG-1，P1）────────────────────────
+// 键 = label|model，值 = 该候选"暂时别用"的到期时间戳。某候选出现可重试失败
+// （5xx/超时）后记 60 秒，期间后续工具循环轮次直接跳过它，避免每轮都重打主模型
+// 把唤醒请求预算烧光；60 秒后自动重探。非可重试错误（4xx/上下文超长）不记。
+const DEGRADE_MEMO_TTL_MS = 60 * 1000;
+const degradeMemo = new Map();
+
+function degradeKey(c) {
+  return `${c?.label || ''}|${c?.overrides?.model || c?.overrides?.baseUrl || ''}`;
+}
+
+function degradeMemoActive(c, nowMs = Date.now()) {
+  const until = degradeMemo.get(degradeKey(c));
+  return Number.isFinite(until) && until > nowMs;
+}
+
+function degradeMemoMark(c) {
+  if (degradeMemo.size > 64) degradeMemo.clear();
+  degradeMemo.set(degradeKey(c), Date.now() + DEGRADE_MEMO_TTL_MS);
+}
+
+function degradeMemoClear(c) {
+  degradeMemo.delete(degradeKey(c));
+}
+
 export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = null } = {}) {
   // ── 调用方显式给了 overrides 时，候选序列就只有它一个（2026-10-27 修）──────
   // 曾无条件用 buildCandidateApis() 的候选覆盖 args.overrides —— 而候选第一项恒为
@@ -707,9 +846,25 @@ export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = n
   // （见该函数注释）—— 独立配置的价值就在于隔离，不该被主模型/备选链覆盖。
   // 代价：专用配置本身填错时会真的失败（不再偷偷退回全局）。这是**正确**的失败，
   // 且自检页有「连接检测」可以先验一遍。
-  const candidates = args?.overrides
+  const candidates0 = args?.overrides
     ? [{ overrides: args.overrides, label: args.overrides.model || '(专用模型)' }]
     : buildCandidateApis();
+  // 2026-11-29 BUGHUNT-Z2 BUG-1（P1）：每轮工具循环都会重新调本函数，而它总是
+  // 从 candidates[0]（主模型）开始 —— 主模型挂了时，3 轮工具循环 × (3 重试+备选)
+  // 会把 12 点唤醒预算烧光，第 4 轮直接"请求数超限"报错，群里零回复。
+  // 加一层短期降级记忆：某候选可重试失败（5xx/超时）后 60 秒内直接跳过它，
+  // 让后续轮次一步到位用备选；60 秒后自动重探，主模型恢复即回归。
+  // 2026-11-29 修：这里必须是 let —— 2026-11-29 降级记忆那次改动误写成 const，
+  //   多个候选且都不在降级期时 `candidates = alive` 抛 TypeError，所有正常多模型
+  //   调用（主+备选）直接崩掉。
+  let candidates = candidates0;
+  if (candidates.length > 1) {
+    const nowMs = Date.now();
+    const alive = candidates.filter((c) => !degradeMemoActive(c, nowMs));
+    if (alive.length) candidates = alive;
+  } else if (degradeMemoActive(candidates[0], Date.now())) {
+    // 只有一个候选（用户在页面指定了专用模型）就不跳过，避免完全无模型可用
+  }
   let lastError = null;
   // A2（收包人报告 2026-10-27）：推理模型把 max_tokens 全花在 thinking 上，
   // 正文 0 字 + finishReason=length。旧实现对这种"成功响应"不做任何处理，
@@ -733,8 +888,11 @@ export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = n
       try {
         // M3：记账回调绝不允许影响请求本身（它只是计数器），异常一律吞掉
         try { onAttempt?.(); } catch { /* ignore */ }
-        const r = await chatCompletion({ ...args, overrides });
+        // 透传给内部降级重试：那也是一次真实计费请求，必须同样扣预算
+        const r = await chatCompletion({ ...args, overrides, onDegradeAttempt: onAttempt });
         r._usedModel = r.model || (overrides?.model ?? getConfig().api?.model ?? '');
+        // Z2 BUG-1：该候选成功了，清掉它的失败记忆（主模型恢复后立刻回归）
+        degradeMemoClear(candidates[ci]);
         // 把"这次实际用的端点"一并带回去：备选模型可能来自**另一个 provider**，
         // 调用方要据此同步 vendor，否则成本看板的「渠道：模型」聚合会串味。
         // L1：优先用 chatCompletion 内部记下的 _usedApi（它包含账号池挑中的端点），
@@ -754,7 +912,26 @@ export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = n
           try {
             // 记账口径与正常尝试一致：升额重试也是一次真实请求
             try { onAttempt?.(); } catch { /* ignore */ }
-            const r2 = await chatCompletion({ ...args, maxTokens: bump, overrides });
+            const r2 = await chatCompletion({ ...args, maxTokens: bump, overrides, onDegradeAttempt: onAttempt });
+            // ⚠️ 2026-11-18 修（P2）：第一次请求是**真实计费**的（推理模型常把整整
+            //   数千输出 token 花在 thinking 上，正文为空）。原实现 `return r2` 把
+            //   r.usage 整份丢掉 → 用量页 / 账本 / 遥测 / 成本看板对这类会话系统性偏低，
+            //   而 onAttempt 已经按两次扣过预算，数字自相矛盾。
+            r2.usage = mergeUsage(r.usage, r2.usage);
+            // 2026-11-25 修（历轮暂缓项复核）：reasoning tokens 等附加统计记在
+            //   result.extraUsage（applyResultTransforms / llm.usage 写入），而
+            //   mergeUsage 只合 usage 三件套。原实现直接 return r2，首个请求的
+            //   extraUsage 整份丢失 —— 推理模型空正文升额路径 reasoning tokens
+            //   系统性少记一次。按 key 累加两侧同口径合并。
+            if (r.extraUsage && typeof r.extraUsage === 'object') {
+              const mergedExtra = { ...r.extraUsage };
+              if (r2.extraUsage && typeof r2.extraUsage === 'object') {
+                for (const [k, v] of Object.entries(r2.extraUsage)) {
+                  mergedExtra[k] = (Number(mergedExtra[k]) || 0) + (Number(v) || 0);
+                }
+              }
+              r2.extraUsage = mergedExtra;
+            }
             // 升额后也空（模型就是不吐正文）→ 仍返回这次结果，但给上层留痕
             r2._usedModel = r2.model || r._usedModel;
             r2._usedApi = r2._usedApi ?? r._usedApi;
@@ -786,9 +963,16 @@ export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = n
     }
     // 该候选的所有重试都失败了：只有错误可重试才值得试下一个备选；
     // 4xx（密钥错/参数错）换模型通常也没用，但备选可能用不同提供商，仍继续尝试。
-    // 组E P1：上下文超限是"消息太长"，换模型救不了；别再逐个打 fallback，
-    // 交给 orchestrator 激进裁剪后重试一次（context_length_exceeded 自愈路径）。
-    if (lastError?.noFallback) break;
+    //
+    // Z2 BUG-1：可重试失败（5xx/超时）写入短期记忆，后续轮次直接跳过该候选。
+    if (lastError && !lastError.noFallback && isRetryableError(lastError)) {
+      degradeMemoMark(candidates[ci]);
+    }
+    // 组E P1 / Z2 BUG-2（P2）：上下文超长时**不该**一刀切放弃备选 —— 不同模型的
+    // 上下文窗口不同，"主模型太小"恰恰是大窗口备选能救的场景。原实现直接 break
+    // 让兜底形同虚设；改为继续试下一个候选（每个候选内不再重试），都不行再抛给
+    // orchestrator 走激进裁剪自愈。
+    if (lastError?.noFallback) continue;
   }
   throw lastError ?? new Error('模型请求失败（主模型与全部备选均不可用）');
 }
@@ -809,7 +993,7 @@ export async function chatCompletionWithRetry(args, retries = 2, { onAttempt = n
  *    否则会出现"Skill 悄悄多打一次 API"这种既难发现又烧钱的问题。
  *    所以 Skill 只能给函数（改 body / 给建议），重试动作由本函数执行。
  */
-export async function chatCompletion({ messages, tools = null, toolChoice = 'auto', temperature = null, signal = null, overrides = null, skillContext = null, maxTokens = 0, buildOnly = false, tag = 'call', sameBody = null, timeoutMs: timeoutMsOpt = 0 }) {
+export async function chatCompletion({ messages, tools = null, toolChoice = 'auto', temperature = null, signal = null, overrides = null, skillContext = null, maxTokens = 0, buildOnly = false, tag = 'call', sameBody = null, timeoutMs: timeoutMsOpt = 0, onDegradeAttempt = null }) {
   const baseApi = overrides || effectiveApi();
   // 主调用路径才切"图片/视频专用模型"（见 specializedModelFor 注释）
   let api = baseApi;
@@ -838,18 +1022,25 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
     }
     // ── 图片/视频专用模型（0.4.9.2 反馈修复）：连端点一起切，不再只换名 ──
     const route = resolveSpecializedRoute(messages, getConfig(), api);
-    if (route.forced) api = route.api;
+    if (route.forced) {
+      api = route.api;
+      // 2026-11-24 修（第五轮 P2）：专用模型托管在另一 provider 时端点已整体切走，
+      //   poolAccountId 不清会把成败/延迟记在池账号头上 —— 健康账号因别家端点的
+      //   失败被误降权、冷却，成功延迟也记错，调度持续失真。切走后本请求不再回池。
+      poolAccountId = '';
+    }
   }
   const ctx = skillContext || { api, model: api.model, messages };
 
   // ── API 协议（2026-10-19，「API 协议」下拉的运行时落点）──
-  // 优先级：overrides 显式带的（备选模型切提供商时由 resolveProviderEndpoint 填入）
-  // > api.provider 对应提供商记录的 > 当前选中主提供商的 > openai。
-  // 这样记忆整理等只传 {baseUrl, apiKey, model} 的 overrides 也不会用错协议。
+  // 优先级：overrides 显式带的 > overrides 的 provider id > 与 baseUrl 相同的
+  // 提供商记录 > 当前选中主提供商的 > openai。
+  // 2026-11-23 修（P1）：后两级补了"按 baseUrl 反查"和"provider 显式 openai"，
+  // 否则记忆整理等只传 {baseUrl, apiKey, model} 的 overrides 会继承全局协议，
+  // 跨协议时拿错 URL/body（见 protocolOfEndpoint 注释）。
   const cfgForProto = getConfig();
   const proto = normalizeProtocol(
-    api.protocol
-    || protocolForProvider(cfgForProto, api.provider)
+    protocolOfEndpoint(cfgForProto, api)
     || protocolForProvider(cfgForProto, cfgForProto.api?.provider)
     || 'openai'
   );
@@ -915,7 +1106,14 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
   // timeoutMs 入参优先于 api.timeoutMs（预热用：服务端饱和时预热请求排队 90-180s
   // 会一直占着上游并发位，把限流越滚越紧；预热宁可早断）。下限 5s 不变。
   const timeoutMs = Math.max(5000, Number(timeoutMsOpt) || Number(api.timeoutMs) || 180000);
-  const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  // 2026-11-25 修（历轮暂缓项复核）：降级重试原来与首请求共用同一个 timeout 定时器
+  //   —— 慢网关在 timeoutMs 的 90% 时才回 400，降级重试只剩 10% 残余预算，必然超时。
+  //   改为可重新武装：降级重试拿到一个完整的 timeoutMs 窗口（不叠加，各自独立）。
+  let timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  const armTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+  };
   // ── 外层 abort 监听的句柄（2026-10-07 修）──
   // 原写法 `signal.addEventListener('abort', …, { once: true })`：once 只在**真的 abort 时**
   // 才移除监听器，而正常跑完的请求会把它永久留在会话 signal 上。
@@ -984,9 +1182,9 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
       apiKey: api.apiKey,
       model: api.model,
       openaiBody: body,
-      extraHeaders: authHeaders(api.apiKey, api.baseUrl, api.model)
+      extraHeaders: authHeaders(api.apiKey, api.baseUrl, api.model, proto)
     });
-    const res = await fetch(built.url, {
+    const res = await guardedProviderFetch(built.url, {
       method: 'POST',
       headers: built.headers,
       body: JSON.stringify(built.body),
@@ -1067,20 +1265,32 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
         : `模型请求超时（${timeoutMs}ms）`);
       e.afterSend = requestSent;
       e.noRetry = requestSent;
+      // 2026-11-23 修（P2）：error-l10n 的「超时」规则早就写好了，但只在 HTTP
+      //   非 2xx 分支调用 annotateApiError —— 本地超时永远走兜底、UI 没有中文解释卡。
+      annotateApiError(e, { status: 0, model: api.model });
+      if (e.human?.title) e.message = `${e.human.title}\n${e.message}`;
       logFailure(`${e.message}（requestSent=${requestSent}）`);
       throw e;
     }
-    const wrapped = new Error(`模型请求失败：${error?.cause?.message ?? error?.message ?? error}`);
+    // 2026-11-25 修（历轮暂缓项复核）：fetch 的 error.cause.message 常带
+    //   "connect ECONNREFUSED 127.0.0.1:8080" 之类内网地址/端口，原先未过
+    //   redactErrorBody 就进了 wrapped.message → logFailure 和上层 UI。与同文件
+    //   HTTP 失败分支（:1257 等）口径对齐，此处统一脱敏后再构造。
+    const wrapped = new Error(`模型请求失败：${redactErrorBody(error?.cause?.message ?? error?.message ?? error, 300)}`);
+    annotateApiError(wrapped, { status: 0, model: api.model });
+    if (wrapped.human?.title) wrapped.message = `${wrapped.human.title}\n${wrapped.message}`;
     logFailure(wrapped.message);
     throw wrapped;
   }
 
   // ── 参数被网关拒绝时的一次性降级重试 ──
-  // 场景：Skill 加上了 thinking/reasoning 参数，但该网关/模型不认（400/422）。
+  // 场景：Skill 加上了 thinking/reasoning 参数，但该网关/模型不认（400/422）；
+  // 图片格式不被接受时网关常回 415（webp/avif），image-compat 的 isImageRejection
+  // 早就接受 415，但这里的门槛把它挡在门外 → 摘图降级永远不执行（2026-11-23 修）。
   // 谁来决定"去掉哪些参数"？由 Skill 通过 llm.retry-advisor 给建议；
   // **重试动作仍然在这里执行**，所以超时预算、abort、日志、计费口径都不变。
   let degradeNote = null;
-  if (!res.ok && (res.status === 400 || res.status === 422)) {
+  if (!res.ok && (res.status === 400 || res.status === 415 || res.status === 422)) {
     const retry = await withoutRejectedParams(body, res.text, ctx, res.status);
     if (retry) {
       degradeNote = retry.reason || '网关拒绝扩展参数，已去掉后重试';
@@ -1090,6 +1300,15 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
         retry.body.temperature = removedTemperature;
       }
       try {
+        // 2026-11-26 修（P2）：降级重试是一次**额外**的真实计费请求，但它在
+        // chatCompletion 内部，而预算回调 onAttempt 属于外层 chatCompletionWithRetry。
+        // 外层只在「每次调用 chatCompletion 前」记一次账，不知道内部多打了一发 ——
+        // orchestrator 的注释正点名了这个缺口（"chatCompletion 自身在参数被拒时
+        // 还会再发一次"）却没把它纳入。这里由外层透传进来，与主重试、空正文升额
+        // 同口径；M3：记账回调绝不影响请求本身，异常一律吞掉。
+        try { onDegradeAttempt?.(); } catch { /* ignore */ }
+        // 2026-11-25：降级重试是一次新的真实请求，重新武装超时预算（见 armTimer 注释）
+        armTimer();
         res = await post(retry.body);
       } catch (error) {
         cleanup();
@@ -1104,10 +1323,15 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
             ? `模型请求超时（${timeoutMs}ms，请求已发出，可能已被上游计费，未自动重试以避免重复计费）`
             : `模型请求超时（${timeoutMs}ms）`);
           e.noRetry = requestSent;
+          annotateApiError(e, { status: 0, model: api.model });
+          if (e.human?.title) e.message = `${e.human.title}\n${e.message}`;
           logFailure(`${e.message}（降级重试路径，requestSent=${requestSent}）`);
           throw e;
         }
-        const wrapped = new Error(`模型请求失败：${error?.cause?.message ?? error?.message ?? error}`);
+        // 2026-11-25：降级重试路径与主路径同口径，网络失败 cause 先脱敏再进日志（见上方注释）
+        const wrapped = new Error(`模型请求失败：${redactErrorBody(error?.cause?.message ?? error?.message ?? error, 300)}`);
+        annotateApiError(wrapped, { status: 0, model: api.model });
+        if (wrapped.human?.title) wrapped.message = `${wrapped.human.title}\n${wrapped.message}`;
         logFailure(wrapped.message);
         throw wrapped;
       }
@@ -1118,19 +1342,21 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
   if (!res.ok) {
     // 回报账号池：失败要降权，限流还要冷却
     if (poolAccountId) {
-      reportPoolFeedback({ accountId: poolAccountId, ok: false, status: res.status, error: res.text.slice(0, 300) });
+      // 2026-11-19 修（第十二轮 P3）：原传未脱敏的 res.text，与同分支 1181/1191/1200
+      //   的 redactErrorBody 口径不一致，上游错误体里的内网地址/凭据会流出核心边界。
+      reportPoolFeedback({ accountId: poolAccountId, ok: false, status: res.status, error: redactErrorBody(res.text, 300) });
     }
     // ⚠️ 上下文超限要给**可操作的诊断**（2026-10-07 加）。
     //   这类400 此前被原样抛出 → isRetryableError 把 400 判为不可重试 →
     //   会话直接 error，用户只看到一大段英文 API 报错，且**无任何自愈路径**
     //   （retrySession 在发过消息后被拒），只能改配置重启。
     //   而它的唯一成因是"本次提示词太长"—— 那是可以在提示词层面直接调的量。
-    if (res.status === 400 && /context[_ ]length|maximum context|too many tokens|reduce the length|上下文超|超出.*上限/i.test(res.text)) {
+    if (isContextLengthError(res.status, res.text)) {
       const chars = (() => { try { return JSON.stringify(body).length; } catch { return 0; } })();
       const e = new Error(
         `上下文超出模型上限（${api.model || '当前模型'}）：本次请求体约 ${(chars / 1024).toFixed(0)}K 字符 / ${messages.length} 条消息。`
         + '请调小「全部响应」档的历史条数（设置 → 聊天 →「⚡ 活跃设置」→「⚙ 档位设置」→ ④ 其余情况），或关闭图片输入、'
-        + '减少启用中的 Skill 提示词片段。原始错误：' + res.text.slice(0, 200)
+        + '减少启用中的 Skill 提示词片段。原始错误：' + redactErrorBody(res.text, 200)
       );
       e.code = 'context_length_exceeded';
       // 组E P1：这类 400 的成因是"本次消息太长"，换任何模型都一样超。
@@ -1140,7 +1366,7 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
       logFailure(e.message);
       throw e;
     }
-    logFailure(`模型 API HTTP ${res.status}：${res.text.slice(0, 300)}`);
+    logFailure(`模型 API HTTP ${res.status}：${redactErrorBody(res.text, 300)}`);
     // 2026-10-18：HTTP 错误本地化。error-l10n.js 的规则早就写好了（429/401/402/5xx/
     // 模型不存在/接口地址错……全都有中文「原因 + 怎么办」），但**从未被调用** ——
     // 用户实际看到的一直是 "模型 API HTTP 429: {"error":...}" 这种英文原文。
@@ -1148,7 +1374,8 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
     //   前端详情页渲染成中文解释卡片（前端早就按这个契约写好了）。
     // · message 前置中文标题：日志、QQ 提示、老前端等只读 message 的路径也能看懂；
     //   技术原文完整保留在后面，isRetryableError 的 /HTTP 429|rate limit|quota/ 照常匹配。
-    const err = new Error(`模型 API HTTP ${res.status}：${res.text.slice(0, 500)}`);
+    // 回显体脱敏（见上方 redactErrorBody 注释）—— 不再原样带出中转端错误页
+    const err = new Error(`模型 API HTTP ${res.status}：${redactErrorBody(res.text, 500)}`);
     err.status = res.status;
     annotateApiError(err, { status: res.status, text: res.text, model: api.model });
     if (err.human?.title) err.message = `${err.human.title}\n${err.message}`;
@@ -1170,7 +1397,7 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
     if (poolAccountId) {
       reportPoolFeedback({ accountId: poolAccountId, ok: false, status: res.status, error: 'JSON 解析失败（坏响应体）' });
     }
-    const preview = rawText.replace(/\s+/g, ' ').trim().slice(0, 200);
+    const preview = redactErrorBody(rawText.replace(/\s+/g, ' ').trim(), 200);
     const looksLikeHtml = /^\s*</.test(rawText);
     const hint = !rawText.trim()
       ? '响应体为空（网关可能提前断流）'
@@ -1178,6 +1405,15 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
         ? '响应是 HTML 而非 JSON（可能是网关错误页/鉴权页）'
         : '响应不是合法 JSON（可能被截断）';
     const parseFail = new Error(`模型 API 返回了无法解析的 JSON：${hint}。content-type=${res.contentType || '未知'}，长度=${rawText.length}，内容预览：${preview || '（空）'}`);
+    // 2026-11-17 修（H4）：能走到这里说明 HTTP 已 2xx（非 2xx 在上方单独处理），
+    // 且 res.text() 吞掉过流读取异常（见 post() 里的 .catch(()=>'')）——典型成因是
+    // 网关提前断流 / 上游已生成完但 body 没传回来。此时上游**很可能已经计费**。
+    // 早期未标 noRetry，parseFail 被 isRetryableError 的 /JSON/i 判为可重试 →
+    // 原样重发同一个 prompt → 重复扣费（与超时路径 1069 行的 noRetry 防重复计费
+    // 逻辑自相矛盾）。标记后：不重试同一端点，交给 fallback 换模型/端点。
+    parseFail.noRetry = true;
+    annotateApiError(parseFail, { status: 0, model: api.model });
+    if (parseFail.human?.title) parseFail.message = `${parseFail.human.title}\n${parseFail.message}`;
     logFailure(parseFail.message);
     throw parseFail;
   }
@@ -1185,7 +1421,10 @@ export async function chatCompletion({ messages, tools = null, toolChoice = 'aut
   // {choices, usage, model} —— 下游（工具调用执行、usage 统计、成本估算）零改动。
   const norm = parseProtocolResponse(proto, data, api.model);
   const choice = norm?.choices?.[0];
-  if (!choice) throw new Error(`模型 API 响应缺少 choices：${JSON.stringify(data).slice(0, 300)}`);
+  // 2026-11-19 修（第十二轮 P3）：原用裸 JSON.stringify(data) 回显响应体，与同函数
+  //   1169/1181/1191/1200/1222 五处 redactErrorBody 口径不一致，中转端错误页的
+  //   内网地址/凭据会随消息进日志与 UI。补脱敏。
+  if (!choice) throw new Error(`模型 API 响应缺少 choices：${redactErrorBody(JSON.stringify(data), 300)}`);
 
   const result = {
     message: choice.message ?? {},
@@ -1349,7 +1588,7 @@ export async function listModels() {
   const { url, headers } = protocolModelsRequest(proto, cfg.baseUrl, cfg.apiKey);
   let res;
   try {
-    res = await fetch(url, {
+    res = await guardedProviderFetch(url, {
       headers,
       signal: AbortSignal.timeout(15000),
       dispatcher: dispatcherFor()   // 网络代理：与对话请求同一条通道
@@ -1395,7 +1634,7 @@ export async function listModels() {
 // 原始 usage 摊开，下次再出现就能一眼分辨是"上游真没命中"还是"上游没给这个数"。
 let cacheFieldWarned = 0;
 const CACHE_FIELD_WARN_MAX = 20;
-function usageHasCacheField(usage) {
+export function usageHasCacheField(usage) {
   if (!usage || typeof usage !== 'object') return false;
   const d = usage.prompt_tokens_details;
   return Boolean(
@@ -1459,9 +1698,12 @@ export function estimateCost(usage, opts = {}) {
   // 不传才回退到当前选中的模型。
   const model = String(opts.model ?? cfg.model ?? '');
 
-  const promptTokens = Number(usage?.promptTokens) || 0;
-  const completionTokens = Number(usage?.completionTokens) || 0;
-  const cachedTokens = Math.min(Number(usage?.cachedTokens) || 0, promptTokens);
+  // 2026-11-27 BUGHUNT-S3 BUG-2/3：非有限/负值 token 会产生 NaN/Infinity 成本
+  // （JSON 序列化成 null）或负命中率。入口统一夹到非负有限数。
+  const safeTok = (x) => { const n = Number(x); return Number.isFinite(n) && n > 0 ? n : 0; };
+  const promptTokens = safeTok(usage?.promptTokens);
+  const completionTokens = safeTok(usage?.completionTokens);
+  const cachedTokens = Math.max(0, Math.min(safeTok(usage?.cachedTokens), promptTokens));
   // 未命中缓存的输入 = 总输入 - 命中部分
   const freshTokens = Math.max(0, promptTokens - cachedTokens);
 

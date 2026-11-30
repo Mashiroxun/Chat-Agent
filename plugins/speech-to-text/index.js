@@ -17,7 +17,7 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
-import { withinWindow } from '../../src/elapsed.js';
+import { withinWindow, expiredSince } from '../../src/elapsed.js';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -223,7 +223,7 @@ function probeInBackground() {
 
 export function available() {
   // 配置变化 / 失败结果超 60 秒 → 自动重探（修复"首次失败后装好了也永远不可用"）
-  if (probeState !== null && (probedWith !== JSON.stringify(cfg()) || (!probeState && Date.now() - probeAt > PROBE_RETRY_MS))) {
+  if (probeState !== null && (probedWith !== JSON.stringify(cfg()) || (!probeState && expiredSince(probeAt, PROBE_RETRY_MS)))) {
     probeState = null;
   }
   // ⚠️ 2026-10-21：探测中必须按**不可用**返回（与 video-frames:104 同一条铁律）。

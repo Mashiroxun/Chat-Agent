@@ -195,7 +195,7 @@ const CASES = [
          "sensitive information"（后者是提示词安全的正常讨论，不是内容审查）—— 实测踩过。 */
   {
     test: ({ raw, serverMsg, msg }) =>
-      /safety[\s_-]?check|content[\s_-]?(?:filter|policy|moderation)|safety[\s_-]?system|moderation[\s_-]?(?:blocked|flagged)|flagged[\s_-]?(?:by|as)[\s_-]?(?:the[\s_-]?)?(?:safety|moderation|filter|system)|sensitive[\s_-]?(?:content|word|info)\b|risk[\s_-]?control|内容(?:安全|审核|违规)|审核(?:未通过|失败|拦截)|敏感(?:内容|词|信息)/i
+      /safety[\s_-]?check|content[\s_-]?(?:filter|policy|moderation)|safety[\s_-]?system|moderation[\s_-]?(?:blocked|flagged)|flagged[\s_-]?(?:by|as)[\s_-]?(?:the[\s_-]?)?(?:safety|moderation|filter|system)|inappropriate[\s_-]+(?:input|output)|rejected[\s_-]+for[\s_-]+security[\s_-]+reasons|sensitive[\s_-]?(?:content|word|info)\b|risk[\s_-]?control|内容(?:安全|审核|违规)|审核(?:未通过|失败|拦截)|敏感(?:内容|词|信息)/i
         .test(`${raw} ${serverMsg} ${msg}`),
     build: () => ({
       title: '被内容审核拦下了',

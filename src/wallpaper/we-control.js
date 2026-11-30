@@ -18,6 +18,10 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+// 2026-11-25 修（P1 安全）：预览路径必须走目录收口闸。原实现直接 path.join，
+// 恶意工坊包在 project.json 写 "../../../secret.jpg" 就能把任意本地文件读成
+// 预览图发进 QQ 群或交给 LLM。core.js / theme.js 早已用同一道闸，这里补上。
+import { safeJoinInside } from './lib/paths.js';
 import { withinWindow } from '../elapsed.js';
 import os from 'node:os';
 import { execFile, execFileSync } from 'node:child_process';
@@ -258,8 +262,8 @@ function resolvePreview(dir, declared) {
   if (declared) names.push(declared);
   names.push('preview.gif', 'preview.jpg', 'preview.png', 'preview.jpeg', 'preview.webp');
   for (const n of names) {
-    const p = path.join(dir, n);
-    if (fileExists(p)) return p;
+    const p = safeJoinInside(dir, n);   // 2026-11-25：目录收口，拒绝 ../ 穿越
+    if (p && fileExists(p)) return p;
   }
   return '';
 }

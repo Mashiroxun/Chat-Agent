@@ -1,7 +1,7 @@
 // 〔存档 / 用量〕——M9 拆分第 5 段
 'use strict';
 // ── 存档视图 ──
-async function loadChats({ quiet = false } = {}) {
+async function loadChats({ quiet = false, refreshMessages = true } = {}) {
   try {
     const data = await api('/api/chats');
     const next = data.chats || [];
@@ -16,11 +16,15 @@ async function loadChats({ quiet = false } = {}) {
       state.chats = next;
       renderChatList();
     }
-    if (state.currentChatKey) {
+    // 未读数可能只在这里变化（标记已读 / SSE 新消息）→ 页头胶囊同步刷新。
+    try { if (typeof syncChatHeaderUnread === 'function') syncChatHeaderUnread(); } catch { /* ignore */ }
+    if (state.currentChatKey && refreshMessages) {
       // 打开着某群详情时也刷新该群消息。
       // keepView=true：只更新内容，不动分页与滚动位置 ——
       // 否则用户滚出来的内容会被每 15 秒的轮询刷回去。
-      loadChatMessages(state.currentChatKey, { keepView: true });
+      // 2026-11-26 终审：改走防抖入口。SSE 的 chat-update 是**每条消息**一次，
+      // 直接调用等于每条消息拉一遍 5000 条；防抖 + 飞行合并后最多 1.25 次/秒。
+      scheduleChatMessagesRefresh(state.currentChatKey);
     }
   } catch (e) { if (!quiet) console.error(e); }
 }
@@ -43,7 +47,7 @@ function qqAvatarUrl(chatKey, size) {
   const s = size || 100;
   if (m[1] === 'group') return `https://p.qlogo.cn/gh/${id}/${id}/${s}`;
   const localSize = [40, 100, 140, 640].indexOf(Number(s)) >= 0 ? Number(s) : 100;
-  return `/api/avatar/${id}?s=${localSize}`;
+  return withConsoleToken(`/api/avatar/${id}?s=${localSize}`);
 }
 
 /**
@@ -70,13 +74,54 @@ function bindArchiveAvatarFallback(box) {
  * 右侧 pill：有未读 → 红胶囊「N 条未读」；否则 → 灰胶囊「N 条」（消息总数）。
  * 元素上保留 .chat-item class：new-item 入场动画与 ? 主题的彩蛋规则还挂在它上面。
  */
+function chatListFiltered() {
+  const q = String(state.chatQuery || '').trim().toLowerCase();
+  const unreadOnly = !!state.chatUnreadOnly;
+  return (state.chats || []).filter((c) => {
+    if (unreadOnly && !(Number(c.unread) > 0)) return false;
+    if (!q) return true;
+    const name = formatChatTitle(c.key, chatNameOf(c.key));
+    return [name, c.key, c.lastText].filter(Boolean).join('\n').toLowerCase().includes(q);
+  });
+}
+
+function bindChatFilter() {
+  const input = $('#chat-q');
+  if (!input || input.__bound) return;
+  input.__bound = true;
+  input.value = String(state.chatQuery || '');
+  const only = $('#chat-unread-only');
+  if (only) only.checked = !!state.chatUnreadOnly;
+  input.addEventListener('input', () => {
+    state.chatQuery = input.value;
+    renderChatList();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();   // 只清搜索，不触发全局 Esc
+    input.value = '';
+    state.chatQuery = '';
+    renderChatList();
+  });
+  if (only) only.addEventListener('change', () => {
+    state.chatUnreadOnly = !!only.checked;
+    renderChatList();
+  });
+}
+
 function renderChatList() {
+  bindChatFilter();
   const box = $('#chat-items');
   state.seenChatKeys = state.seenChatKeys || new Set();
-  box.innerHTML = state.chats.map((c) => {
+  const rows = chatListFiltered();
+  const total = (state.chats || []).length;
+  const filtering = String(state.chatQuery || '').trim() !== '' || !!state.chatUnreadOnly;
+  const count = $('#chat-filter-count');
+  if (count) count.textContent = filtering ? `匹配 ${rows.length} / 共 ${total}` : '';
+  box.innerHTML = rows.map((c) => {
     const name = formatChatTitle(c.key, chatNameOf(c.key));
     const isNew = !state.seenChatKeys.has(c.key);
-    const fb = String(name || '?').trim().slice(0, 1) || '?';
+    const fb = firstGrapheme(name, '?');
     const url = qqAvatarUrl(c.key, 100);
     const av = url
       ? `<span class="bp-av" data-avk="${esc(c.key)}"><img class="av-img" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-l av-fb" hidden>${esc(fb)}</span></span>`
@@ -85,7 +130,7 @@ function renderChatList() {
       ? `<span class="cc-pill cc-error">${c.unread} 条未读</span>`
       : (c.total ? `<span class="cc-pill cc-gray">${c.total} 条</span>` : '');
     return `
-      <div class="bp-row chat-row chat-item${c.key === state.currentChatKey ? ' on' : ''}${isNew ? ' new-item' : ''}" data-key="${c.key}">
+      <div class="bp-row chat-row chat-item${c.key === state.currentChatKey ? ' on' : ''}${isNew ? ' new-item' : ''}" data-key="${esc(c.key)}">
         ${av}
         <span class="bp-rl">
           <span class="bp-rt">${esc(name)}</span>
@@ -93,8 +138,10 @@ function renderChatList() {
         </span>
         ${pill}
       </div>`;
-  }).join('') || '<div class="bp-empty">还没有消息存档（等白名单里的群/好友来消息）</div>';
-  for (const c of state.chats) state.seenChatKeys.add(c.key);
+  }).join('') || (total
+    ? '<div class="bp-empty">没有匹配的会话（换个关键词，或取消「只看未读」）</div>'
+    : '<div class="bp-empty">还没有消息存档（等白名单里的群/好友来消息）</div>');
+  for (const c of state.chats || []) state.seenChatKeys.add(c.key);
   bindArchiveAvatarFallback(box);
   // 2026-10-23：改事件委托（与 02-sse-sessions.js 的会话列表同一套做法）。
   // 此前逐行 addEventListener：列表每次 SSE/轮询刷新都重建 HTML，N 行就产生 N 个闭包，
@@ -108,15 +155,65 @@ function renderChatList() {
   }
 }
 
+/**
+ * 存档消息刷新的合并入口（2026-11-26 终审）。
+ *
+ * 为什么需要：`chat-update` 是**每条消息**都发一次的事件。旧实现里 SSE 一到就
+ * `loadChats()` → 内部无条件 `loadChatMessages(keepView)` → 一次拉 5000 条、
+ * 一次 `JSON.stringify(5000 条)`。活跃群里这是每秒级的大动作，而且并发请求
+ * 谁后到谁覆盖（没有代际号），界面会短暂回退到缺最新消息的旧快照。
+ *
+ * 三层防护：
+ *   1. **防抖**（这里）：800ms 内的多次触发合并成一次；
+ *   2. **in-flight 合并**（loadChatMessages 内）：已有请求在飞就不再并发，
+ *      标记 queued，回来后补一次 —— 保证任意时刻最多一个 5000 条的请求；
+ *   3. **请求代际**（loadChatMessages 内）：迟到的旧响应直接丢弃。
+ */
+function scheduleChatMessagesRefresh(key) {
+  if (!key) return;
+  if (state.chatMsgTimer) return;          // 已排期 → 合并这次触发
+  state.chatMsgTimer = setTimeout(() => {
+    state.chatMsgTimer = 0;
+    // 排期期间用户可能切走了会话：以执行时刻的 currentChatKey 为准
+    if (state.currentChatKey === key) loadChatMessages(key, { keepView: true });
+  }, 800);
+}
+
 async function selectChat(key) {
+  const prevKey = state.currentChatKey;
+  const same = prevKey === key;
+  // 2026-11-26：按会话记住分页与滚动位置。切走前先存当前视图，回来再恢复；
+  //   旧实现每次切会话都把 chatMsgLimit 重置到第一页，滚到几百条再切回就全丢了。
+  // 2026-11-26 终审（P3）：只有“上一个会话确实已经渲染到 DOM”时才保存。
+  //   快速连点 A→B→C 时，B 还没渲染完就被切走，此时全局 chatMsgLimit 仍是 A 的、
+  //   滚动容器还是 B 的“加载中…”占位 —— 直接保存会把 B 原来的分页/位置覆盖成 A 的。
+  if (!same && prevKey && state.chatRenderedKey === prevKey) {
+    state.chatView = state.chatView || {};
+    const oldScroll = typeof archiveScrollEl === 'function' ? archiveScrollEl() : $('#chat-detail');
+    state.chatView[prevKey] = {
+      limit: Number(state.chatMsgLimit) || CHAT_MSG_PAGE,
+      scrollTop: Number(oldScroll?.scrollTop) || 0
+    };
+  }
   state.currentChatKey = key;
   if (state.quoteMode) state.quoteSelected = new Set();   // 金句按单段对话收录，换会话清空勾选
   renderChatList();
   // R76：详情容器可能已被切页销毁（#chat-detail 只在存档页存在）—— 直接写
   // innerHTML 会抛 TypeError（10/10 日志实测过一次）。切走时静默跳过即可。
   const detail = $('#chat-detail');
-  if (detail) detail.innerHTML = '<div class="empty-hint">加载中…</div>';
+  if (detail && !same) detail.innerHTML = '<div class="empty-hint">加载中…</div>';
+  const saved = state.chatView?.[key];
+  if (same) {
+    await loadChatMessages(key, { keepView: true });
+    return;
+  }
   await loadChatMessages(key);
+  if (state.currentChatKey !== key) return;
+  if (saved?.scrollTop > 0) {
+    // 存档页独立时滚 #chat-detail；被「会话选择」全屏页托管时滚外层 #session-detail。
+    const now = typeof archiveScrollEl === 'function' ? archiveScrollEl() : $('#chat-detail');
+    if (now) now.scrollTop = saved.scrollTop;
+  }
 }
 
 /**
@@ -132,6 +229,21 @@ async function selectChat(key) {
  *    —— 表现为"明明滚下去了，过一会儿自己弹回上面"。
  */
 async function loadChatMessages(key, { keepView = false } = {}) {
+  // 2026-11-26 终审（P2）：三层并发防护，见 scheduleChatMessagesRefresh 的注释。
+  if (!keepView) {
+    // 切群/主动全量刷新：取消排期中的防抖刷新（它拉的是同一个 key，白跑一次）
+    if (state.chatMsgTimer) { clearTimeout(state.chatMsgTimer); state.chatMsgTimer = 0; }
+    state.chatMsgQueued = false;
+  } else if (state.chatMsgInFlight) {
+    // 已有请求在飞：不再并发（并发拉 5000 条只会互相覆盖），标记补一次
+    state.chatMsgQueued = true;
+    return;
+  }
+  // 请求代际：迟到的旧响应不得覆盖新数据。旧实现只有 currentChatKey 判断，
+  // 同一个群连发两条消息 → 两个请求并发 → 先发后到的旧响应把界面刷回缺消息的快照。
+  const mySeq = (state.chatMsgSeq = (state.chatMsgSeq || 0) + 1);
+  state.chatMsgInFlight = true;
+  const prevMsgLen = Array.isArray(state.chatMessages) ? state.chatMessages.length : 0;
   try {
     // 2026-10-23 修复：原先 limit=100000 —— 几万条的群会一次拉回数十 MB JSON，
     // 主线程解析 + 排序造成明显卡顿与内存峰值。改为只取最近 5000 条（前端分页逻辑不变），
@@ -139,11 +251,33 @@ async function loadChatMessages(key, { keepView = false } = {}) {
     const data = await api(`/api/chats/${key.replace(':', '_')}/messages?limit=5000`);
     // 期间用户可能切走了会话，那就别覆盖当前视图
     if (state.currentChatKey !== key) return;
-    state.chatMessages = data.messages || [];
+    // 有更新的请求已经发出 → 本次响应过期，直接丢弃（否则会把新数据刷回旧快照）
+    if (mySeq !== state.chatMsgSeq) return;
+    const messages = data.messages || [];
+
+    // 2026-11-25 修复 #4：每条 chat-update 与每 15 秒轮询都会全量重拉 5000 条，
+    // 但绝大多数时候消息没变。旧代码无条件 state.chatMessages=新数组 →
+    // chatMessagesNewestFirst 的排序缓存按引用失效、全量重排，再无条件
+    // tbody.innerHTML 重建已渲染的几千行（≈2 万节点），造成周期性长任务/卡顿。
+    // 参照 loadChats 列表的 sig 短路写法：同一会话 + 数据未变 + 保视图轮询时
+    // 直接返回，不碰 state、不重建 DOM。
+    // ⚠️ 只短路 keepView 轮询：切会话(keepView=false)必须重置分页并重建结构；
+    //    金句/删除勾选切换直接走 updateChatMessagesBody，不经过这里，不受影响。
+    const sig = JSON.stringify(messages);
+    if (keepView && state.chatMsgSigKey === key && state.chatMsgSig === sig) return;
+    state.chatMsgSigKey = key;
+    state.chatMsgSig = sig;
+    state.chatMessages = messages;
+    // 新消息提示：保视图刷新且用户不在顶部时，才提示“上面有新消息”
+    if (keepView && messages.length > prevMsgLen) {
+      const sc = typeof archiveScrollEl === 'function' ? archiveScrollEl() : $('#chat-detail');
+      if (sc && sc.scrollTop > 80) showChatNewHint(messages.length - prevMsgLen);
+    }
 
     if (keepView && (state.chatMsgLimit || 0) > 0 && $('#chat-msg-body')) {
       // 只更新表格内容：分页不变、滚动位置不变
       updateChatMessagesBody(true);
+      state.chatRenderedKey = key;
     } else {
       // 切换会话：重置分页并从第一页开始
       state.chatMsgLimit = CHAT_MSG_PAGE;
@@ -151,8 +285,27 @@ async function loadChatMessages(key, { keepView = false } = {}) {
     }
   } catch (e) {
     if (state.currentChatKey !== key) return;
+    if (mySeq !== state.chatMsgSeq) return;   // 过期请求的失败不该盖住新请求的结果
+    // 2026-11-25 复审修复：加载失败会用错误占位整块替换 #chat-detail，
+    // #chat-msg-body 随之被销毁。若不清签名，下一次轮询成功且消息未变时
+    // :153 的 sig 短路会直接 return，界面永久停在「加载失败」。清掉签名
+    // 让成功回包重新走完整渲染自愈。
+    state.chatMsgSig = '';
+    state.chatMsgSigKey = '';
+    // 失败占位不是可保存的视图：切走时 selectChat 不应把它的分页/滚动写进 chatView。
+    state.chatRenderedKey = '';
     const box = $('#chat-detail');
     if (box) box.innerHTML = `<div class="empty-hint">加载失败：${esc(e.message)}</div>`;
+  } finally {
+    // 只有「最后一次请求」负责清飞行标记并处理被合并的那次刷新。
+    // 过期请求若也清标记，会把仍在飞的新请求的合并状态搞乱。
+    if (mySeq === state.chatMsgSeq) {
+      state.chatMsgInFlight = false;
+      if (state.chatMsgQueued) {
+        state.chatMsgQueued = false;
+        if (state.currentChatKey === key) loadChatMessages(key, { keepView: true });
+      }
+    }
   }
 }
 
@@ -181,8 +334,9 @@ function renderChatMessages() {
     if (state.chatDeleteSelected && state.chatDeleteSelected.size) state.chatDeleteSelected.clear();
   }
 
-  // 切换会话时重置分页（每个会话独立从第一页开始）
-  state.chatMsgLimit = CHAT_MSG_PAGE;
+  // 2026-11-26：首次打开从第一页开始；之前看过这个会话的话恢复当时的分页。
+  const savedView = state.chatView?.[key];
+  state.chatMsgLimit = Math.max(CHAT_MSG_PAGE, Number(savedView?.limit) || CHAT_MSG_PAGE);
 
   // R190（2026-11-04）：页头与「会话选择」右栏会话头（.chat-head）统一版式：
   //   主标题 = 纯名字（拿不到真名才退回 formatChatTitle 的「群 群号」），
@@ -192,7 +346,7 @@ function renderChatMessages() {
   const meta = state.chats.find((c) => c.key === key) || {};
   const km = /^(group|private):(\d+)$/.exec(String(key || ''));
   const keyText = km ? (km[1] === 'group' ? '群号 ' + km[2] : 'QQ ' + km[2]) : '';
-  const headFb = String(name || '?').trim().slice(0, 1) || '?';
+  const headFb = firstGrapheme(name, '?');
   const headAvUrl = qqAvatarUrl(key, 100);
   const headAv = headAvUrl
     ? `<span class="bp-av" data-avk="${esc(key)}"><img class="av-img" src="${esc(headAvUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-l av-fb" hidden>${esc(headFb)}</span></span>`
@@ -212,11 +366,14 @@ function renderChatMessages() {
       <button class="btn btn-small" id="chat-mute-btn" title="仅屏蔽：把未读标记为已读，不再触发回复（消息保留）">仅屏蔽</button>
       <button class="btn btn-small" id="chat-del-mode-btn" title="选择部分消息删除">选择删除</button>
       <button class="btn btn-small btn-danger" id="chat-clear-btn" title="清空这个会话的全部消息存档">清空存档</button>
+      <button class="btn btn-small" id="chat-jump-latest" title="回到最新（最新消息在最上面）" aria-label="回到最新">↑</button>
+      <button class="btn btn-small" id="chat-new-hint" style="display:none" title="有新消息，点击回到最新"></button>
       <input type="text" id="test-send-text" placeholder="手动发一条测试消息" style="flex:1" />
       <button class="btn btn-small" id="chat-testsend-btn">发送</button>
     </div>
     <div class="chat-toolbar chat-del-bar" id="chat-del-bar" style="display:none">
       <span class="muted" id="chat-del-count">已选 0 条</span>
+      <label class="chat-del-all"><input type="checkbox" id="chat-del-all" /> 全选本页</label>
       <button class="btn btn-small btn-danger" id="chat-del-confirm-btn">删除选中</button>
       <button class="btn btn-small" id="chat-del-cancel-btn">取消</button>
     </div>
@@ -226,6 +383,36 @@ function renderChatMessages() {
   // R190：页头头像的首字兜底（捕获委托，#chat-detail 容器长期存在、绑一次即可；
   // 与列表行的 bindArchiveAvatarFallback 同一函数，flag 防重复绑定）
   bindArchiveAvatarFallback(detail);
+  bindChatMsgMenu();
+  bindChatMsgKeyboard(detail);
+  // 消息行右键：复制 / JSON / 删除（事件委托，tbody 重建不受影响）
+  if (!detail.__chatCtxBound) {
+    detail.__chatCtxBound = true;
+    detail.addEventListener('contextmenu', (e) => {
+      const tr = e.target.closest?.('#chat-msg-body tr[data-midrow]');
+      if (!tr) return;
+      e.preventDefault();
+      openChatMsgMenu(e.clientX, e.clientY, tr);
+    });
+  }
+
+  // 2026-11-26：测试发送的草稿按会话保留 + Enter 发送。旧实现切一次会话就丢输入，
+  //   手动发消息只能点按钮。这里在工具栏重建后恢复草稿，输入即记，发送成功才清。
+  state.chatDrafts = state.chatDrafts || {};
+  const testInput = $('#test-send-text');
+  if (testInput) {
+    testInput.value = state.chatDrafts[key] || '';
+    testInput.addEventListener('input', () => { state.chatDrafts[key] = testInput.value; });
+    testInput.addEventListener('keydown', (e) => {
+      // 2026-11-26 终审（P3）：部分中文输入法用 Enter 上屏后仍会补发一个
+      //   isComposing=false、keyCode=229 的 Enter；只判 isComposing 会把
+      //   “刚上屏的半句话”直接发到群里。229 是 IME 处理中的约定键码。
+      if (e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return;
+      if (!testInput.value.trim()) return;
+      e.preventDefault();
+      $('#chat-testsend-btn')?.click();
+    });
+  }
 
   // 工具栏事件：只在这里绑一次
   // 2026-10-23 修复：这三个按钮此前完全没有错误处理 —— 后端未连接 / 白名单未配时，
@@ -239,21 +426,54 @@ function renderChatMessages() {
     finally { if (btn.isConnected) qaBtnBusy(btn, false); }
   };
   $('#chat-wake-btn').addEventListener('click', (e) => runChatAction(e.currentTarget, async () => {
-    await api(`/api/chats/${key.replace(':', '_')}/wake`, { method: 'POST', body: '{}' });
+    // 2026-11-29（S2-5）：forceWake 返回 false（会话正在运行/启动中）时后端仍是 200，
+    //   旧写法把这次点击当成功 —— 用户点了没反应，也不知道为什么。
+    const r = await api(`/api/chats/${key.replace(':', '_')}/wake`, { method: 'POST', body: '{}' });
+    if (r?.ok === false) throw new Error('该会话正在运行或启动中，请稍候再试');
     refreshStatus();
   }, '唤醒'));
   $('#chat-read-btn').addEventListener('click', (e) => runChatAction(e.currentTarget, async () => {
     await api(`/api/chats/${key.replace(':', '_')}/mark-read`, { method: 'POST', body: '{}' });
-    loadChats();
+    await loadChats();
+    syncChatHeaderUnread();
     // 保持视图：用户可能已经滚到中间了，别把他弹回顶部
     loadChatMessages(key, { keepView: true });
   }, '标记已读'));
   // 仅屏蔽：未读标记为已读、不再触发回复（消息保留在存档里）
   $('#chat-mute-btn').addEventListener('click', (e) => runChatAction(e.currentTarget, async () => {
     await api(`/api/chats/${key.replace(':', '_')}/mute`, { method: 'POST', body: '{}' });
-    loadChats();
+    await loadChats();
+    syncChatHeaderUnread();
     loadChatMessages(key, { keepView: true });
   }, '屏蔽'));
+  // 回到最新：存档按“最新在上”，滚到历史中段后一键回顶
+  $('#chat-jump-latest')?.addEventListener('click', () => {
+    const el = typeof archiveScrollEl === 'function' ? archiveScrollEl() : $('#chat-detail');
+    if (!el) return;
+    try { el.scrollTop = 0; } catch { /* ignore */ }
+    hideChatNewHint();
+  });
+  $('#chat-new-hint')?.addEventListener('click', () => {
+    const el = typeof archiveScrollEl === 'function' ? archiveScrollEl() : $('#chat-detail');
+    if (el) { try { el.scrollTop = 0; } catch { /* ignore */ } }
+    hideChatNewHint();
+  });
+  bindChatNewHintScroll();
+  hideChatNewHint();
+  // 加载更早：滚动到底仍可用；按钮给键盘/触控板用户一个明确入口
+  const moreBtn = $('#chat-msg-more');
+  if (moreBtn) {
+    const loadMore = () => {
+      if (typeof loadMoreChatMessages === 'function') loadMoreChatMessages();
+    };
+    moreBtn.addEventListener('click', loadMore);
+    moreBtn.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' && e.key !== ' ') return;
+      if (!moreBtn.classList.contains('can-load')) return;
+      e.preventDefault();
+      loadMore();
+    });
+  }
   // 清空存档：删除这个会话的全部消息（不可恢复）
   $('#chat-clear-btn').addEventListener('click', async () => {
     const meta = state.chats.find((c) => c.key === key) || {};
@@ -283,6 +503,16 @@ function renderChatMessages() {
   //   是全局的 —— 在删除模式下切会话，新会话的行首有勾选框、工具条却不出现，
   //   用户勾完既删不掉也退不出删除模式。这里按当前状态同步一次。
   updateDelBar();
+  $('#chat-del-all')?.addEventListener('change', (e) => {
+    const on = !!e.currentTarget.checked;
+    document.querySelectorAll('#chat-msg-body .chat-del-check').forEach((cb) => {
+      cb.checked = on;
+      const id = Number(cb.dataset.mid);
+      if (on) state.chatDeleteSelected.add(id); else state.chatDeleteSelected.delete(id);
+    });
+    updateDelBar();
+    syncChatDelAll();
+  });
   $('#chat-del-mode-btn').addEventListener('click', () => {
     state.chatDeleteMode = !state.chatDeleteMode;
     if (!state.chatDeleteMode) state.chatDeleteSelected.clear();
@@ -327,6 +557,7 @@ function renderChatMessages() {
       if (chk.checked) state.chatDeleteSelected.add(id); else state.chatDeleteSelected.delete(id);
       const cnt = $('#chat-del-count');
       if (cnt) cnt.textContent = `已选 ${state.chatDeleteSelected.size} 条`;
+      syncChatDelAll();
     });
   }
   // 2026-10-23 修复：手动发测试消息此前无 try/catch —— 发送失败（未连 OneBot /
@@ -343,6 +574,7 @@ function renderChatMessages() {
         method: 'POST', body: JSON.stringify({ text })
       });
       input.value = '';
+      if (state.chatDrafts) delete state.chatDrafts[key];
       // 同理，保持当前分页与滚动位置
       loadChatMessages(key, { keepView: true });
     } catch (err) {
@@ -353,6 +585,8 @@ function renderChatMessages() {
   });
 
   updateChatMessagesBody();
+  // 记账：这个会话的消息已经真实渲染进 DOM（selectChat 保存分页/滚动位置时依赖它）。
+  state.chatRenderedKey = key;
   // 滚动加载只挂一次（attachScrollLoader 内部有防重复）
   initChatScrollLoader();
   // 金句勾选：事件委托挂在容器上（tbody 会被轮询重建，委托不受影响的）。
@@ -392,6 +626,38 @@ function chatMessagesNewestFirst() {
   return chatMsgSortCache.newestFirst;
 }
 
+/** 消息日期键/标签（2026-11-26）：长存档跨天时插一条日期分隔，避免只看到 HH:MM:SS。 */
+function chatDayKey(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return '';
+  const d = new Date(n);
+  if (!Number.isFinite(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function chatDayLabel(ts) {
+  const n = Number(ts) || 0;
+  if (!n) return '';
+  const d = new Date(n);
+  if (!Number.isFinite(d.getTime())) return '';
+  const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()] || '';
+  return `${chatDayKey(ts)} ${week}`;
+}
+/** 把一批消息渲染成行，日期变化处插入分隔行。start 起用于追加时保持日期连续。 */
+function chatMsgRowsHtml(list, initialDay = '') {
+  let out = '';
+  let prevDay = String(initialDay || '');
+  const cols = (state.quoteMode || state.chatDeleteMode) ? 4 : 3;
+  for (const m of Array.isArray(list) ? list : []) {
+    const day = chatDayKey(m?.ts);
+    if (day && day !== prevDay) {
+      out += `<tr class="chat-day-sep"><td colspan="${cols}">${esc(chatDayLabel(m.ts))}</td></tr>`;
+      prevDay = day;
+    }
+    out += chatMsgRowHtml(m);
+  }
+  return out;
+}
+
 /** 单行消息 HTML（全量渲染与滚动追加共用同一个模板，保证两处长得一样）。 */
 function chatMsgRowHtml(m) {
   // 金句勾选模式：行首加勾选框；选中态存 state.quoteSelected（按消息 id），
@@ -406,11 +672,214 @@ function chatMsgRowHtml(m) {
   const sel = state.quoteMode && state.quoteSelected.has(m.id) ? ' quote-selected' : '';
   const dsel = state.chatDeleteMode && state.chatDeleteSelected.has(m.id) ? ' chat-del-selected' : '';
   return `
-    <tr class="${m.read ? '' : 'unread'}${sel}${dsel}" data-midrow="${m.id}">${q}${d}
+    <tr class="${m.read ? '' : 'unread'}${sel}${dsel}" data-midrow="${m.id}" tabindex="-1">${q}${d}
       <td class="t">${fmtTime(m.ts)}</td>
       <td class="w ${m.self ? 'self' : ''}">${m.self ? '我' : esc(m.senderName)}</td>
-      <td class="text">${esc(m.text)}${m.read ? '' : ' <span class="unread-pill">未读</span>'}</td>
+      <td class="text">${m.recalled ? '<span class="recalled-pill">已撤回</span> ' : ''}${esc(m.text)}${m.read ? '' : ' <span class="unread-pill">未读</span>'}</td>
     </tr>`;
+}
+
+/* ── 消息右键菜单（2026-11-26）────────────────────────────────────────────
+   目标：复制 / 复制原始 JSON / 删除单条消息不再需要先进「选择删除」模式。
+   菜单是 body 下的单例；点空白、滚动、Esc 都会收起。 */
+let chatMsgMenuEl = null;
+let chatMsgMenuAnchor = null;
+let chatMsgMenuBound = false;
+function closeChatMsgMenu() {
+  if (chatMsgMenuEl) {
+    try { chatMsgMenuEl.remove(); } catch { /* ignore */ }
+    chatMsgMenuEl = null;
+  }
+}
+async function copyChatMessageText(msg) {
+  try {
+    await navigator.clipboard.writeText(String(msg?.text ?? ''));
+    if (typeof qaToast === 'function') qaToast('已复制这条消息', { tone: 'ok' });
+    return true;
+  } catch {
+    qaAlert('复制失败：剪贴板不可用');
+    return false;
+  }
+}
+async function deleteChatMessage(key, mid, msg) {
+  if (!await qaConfirm({
+    danger: true,
+    confirmText: '删除',
+    message: `确定删除这条消息？\n\n${String(msg?.text || '').slice(0, 80)}`
+  })) return false;
+  try {
+    await api(`/api/chats/${key.replace(':', '_')}/delete-messages`, {
+      method: 'POST', body: JSON.stringify({ ids: [mid] })
+    });
+    if (typeof qaToast === 'function') qaToast('已删除 1 条消息', { tone: 'ok' });
+    // 单条删除后把选择集合里的 id 一并清掉，避免之后“删除选中”再发一个不存在的 id。
+    try { state.chatDeleteSelected?.delete(mid); } catch { /* ignore */ }
+    try { state.quoteSelected?.delete(mid); } catch { /* ignore */ }
+    loadChats();
+    loadChatMessages(key, { keepView: true });
+    return true;
+  } catch (err) {
+    qaAlert(`删除失败：${err.message}`);
+    return false;
+  }
+}
+function openChatMsgMenu(x, y, tr) {
+  const key = state.currentChatKey;
+  if (!key || !tr) return;
+  const mid = Number(tr.dataset.midrow);
+  const msg = (state.chatMessages || []).find((m) => Number(m?.id) === mid);
+  if (!msg) return;
+  closeChatMsgMenu();
+  const menu = document.createElement('div');
+  menu.className = 'qa-msg-menu';
+  menu.setAttribute('role', 'menu');
+  menu.innerHTML = '<button type="button" role="menuitem" data-act="copy">复制文本</button>'
+    + '<button type="button" role="menuitem" data-act="json">复制原始 JSON</button>'
+    + '<div class="qa-msg-sep"></div>'
+    + '<button class="danger" type="button" role="menuitem" data-act="delete">删除这条</button>';
+  document.body.appendChild(menu);
+  const rect = menu.getBoundingClientRect();
+  menu.style.left = Math.min(Math.max(8, x), Math.max(8, innerWidth - rect.width - 8)) + 'px';
+  menu.style.top = Math.min(Math.max(8, y), Math.max(8, innerHeight - rect.height - 8)) + 'px';
+  chatMsgMenuEl = menu;
+  chatMsgMenuAnchor = tr;
+  // 键盘打开时把焦点送进菜单；鼠标打开也无害。
+  try { menu.querySelector('button')?.focus({ preventScroll: true }); } catch { /* ignore */ }
+
+  menu.addEventListener('click', async (e) => {
+    const btn = e.target.closest?.('[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    closeChatMsgMenu();
+    if (act === 'copy') { await copyChatMessageText(msg); return; }
+    if (act === 'json') {
+      try {
+        await navigator.clipboard.writeText(JSON.stringify(msg, null, 2));
+        if (typeof qaToast === 'function') qaToast('已复制原始 JSON', { tone: 'ok' });
+      } catch { qaAlert('复制失败：剪贴板不可用'); }
+      return;
+    }
+    if (act === 'delete') await deleteChatMessage(key, mid, msg);
+  });
+}
+function openChatMsgMenuForRow(tr) {
+  if (!tr) return;
+  const rect = tr.getBoundingClientRect();
+  openChatMsgMenu(rect.left + 24, rect.top + 12, tr);
+}
+
+/** 消息行键盘操作（2026-11-26）：行可聚焦（tabindex=-1），
+ *  ↑/↓ 换行、c 复制、Enter/Shift+F10 打开右键菜单、Delete 删单条。 */
+function bindChatMsgKeyboard(detail) {
+  if (!detail || detail.__chatKeyBound) return;
+  detail.__chatKeyBound = true;
+  detail.addEventListener('mousedown', (e) => {
+    const tr = e.target.closest?.('#chat-msg-body tr[data-midrow]');
+    if (!tr) return;
+    if (e.target.closest?.('input, button, a, select, textarea')) return;
+    try { tr.focus({ preventScroll: true }); } catch { /* ignore */ }
+  });
+  detail.addEventListener('keydown', (e) => {
+    const tr = e.target.closest?.('#chat-msg-body tr[data-midrow]');
+    if (!tr) return;
+    if (e.target.closest?.('input, button, a, select, textarea')) return;
+    const rows = [...detail.querySelectorAll('#chat-msg-body tr[data-midrow]')];
+    const idx = rows.indexOf(tr);
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = rows[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+      if (next) {
+        next.focus({ preventScroll: false });
+        next.scrollIntoView({ block: 'nearest' });
+      }
+      return;
+    }
+    if ((e.key === 'ContextMenu') || (e.shiftKey && e.key === 'F10') || e.key === 'Enter') {
+      e.preventDefault();
+      openChatMsgMenuForRow(tr);
+      return;
+    }
+    if (e.key === 'c' || e.key === 'C') {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      e.preventDefault();
+      const mid = Number(tr.dataset.midrow);
+      const msg = (state.chatMessages || []).find((m) => Number(m?.id) === mid);
+      if (msg) copyChatMessageText(msg);
+      return;
+    }
+    if (e.key === 'Delete') {
+      e.preventDefault();
+      const key = state.currentChatKey;
+      const mid = Number(tr.dataset.midrow);
+      const msg = (state.chatMessages || []).find((m) => Number(m?.id) === mid);
+      if (key && msg) deleteChatMessage(key, mid, msg);
+    }
+  });
+}
+function bindChatMsgMenu() {
+  if (chatMsgMenuBound) return;
+  chatMsgMenuBound = true;
+  document.addEventListener('click', (e) => {
+    if (chatMsgMenuEl && !e.target.closest?.('.qa-msg-menu')) closeChatMsgMenu();
+  });
+  document.addEventListener('scroll', closeChatMsgMenu, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape' || !chatMsgMenuEl) return;
+    e.preventDefault();
+    const anchor = chatMsgMenuAnchor;
+    closeChatMsgMenu();
+    try { anchor?.focus?.({ preventScroll: true }); } catch { /* ignore */ }
+  }, true);
+}
+
+/* ── 新消息提示（2026-11-26）────────────────────────────────────────────
+   存档按“最新在上”，用户滚到历史中段时新消息插在顶部；只靠滚动补偿会
+   静默改变内容。这里在工具栏给一个「↑ N 条新消息」，点一下回到顶部。 */
+function hideChatNewHint() {
+  const b = $('#chat-new-hint');
+  if (!b) return;
+  b.style.display = 'none';
+  b.textContent = '';
+}
+function showChatNewHint(n) {
+  const b = $('#chat-new-hint');
+  if (!b) return;
+  b.textContent = `↑ ${Math.max(1, Number(n) || 1)} 条新消息`;
+  b.style.display = '';
+}
+function bindChatNewHintScroll() {
+  ['chat-detail', 'session-detail'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el || el.__newHintBound) return;
+    el.__newHintBound = true;
+    el.addEventListener('scroll', () => {
+      if (el.scrollTop < 40) hideChatNewHint();
+    }, { passive: true });
+  });
+}
+
+/** 同步页头「N 未读」胶囊（2026-11-26 终审 P3）。
+ *  页头是 renderChatMessages 生成的静态快照，标记已读 / 仅屏蔽 / SSE 新未读
+ *  只会更新 state.chats —— 不重新同步的话胶囊会一直停在旧数字。 */
+function syncChatHeaderUnread() {
+  const detail = $('#chat-detail');
+  if (!detail) return;
+  const h2 = detail.querySelector('.detail-header h2');
+  if (!h2) return;
+  const meta = (state.chats || []).find((c) => c.key === state.currentChatKey) || {};
+  const unread = Math.max(0, Number(meta.unread) || 0);
+  let pill = h2.querySelector('.unread-pill');
+  if (unread > 0) {
+    if (!pill) {
+      pill = document.createElement('span');
+      pill.className = 'unread-pill';
+      h2.appendChild(pill);
+    }
+    const text = `${unread} 未读`;
+    if (pill.textContent !== text) pill.textContent = text;
+  } else if (pill) {
+    pill.remove();
+  }
 }
 
 /** 更新底部"还有 N 条"与顶部计数文案（全量渲染与追加都要刷这两处）。 */
@@ -420,9 +889,22 @@ function updateChatMessagesMeta(newestFirst) {
   const rest = total - shownCount;
   const more = $('#chat-msg-more');
   if (more) {
-    more.textContent = rest > 0
-      ? `向下滚动加载更早的（还有 ${rest} 条）`
-      : (total > CHAT_MSG_PAGE ? `已显示全部 ${total} 条` : '');
+    if (rest > 0) {
+      more.textContent = `加载更早（还有 ${rest} 条）`;
+      more.classList.add('can-load');
+      more.setAttribute('role', 'button');
+      more.setAttribute('tabindex', '0');
+      more.title = '点击加载更早的消息（也可以继续向下滚动）';
+    } else {
+      // 2026-11-29 BUGHUNT-Z5 P3：拉取上限 5000，"已显示全部 N 条"里的 N 是
+      //   已载入条数，与顶部"共 8000 条"并排会被读成"总共就这么多"。
+      //   明确写成"已载入的全部"，与顶部的总数/截断说明对得上。
+      more.textContent = total > CHAT_MSG_PAGE ? `已显示已载入的全部 ${total} 条` : '';
+      more.classList.remove('can-load');
+      more.removeAttribute('role');
+      more.setAttribute('tabindex', '-1');
+      more.removeAttribute('title');
+    }
   }
   const cnt = $('#chat-detail')?.querySelector('[data-field="chat-msg-count"]');
   if (cnt) {
@@ -435,6 +917,18 @@ function updateChatMessagesMeta(newestFirst) {
       ? `共 ${t} 条 · 已显示 ${shownCount} 条${clipped} · 存储于 data/messages/`
       : '暂无消息';
   }
+  syncChatHeaderUnread();
+}
+
+/** 同步“全选本页”复选框的选中/半选状态（只看当前已渲染的行）。 */
+function syncChatDelAll() {
+  const all = $('#chat-del-all');
+  if (!all) return;
+  const boxes = [...document.querySelectorAll('#chat-msg-body .chat-del-check')];
+  const checked = boxes.filter((b) => b.checked).length;
+  all.disabled = boxes.length === 0;
+  all.checked = boxes.length > 0 && checked === boxes.length;
+  all.indeterminate = checked > 0 && checked < boxes.length;
 }
 
 /**
@@ -448,9 +942,13 @@ function appendChatMessageRows(prevShown) {
   const newestFirst = chatMessagesNewestFirst();
   const limit = Math.min(state.chatMsgLimit, newestFirst.length);
   const rows = newestFirst.slice(prevShown, limit);
-  if (rows.length) tbody.insertAdjacentHTML('beforeend', rows.map(chatMsgRowHtml).join(''));
+  if (rows.length) {
+    const prevDay = prevShown > 0 ? chatDayKey(newestFirst[prevShown - 1]?.ts) : '';
+    tbody.insertAdjacentHTML('beforeend', chatMsgRowsHtml(rows, prevDay));
+  }
   state.chatMsgRendered = limit;
   updateChatMessagesMeta(newestFirst);
+  syncChatDelAll();
 }
 
 /**
@@ -467,23 +965,28 @@ function updateChatMessagesBody(keepScroll = false) {
   const tbody = $('#chat-msg-body');
   if (!detail || !tbody) return;
 
-  const prevTop = keepScroll ? detail.scrollTop : 0;
-  const prevHeight = keepScroll ? detail.scrollHeight : 0;
+  // 2026-11-26 终审（P2）：被「会话选择」全屏页托管时，真正滚动的是外层
+  //   #session-detail（内层 overflow:visible）。补偿必须写到实际滚动容器上，
+  //   否则轮询刷新时视野仍会随顶部新增消息下移。
+  const scrollEl = typeof archiveScrollEl === 'function' ? (archiveScrollEl() || detail) : detail;
+  const prevTop = keepScroll ? scrollEl.scrollTop : 0;
+  const prevHeight = keepScroll ? scrollEl.scrollHeight : 0;
 
   // 倒序后取前 N 条 = 最新的 N 条（排序结果走引用缓存，数据没变不重排）
   const newestFirst = chatMessagesNewestFirst();
   state.chatMsgLimit = Math.max(CHAT_MSG_PAGE, Number(state.chatMsgLimit) || CHAT_MSG_PAGE);
   const shown = newestFirst.slice(0, state.chatMsgLimit);
 
-  tbody.innerHTML = shown.map(chatMsgRowHtml).join('');
+  tbody.innerHTML = chatMsgRowsHtml(shown);
   state.chatMsgRendered = shown.length;   // 行数账本：滚动追加靠它判断该不该走增量
   updateChatMessagesMeta(newestFirst);
 
   // 保险：若内容高度变了导致视口跳动，按增量补偿回来
   if (keepScroll) {
-    const delta = detail.scrollHeight - prevHeight;
-    if (delta !== 0) detail.scrollTop = prevTop + delta;
+    const delta = scrollEl.scrollHeight - prevHeight;
+    if (delta !== 0) scrollEl.scrollTop = prevTop + delta;
   }
+  syncChatDelAll();
 }
 
 /* ══════════════════════════════════════════════════════════════
@@ -1440,10 +1943,16 @@ function renderUsageInsights(stats, box) {
     el.dataset.v = String(target);
     const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
     if (reduce || from === target) { txt.textContent = String(target); return; }
+    // 2026-11-20 修（P2）：加 RAF 代次号（与 tweenField / setCostValue 同一范式）。
+    //    切范围先渲染缓存、接口回来再渲染一次，两次间隔常小于 560ms —— 旧循环
+    //    会把数字写回中间值，表现为"先到终值、又掉回去往上爬"。
+    const run = String(Number(el.dataset.run || 0) + 1);
+    el.dataset.run = run;
     const t0 = performance.now();
     const DUR = 560;
     const ease = (p) => 1 - Math.pow(1 - p, 3);
     const step = (now) => {
+      if (el.dataset.run !== run) return;   // 已有更新的动画接管
       const p = Math.min(1, (now - t0) / DUR);
       txt.textContent = String(Math.round(from + (target - from) * ease(p)));
       if (p < 1) requestAnimationFrame(step);
@@ -1564,7 +2073,7 @@ function renderUsagePage(stats, st, prices) {
                  conic 的弧两端是平头切线，90% 时缺口夹在两个平头之间显得生硬；
                  stroke-linecap:round 给两端真正的圆头，dasharray 还能平滑过渡。 -->
             <svg class="uh-ring" data-field="rate-ring" viewBox="0 0 84 84" aria-hidden="true"
-                 title="缓存命中率分档：≥90% 绿 · 75–90% 橙 · &lt;75% 红">
+                 title="缓存命中率分档：≥90% 绿 · 75–90% 橙 · &lt;75% 红。换模型、跨群切换、同群间隔约 2 分钟都会回落，属正常。">
               <circle class="uh-ring-bg" cx="42" cy="42" r="32"/>
               <circle class="uh-ring-fg" cx="42" cy="42" r="32" pathLength="100"
                       transform="rotate(-90 42 42)"/>
@@ -1849,10 +2358,16 @@ function updateUsagePage(stats, st, prices) {
       if (el.textContent !== final) el.textContent = final;
       return;
     }
+    // 2026-11-19 修（第三轮 P3）：加 RAF 代次号（与 setCostValue 的 dataset.run
+    // 同一范式）—— 480ms 内二次调用会起两个动画循环交替写同一字段 → 数字
+    // 短暂抖动。代次号让旧循环在下一帧自行退出。
+    const run = String(Number(el.dataset.run || 0) + 1);
+    el.dataset.run = run;
     const t0 = performance.now();
     const DUR = 480;
     const ease = (p) => 1 - Math.pow(1 - p, 3);
     const step = (now) => {
+      if (el.dataset.run !== run) return;   // 已有更新的动画接管本字段
       const p = Math.min(1, (now - t0) / DUR);
       const s = fmt(from + (target - from) * ease(p));
       if (el.textContent !== s) el.textContent = s;
@@ -1893,7 +2408,9 @@ function updateUsagePage(stats, st, prices) {
   set('rate-sub', `命中 ${fmtTok(t.cachedTokens)} / 输入 ${fmtTok(t.promptTokens)}`);
   // P1-05：这行分母是命中率唯一的口径说明（CSS 截断已改为换行），补 title 双保险
   const rateSubEl = box.querySelector('[data-field="rate-sub"]');
-  if (rateSubEl) rateSubEl.title = '缓存命中率 = 命中 token ÷ 输入 token';
+  if (rateSubEl) {
+    rateSubEl.title = '缓存命中率 = 命中 token ÷ 输入 token。换模型、跨群切换、同群间隔约 2 分钟都会回落，属正常。';
+  }
   setCostValue(box, t.cost);
   // ⚠️（2026-10-17 N7）成本 0 有**两种完全不同的含义**，必须让用户分得清：
   //   ① 真的没花钱（免费模型 / 本区间没调用）—— 正常；
@@ -2022,6 +2539,10 @@ function updateUsagePage(stats, st, prices) {
         tbody.innerHTML = `<tr><td colspan="${cols}" class="muted">无</td></tr>`;
         tbody.dataset.empty = '1';
       }
+      // 2026-11-25 修复 #3：空态写入「无」占位行后必须把内容指纹清空。
+      // 否则从「今日」(零调用) 切回「近7天」时，html 与切走前完全相同，
+      // 末尾的 sig 短路会误判为"没变化"而跳过重绘，数值表一直停在「无」。
+      tbody.dataset.sig = '';
       return;
     }
     tbody.dataset.empty = '0';
@@ -2227,7 +2748,7 @@ function fillUsageSectionSummaries(stats, box) {
       `主力是 <b>${esc(short(labelOf(top)))}</b>（占 <b>${topShare}%</b> ${metricWord}）；`
       + `整体缓存命中 <b>${fmtRate(t.cacheHitRate)}</b>`
       + (worst ? `，最低的 <b>${esc(short(labelOf(worst)))}</b> 只有 <b>${fmtRate(worst.cacheHitRate)}</b>` : '')
-      + '。');
+      + '。缓存按模型 + 前缀计算：换模型、跨群切换、同群间隔约 2 分钟都会回落，属正常。');
   } else {
     setMeta('models', '');
     setSum('models', '');
@@ -2272,6 +2793,28 @@ function usageDataCachePut(range, data) {
   while (usageDataCache.size > USAGE_DATA_CACHE_MAX) {
     usageDataCache.delete(usageDataCache.keys().next().value);
   }
+}
+
+// ── 近 30 天预热（2026-11-20）──────────────────────────────────────────
+// 用户反馈：打开软件后第一次点「近 30 天」会先卡一下才切过去。
+// 原因：用量页默认只加载「近 7 天」；近 30 天是冷缓存，点下去要等后端现场
+// 汇总 30 天（本机实测 ~300ms，启动期主进程忙时更久）。页面稳定后空闲预热一次，
+// 点击时就能命中 usageDataCache 立即切换（后台仍会拉最新数据）。
+// 只预热 30 天：今日很便宜，全部可能很贵，不值得在用户没点之前先算。
+let usagePrefetchAt = 0;                         // 失败也节流 60s，避免每次切页都重算
+function prefetchUsageRange(range) {
+  if (!range || range === usageRange || usageDataCache.has(range)) return;
+  const now = Date.now();
+  if (usagePrefetchAt && now - usagePrefetchAt < 60_000) return;
+  usagePrefetchAt = now;
+  Promise.all([
+    api(usageStatsUrl(range, false), { timeoutMs: 15000 }),
+    api('/api/status', { timeoutMs: 15000 })
+  ]).then(([stats, st]) => {
+    if (!stats) return;
+    // 只填前端缓存，不动当前页面 / 不改 state.usageStats
+    usageDataCachePut(range, { stats, st, prices: state.modelPrices || {} });
+  }).catch(() => { /* 预热失败静默：点击时仍走正常加载 */ });
 }
 
 /* P0-03（2026-11-14）：刷新/切范围失败不能再静默 —— 旧数字 + 旧时间戳会伪装成
@@ -2339,6 +2882,11 @@ async function loadPluginUsage(range, { force = false } = {}) {
     state.pluginUsage = r;
     renderPluginUsage(r);
   } catch (e) {
+    // ⚠️ 2026-11-20 修（P1）：失败分支原来没有守卫 —— 旧范围（如 7 天）的请求
+    //    超时后，会把当前已经渲染好的新范围（30 天）插件表整块替换成错误文案，
+    //    之后只会被下一次加载改写。与成功路径用同一套令牌/页签/范围判断。
+    if (token !== pluginUsageToken) return;
+    if (state.tab !== 'usage' || usageRange !== range) return;
     // 2026-10-20：原文案让用户"重启 QQ Agent 后重试"—— 代价太重，而且这里失败
     // 多半是后端一时没响应（接口本身存在，上面刚成功过）。页面上就有「刷新」，
     // 它走的是 force=true，会把插件统计一起重拉，指过去就够了。
@@ -2685,6 +3233,9 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
   // ── 轮询刷新：只更新数值，不重建 DOM ──
   if (!force) {
     const range = usageRange;   // 发请求前记下范围，回来时比对（下面）
+    // 2026-11-22 修（P2）：强刷（点刷新/切范围）会 ++usageLoadToken；轮询在途的
+    //   旧响应回来时若只比 range，同范围的旧数据仍会覆盖新统计（“刷新了又跳回去”）。
+    const token = usageLoadToken;
     try {
       const [stats, st] = await Promise.all([
         api(usageStatsUrl(range, false), { timeoutMs: 15000 }),
@@ -2692,6 +3243,8 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
       ]);
       // 用户可能已经切走页签了，那就别动了
       if (state.tab !== 'usage') return;
+      // 强刷/切范围已经开始新加载 → 这一份轮询结果作废
+      if (usageLoadToken !== token) return;
       // ⚠️ 也可能只是**切了时间范围**。轮询分支不重建骨架、不递增
       // usageLoadToken，所以这里没有 token 守卫 —— 曾经只查了页签，
       // 结果是：在途的 15s 请求回来后把**旧范围**的统计覆盖到新范围的
@@ -2782,6 +3335,15 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
     }
     // 范围变了 → 插件统计也要重算（force：点刷新/切范围必须拿到新数）
     loadPluginUsage(range, { force: true });
+
+    // 页面已经稳定 → 空闲时预热「近 30 天」，消掉第一次点击的冷启动等待。
+    // 用 requestIdleCallback 让 7 天的主内容/图表先画完；没有该 API 就退 600ms。
+    if (range !== '30' && !usageDataCache.has('30') && state.tab === 'usage') {
+      const idle = typeof window.requestIdleCallback === 'function'
+        ? (fn) => window.requestIdleCallback(fn, { timeout: 2000 })
+        : (fn) => setTimeout(fn, 600);
+      idle(() => prefetchUsageRange('30'));
+    }
   } catch (e) {
     if (token !== usageLoadToken) return;
     // R226：切范围时旧内容还在页面上 —— 拿掉"切换中"淡示即可，别用错误页覆盖
@@ -2865,16 +3427,20 @@ function openUsageBreakdown(dim, key) {
   const peakEl = overlay.querySelector('#ub-peak');
   const colEl = overlay.querySelector('#ub-col');
 
+  let breakdownSeq = 0;
   async function load() {
+    const seq = ++breakdownSeq;
+    const by = activeBy;   // 请求时快照：迟到回包的列头必须和自己那一批行同维度
     bodyEl.innerHTML = '<tr><td colspan="6" class="muted">加载中…</td></tr>';
     try {
-      const r = await api(`/api/usage/breakdown?range=${encodeURIComponent(usageRange)}&dim=${dim}&key=${encodeURIComponent(key)}&by=${activeBy}`, { timeoutMs: 15000 });
+      const r = await api(`/api/usage/breakdown?range=${encodeURIComponent(usageRange)}&dim=${dim}&key=${encodeURIComponent(key)}&by=${by}`, { timeoutMs: 15000 });
+      if (seq !== breakdownSeq || by !== activeBy) return;
       peakEl.innerHTML = peakSplitHtml(r.totals);
-      colEl.textContent = { model: '模型', chat: '会话', day: '日期' }[activeBy] || '项目';
+      colEl.textContent = { model: '模型', chat: '会话', day: '日期' }[by] || '项目';
       bodyEl.innerHTML = (r.rows || []).length
         ? r.rows.map((x) => `
             <tr>
-              <td>${esc(activeBy === 'chat'
+              <td>${esc(by === 'chat'
                 ? formatChatTitle(x.key, chatNameOf(x.key))
                 : (x.vendor ? `${x.vendor}：${x.model}` : (x.model ?? x.key)))}</td>
               <td class="r">${x.runs}</td>
@@ -2885,6 +3451,7 @@ function openUsageBreakdown(dim, key) {
             </tr>`).join('')
         : '<tr><td colspan="6" class="muted">无数据</td></tr>';
     } catch (e) {
+      if (seq !== breakdownSeq || by !== activeBy) return;
       bodyEl.innerHTML = `<tr><td colspan="6" class="muted">加载失败：${esc(e.message)}</td></tr>`;
     }
   }

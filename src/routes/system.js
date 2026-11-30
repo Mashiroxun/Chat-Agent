@@ -10,6 +10,7 @@ import { todayKey } from '../util.js';
 import { logger } from '../logger.js';
 import { buildPluginUsage } from '../plugin-usage.js';
 import { getAvatar, AVATAR_SIZES } from '../avatar-cache.js';
+import { validateFetchUrl, safeFetch } from '../safe-fetch.js';
 
 /**
  * 给更新源 URL 加一次性查询参数，用于绕过 CDN 缓存。
@@ -190,10 +191,16 @@ export function systemRoutes(deps, shared) {
         // （详见 withCacheBuster 的注释）。自动检查不带，走缓存更快。
         const fresh = url?.searchParams?.get('fresh') === '1';
         const target = fresh ? withCacheBuster(checkUrl) : checkUrl;
+        // 2026-11-18 修（P2）：checkUrl 来自配置，原来直接裸 fetch（redirect: follow）——
+        // 可以指向内网/环回并被 301 过去，属半盲 SSRF。这里先过一遍统一校验。
+        // 2026-11-23 补：首跳校验挡不住"公网 URL 302 到 127.0.0.1"。改用 safeFetch，
+        // 它会逐跳校验、限时、限大小；version.json 很小，256KB 足够。
+        try { await validateFetchUrl(target); }
+        catch (e) { return json(res, 400, { ok: false, current, error: `更新源地址不可用：${String(e?.message ?? e)}` }); }
         try {
-          const r = await fetch(target, { signal: AbortSignal.timeout(8000), cache: 'no-store' });
-          if (!r.ok) throw new Error(`HTTP ${r.status}`);
-          const info = await r.json();
+          const fetched = await safeFetch(target, { timeoutMs: 8000, maxBytes: 256 * 1024 });
+          if (fetched.statusCode !== 200) throw new Error(`HTTP ${fetched.statusCode}`);
+          const info = JSON.parse(fetched.body);
           const latest = String(info.version || '');
           if (!latest) throw new Error('version.json 缺少 version 字段');
           // 远端比本地还低 = 更新源没跟着发版推进。此时 hasUpdate 必然 false，

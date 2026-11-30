@@ -79,12 +79,21 @@ export function splitModelLabel(label) {
   }
 
   // ② 半角冒号：只在「看起来像渠道标签」时才算分隔符。
+  // 2026-11-28 修（审查 P3）：裸 `deepseek-chat:free` 原来被误拆成
+  // vendor=deepseek-chat / model=free → resolveOfficialPrice 返回 null（0 成本）。
+  // 判据（保持 `127.0.0.1:3000:gpt-4` 这种"带端口 host 当渠道"的既有语义）：
+  //   · before 段本身含冒号 → host:port 形态，拆（tests 锁定的合法用例）；
+  //   · before 段是纯标签（不含 `.` / `-`，渠道名不会带模型 id 字符）→ 拆；
+  //   · 其余（裸模型 id 冒出来的 `xxx:free` / 带斜杠 provider 前缀）→ 不拆，
+  //     保守当整段模型 id 走官方价回退。
   const half = s.lastIndexOf(':');
   if (half > 0) {
     const before = s.slice(0, half);
     const after = s.slice(half + 1);
     const isScheme = s.slice(half, half + 3) === '://';
-    if (!isScheme && !before.includes('/') && after.trim()) {
+    const isHostPort = before.includes(':');
+    const looksLikeVendor = !/[.\-]/.test(before);
+    if (!isScheme && !before.includes('/') && after.trim() && (isHostPort || looksLikeVendor)) {
       return { vendor: before.trim(), model: after.trim() };
     }
   }

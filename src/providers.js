@@ -116,7 +116,13 @@ export function importFromDsh(yamlPath) {
     const { apiKey, ...rest } = p;
     return rest;
   });
-  updateConfig({ providers: providersWithoutKeys, dshProviderKeys });
+  // 2026-11-27 BUGHUNT-W2 BUG-2：普通深合并只加键不删键 —— 上次导入里有 Key、
+  // 这次 DSH 里已失效的提供商，其明文 Key 会永久残留在 dshProviderKeys 里
+  // （探针 oldKeySurvived:true）。与 removeProvider:568-575 同口径，整体替换。
+  updateConfig({
+    providers: { __replace__: providersWithoutKeys },
+    dshProviderKeys: { __replace__: dshProviderKeys }
+  });
   return {
     imported: providersWithoutKeys.length,
     models: providersWithoutKeys.reduce((n, p) => n + p.models.length, 0),
@@ -131,13 +137,36 @@ export function currentProviders() {
   return (cfg.providers || []).map((p) => withResolvedKey(p, cfg));
 }
 
+/**
+ * 把 provider 列表写成配置 patch，同时把 legacy `providers[].apiKey` 迁到
+ * `dshProviderKeys`。
+ *
+ * ⚠️ 2026-11-22 修（P1）：currentProviders() 会把旧版明文 Key 解析到 p.apiKey，
+ * 旧实现写回时直接 `const { apiKey, ...rest }` 把它剥掉 —— 老配置改一次协议/
+ * 加删模型，Key 的唯一副本就消失了，之后全 401。
+ */
+function providersPatchWithoutInlineKeys(providers) {
+  const keys = { ...(getConfig().dshProviderKeys || {}) };
+  const stripped = (Array.isArray(providers) ? providers : []).map((p) => {
+    const { apiKey, ...rest } = p || {};
+    const legacy = String(apiKey ?? '').trim();
+    if (legacy && legacy !== '******' && !String(keys[rest.id] ?? '').trim()) {
+      keys[rest.id] = legacy;
+    }
+    return rest;
+  });
+  return { providers: stripped, dshProviderKeys: keys };
+}
+
 /** 给指定提供商设置 API Key（存进配置的 dshProviderKeys，不动 providers 数组）。 */
 export function setProviderKey(providerId, apiKey) {
   const key = String(apiKey ?? '').trim();
   const keys = { ...(getConfig().dshProviderKeys || {}) };
   if (key) keys[providerId] = key;
   else delete keys[providerId];
-  updateConfig({ dshProviderKeys: keys });
+  // ⚠️ deepMerge 对普通对象只补不删：清除 Key 必须整体替换，
+  //   否则 delete 掉的键会从基底原样复活（R14 P2，实测复现）。
+  updateConfig({ dshProviderKeys: { __replace__: keys } });
   return currentProviders().find((p) => p.id === providerId) || null;
 }
 
@@ -271,6 +300,22 @@ export async function validateProviderBaseUrl(raw) {
 }
 
 /**
+ * 主对话请求 / 模型列表统一走这里。
+ *
+ * 2026-11-28 修（P1）：llm.js 之前直接 fetch，undici 默认跟随重定向 —— 服务商
+ * 返回 307 时会把**整段对话 body** 原样重放到 Location 指向的地址（内网服务、
+ * 云元数据 169.254.169.254 等），内部响应还会被当成模型输出解析。
+ *
+ * 这里只做一件事：`redirect: 'error'`，任何重定向直接失败。
+ * 为什么不套 guardedFetch：它的逐跳 DNS 校验会给每次对话都加一次解析，
+ * 且会挡住本机模型服务（Ollama / LM Studio）和只走代理才能解析的海外 API；
+ * baseUrl 本来就是用户自己填的，真正的越权面是"被重定向"，关掉即可。
+ */
+export function guardedProviderFetch(input, init = {}) {
+  return globalThis.fetch(input, { ...init, redirect: 'error' });
+}
+
+/**
  * 用指定 baseUrl/key 获取模型列表（按 API 协议分端点）。
  * @param {string} [protocol='openai'] API 协议（anthropic/google 的 /models 形状不同）
  */
@@ -399,16 +444,23 @@ export async function testModelChat({ baseUrl, apiKey, model, protocol = 'openai
 
 /** 测试一个提供商端点（按 providerId 查目录，或直接给 baseUrl/apiKey [+ protocol]）。 */
 export async function testOneProvider({ providerId = '', baseUrl = '', apiKey = '', protocol = '' } = {}) {
-  let p = currentProviders().find((x) => x.id === providerId);
-  if (!p) {
-    const proto = normalizeProtocol(protocol);
-    const base = normalizeBaseUrl(baseUrl) || PROTOCOL_DEFAULT_BASES[proto] || '';
-    if (!base) return { ok: false, verdict: 'no-endpoint', note: '没有端点地址', latencyMs: 0 };
-    p = { id: providerId || '__tmp__', displayName: hostDisplayName(base), baseURL: base, apiKey: apiKey || '', models: [], apiProtocol: proto };
-  } else if (apiKey && apiKey !== '******') {
-    p = { ...p, apiKey };
+  const p = currentProviders().find((x) => x.id === providerId);
+  if (p) {
+    // 2026-11-23 修（P2）：前端刚改了「API 协议 / Base URL」还没保存就点测试时，
+    //   旧实现只覆盖 apiKey，测试仍用磁盘上的旧协议 → 测试结论与实跑相反
+    //   （测试通过、实跑 404，或反过来）。显式传了就以本次为准。
+    const patch = {};
+    if (apiKey && apiKey !== '******') patch.apiKey = apiKey;
+    const protoIn = String(protocol ?? '').trim();
+    if (protoIn) patch.apiProtocol = normalizeProtocol(protoIn);
+    const baseIn = normalizeBaseUrl(baseUrl);
+    if (baseIn) patch.baseURL = baseIn;
+    return testProvider(Object.keys(patch).length ? { ...p, ...patch } : p);
   }
-  return testProvider(p);
+  const proto = normalizeProtocol(protocol);
+  const base = normalizeBaseUrl(baseUrl) || PROTOCOL_DEFAULT_BASES[proto] || '';
+  if (!base) return { ok: false, verdict: 'no-endpoint', note: '没有端点地址', latencyMs: 0 };
+  return testProvider({ id: providerId || '__tmp__', displayName: hostDisplayName(base), baseURL: base, apiKey: apiKey || '', models: [], apiProtocol: proto });
 }
 
 /**
@@ -420,7 +472,9 @@ export function upsertProvider({ baseUrl, apiKey, models = [], protocol = 'opena
   const proto = normalizeProtocol(protocol);
   const base = normalizeBaseUrl(baseUrl) || PROTOCOL_DEFAULT_BASES[proto] || '';
   if (!base) throw new Error('Base URL 不能为空');
-  const providers = currentProviders().map((p) => { const { apiKey: _ak, ...rest } = p; return { ...rest, models: [...(p.models || [])] }; });
+  // 保留 p.apiKey 让 providersPatchWithoutInlineKeys 能把 legacy Key 迁移到
+  // dshProviderKeys；直接在这里剥掉会让老配置丢 Key。
+  const providers = currentProviders().map((p) => ({ ...p, models: [...(p.models || [])] }));
   const existing = providers.find((p) => normalizeBaseUrl(p.baseURL) === base);
   const entries = normalizeModelInput(models);
   if (existing) {
@@ -437,13 +491,13 @@ export function upsertProvider({ baseUrl, apiKey, models = [], protocol = 'opena
     //   但 currentConfig 与磁盘上都没有，重启后新增模型的显示名丢失。
     existing.modelNames = { ...(existing.modelNames || {}) };
     for (const m of entries) existing.modelNames[m.id] = m.name;
-    if (apiKey) {
-      const keys = { ...(getConfig().dshProviderKeys || {}) };
-      keys[existing.id] = String(apiKey).trim();
-      updateConfig({ providers, dshProviderKeys: keys });
-    } else {
-      updateConfig({ providers });
-    }
+    const patch = providersPatchWithoutInlineKeys(providers);
+    // 2026-11-25 修（剩余 P3）：****** 是脱敏掩码（表示"不修改"）。POST /api/providers
+    //   把 body.apiKey 原样透传（routes/providers.js:249），直调若带掩码会把真实 Key
+    //   覆盖成 ******，后续请求全部 401。与 providerKeyValue(:205-207) 同口径过滤。
+    const newKey = apiKey ? String(apiKey).trim() : '';
+    if (newKey && newKey !== '******') patch.dshProviderKeys[existing.id] = newKey;
+    updateConfig(patch);
     return { provider: withResolvedKey(existing), created: false };
   }
   const id = `custom_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
@@ -463,9 +517,11 @@ export function upsertProvider({ baseUrl, apiKey, models = [], protocol = 'opena
     needsBaseUrl: false
   };
   providers.push(provider);
-  const keys = { ...(getConfig().dshProviderKeys || {}) };
-  if (apiKey) keys[id] = String(apiKey).trim();
-  updateConfig({ providers, ...(apiKey ? { dshProviderKeys: keys } : {}) });
+  const patch = providersPatchWithoutInlineKeys(providers);
+  // 2026-11-25 修（剩余 P3）：同上，掩码不能当真实 Key 落盘。
+  const newKey = apiKey ? String(apiKey).trim() : '';
+  if (newKey && newKey !== '******') patch.dshProviderKeys[id] = newKey;
+  updateConfig(patch);
   return { provider: withResolvedKey(provider), created: true };
 }
 
@@ -476,7 +532,7 @@ export function setProviderProtocol(providerId, protocol) {
   const p = providers.find((x) => x.id === String(providerId ?? '').trim());
   if (!p) return null;
   p.apiProtocol = proto;
-  updateConfig({ providers: providers.map((x) => { const { apiKey, ...rest } = x; return rest; }) });
+  updateConfig(providersPatchWithoutInlineKeys(providers));
   return p;
 }
 
@@ -491,7 +547,7 @@ export function addModelsToProvider(providerId, models = []) {
     if (!p.models.includes(m.id)) p.models.push(m.id);
     p.modelNames[m.id] = m.name;
   }
-  updateConfig({ providers: providers.map((x) => { const { apiKey, ...rest } = x; return rest; }) });
+  updateConfig(providersPatchWithoutInlineKeys(providers));
   return p;
 }
 
@@ -505,7 +561,7 @@ export function removeModelFromProvider(providerId, modelId) {
     p.modelNames = { ...p.modelNames };
     delete p.modelNames[modelId];
   }
-  const patch = { providers: providers.map((x) => { const { apiKey, ...rest } = x; return rest; }) };
+  const patch = providersPatchWithoutInlineKeys(providers);
   // 2026-10-23 修复：删掉的正好是**当前生效**的模型 → 一并清空选中态。
   //   旧实现只改 providers，api.model 仍指向一个已经不存在的 id：
   //   之后每次对话都被上游 400，设置页「模型」框还显示着它。

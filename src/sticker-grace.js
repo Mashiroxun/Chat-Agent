@@ -8,6 +8,13 @@
 // autoEndAfterSend 会把"纯发送批"直接收尾，于是"先说话、下一轮补表情"这条路
 // 物理上不存在。提示词层（P1/P2）只能提高遵从率，模型一旦没同批调用就永久丢失
 // 那次表情；这里是机制层的兜底，但**不是无条件宽限**。
+//
+// 2026-11-29 修（TIME-1）：冷却判定改用 elapsed.js。原来 `now - lastGraceAt < TTL`
+// 的裸减法在时钟回拨（NTP 校正 / 用户改表 / CMOS 掉电）后差值为负、恒 < TTL，
+// 这条宽限会永久冻结且日志无痕。elapsed.js 对"未来时间戳"一律判已过期（fail-open），
+// 与本模块"宁可多给一次宽限也别静默卡死"的取向一致；正常时间下与减法等价。
+// elapsed.js 本身是零依赖纯函数，不破坏本模块"可脱离 electron 单测"的约定。
+import { withinWindow } from './elapsed.js';
 
 /** 同一会话两次宽限的最小间隔。 */
 export const STICKER_GRACE_COOLDOWN_MS = 5 * 60 * 1000;
@@ -45,7 +52,11 @@ export function batchSpokenLength(toolCalls) {
     if (!args || typeof args !== 'object' || Array.isArray(args)
       || !Object.prototype.hasOwnProperty.call(args, 'messages')) return Number.POSITIVE_INFINITY;
     const raw = args.messages;
-    const list = Array.isArray(raw) ? raw : (typeof raw === 'string' ? [raw] : []);
+    // 2026-11-25 修（剩余 P3）：messages 字段存在但类型不对（如数字、对象）时，
+    //   原实现降级成 [] → total=0 → 被判成"短回应"，白烧一轮约 19K token 的 prompt。
+    //   与 :37-39 的契约一致：拿不准一律返回 Infinity（不宽限）。
+    if (!Array.isArray(raw) && typeof raw !== 'string') return Number.POSITIVE_INFINITY;
+    const list = Array.isArray(raw) ? raw : [raw];
     for (const m of list) {
       total += String(m ?? '')
         .replace(/\[CQ:[^\]]*\]/gi, '')
@@ -101,7 +112,7 @@ export function stickerGraceDecision({
   if (count === null || !Number.isFinite(count) || count <= 0) return null;
   // 0/1 档是用户明确要"少发"，宽限会跟配置对着干。
   if (!Number.isFinite(level) || level < 2) return null;
-  if (Number(now) - Number(lastGraceAt) < STICKER_GRACE_COOLDOWN_MS) return null;
+  if (withinWindow(lastGraceAt, STICKER_GRACE_COOLDOWN_MS, now)) return null;
   const shortText = batchSpokenLength(toolCalls) <= STICKER_GRACE_SHORT_TEXT_MAX;
   const sawMedia = (Array.isArray(triggerEntries) ? triggerEntries : []).some((m) =>
     Array.isArray(m?.media) && m.media.some((x) => /image|face|emoji|sticker/i.test(String(x?.kind || ''))));

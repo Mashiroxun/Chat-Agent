@@ -2,6 +2,9 @@ import { createPetActionController } from './action-controller.js';
 import { createDaiMeowEffects } from './daimeow-effects.js';
 import { buildModelProfile, createLive2DPlayback, enableMotionTransitions } from './model-profile.js';
 import { createRemotePetSpeechController } from './speech-controller.js';
+// 2026-11-27：时钟回拨安全的窗口判据（内联版，等价于 src/elapsed.js 的 withinWindow）。
+// 时间戳在未来 = 不可信 = 不在窗口内（宁可多执行一次，也不要静默卡死）。
+const __within = (at, ms, t) => { const d = (t === undefined ? Date.now() : t) - Number(at); return Number.isFinite(d) && d >= 0 && d < ms; };
 
 const api = window.qqDesktopPet;
 const pet = document.getElementById('pet');
@@ -76,7 +79,7 @@ function showSpeech(value) {
   if (!text) return;
   // A manual observation can arrive through both the host speech event and
   // invoke's result. Whichever arrives first should display it exactly once.
-  if (speechController.isCurrent(text) && Date.now() - lastSpeechAt < 750) return;
+  if (speechController.isCurrent(text) && __within(lastSpeechAt, 750)) return;
   lastSpeechAt = Date.now();
   speechController.show(text);
 }
@@ -96,7 +99,7 @@ function destroyModel() {
 function queueModelPreview() {
   const active = state.activeModel;
   if (!api?.reportPreview || !model || !application || loadedModelId !== active?.id || active.previewUrl || previewTimer !== null) return;
-  if (Date.now() - (previewAttempts.get(active.id) ?? -Infinity) < 30000) return;
+  if (__within(previewAttempts.get(active.id) ?? -Infinity, 30000)) return;
   const target = model;
   const modelId = active.id;
   previewAttempts.set(modelId, Date.now());
@@ -206,7 +209,7 @@ function ensureApplication() {
 
 async function loadModel(active) {
   const key = active ? `${active.id}|${active.entryUrl}` : '';
-  if (modelFailure?.key === key && Date.now() < modelFailure.retryAt) return;
+  if (modelFailure?.key === key && modelFailure.retryAt > Date.now() && (modelFailure.retryAt - Date.now()) <= 600000) return;
   if (requestedModel === key) {
     // A hot-reloaded plugin has a fresh runtime although this renderer and its
     // successfully loaded model survive. Re-acknowledge without reloading it.
@@ -499,7 +502,13 @@ window.addEventListener('beforeunload', () => {
 if (api) {
   if (typeof api.onLayout === 'function') unsubscribers.push(api.onLayout(applyFrameLayout));
   unsubscribers.push(api.onState(renderState), api.onCommand((value) => void command(value)), api.onCursor(focus), api.onVisibility(setVisibility));
-  try { renderState(await api.getState()); api.ready(); } catch (error) { showSpeech(`桌宠初始化失败：${error.message}`); }
+  // 2026-11-24 修（P1）：ready 不能与取状态共用一个 try。原先 getState()/renderState()
+  //   任一抛错就跳过 api.ready()，主进程 rendererReady 恒为 false —— 窗口永不显示、
+  //   send() 丢弃所有推送，用户只能手动重载。ready 无论状态是否取到都必须发出去。
+  let initial = {};
+  try { initial = await api.getState(); } catch (error) { showSpeech(`桌宠初始化失败：${error.message}`); }
+  try { renderState(initial); } catch (error) { showSpeech(`桌宠状态渲染失败：${error.message}`); }
+  api.ready();
 } else {
   placeholderTitle.textContent = '请从 QQ Agent 启动桌宠';
   placeholderDetail.textContent = '桌宠窗口需要桌面程序提供的交互接口';

@@ -1,7 +1,7 @@
 {
   "id": "image-compat",
   "name": "图片格式兼容",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 1,
   "category": "model",
   "description": "处理模型不接受某些图片格式的情况：提前识别不支持的格式，被拒绝时摘掉图片重试一轮。",

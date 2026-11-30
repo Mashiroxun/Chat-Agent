@@ -30,7 +30,7 @@ const realNow = Date.now;
 let clockOffset = 0;
 Date.now = () => realNow() + clockOffset;
 
-const KEY = 'group:918273645';
+const KEY = 'group:100000001';
 
 banPlugin.setup({ config: () => ({}), log: () => {} });
 skillManager.register({
@@ -41,7 +41,7 @@ skillManager.register({
 });
 updateConfig(() => ({
   api: { model: 'test-model', baseUrl: 'http://127.0.0.1:9' },
-  allow: { groups: ['918273645'], private: [] },
+  allow: { groups: ['100000001'], private: [] },
   allowAllWhenEmpty: true
 }));
 
@@ -163,6 +163,55 @@ test('没有禁言记录时：普通查询 no_cache=false，且不触发额外�
   const qs = calls.filter((c) => c.action === 'get_group_member_info');
   assert.equal(qs.length, 1, '15s TTL 内第二次唤醒应命中缓存');
   assert.equal(qs[0].params.no_cache, false, '普通查询不走强制刷新');
+});
+
+// ── 2026-11-24：用户实测"群内手动解禁后软件仍判禁言"────────────────────
+// 根因链：① 群主提前解禁时，协议端身份库的 shutUpTime 不更新 → 普通查询
+//   （no_cache=false）仍返回"未来的到期时刻"，把已解禁判成禁言；
+//   ② 解禁通知到达但 ban-state 记录已被复检清掉 → noteUnmuted 的 delete
+//   返回 false → 旧实现不通知 → 编排层缓存不穿透；
+//   ③ 解禁后 believeMuted=false → reverify 永不触发 → 普通查询永远读旧值。
+// 修复：noteUnmuted 无条件通知；编排层收到解禁置 #muteForceRefresh，
+//   下一次查询强制 no_cache=true 绕开身份库旧缓存。
+test('手动解禁通知后：下一次查询强制刷新，不被身份库旧 shutUpTime 误判为禁言', async () => {
+  banPlugin.noteUnmuted(KEY);
+  // 协议端模拟：普通查询返回旧的"未来到期时刻"，强制刷新才返回真值 0。
+  const futureTs = Math.floor((Date.now() + 600000) / 1000);
+  const { orch, calls, markAllReadCalls } = makeOrch(
+    (/* 由下面的自定义 onebot 覆盖 */) => futureTs
+  );
+  // 用自定义 onebot 替换，按 no_cache 返回不同值。
+  orch.onebot.call = async (action, params) => {
+    calls.push({ action, params });
+    if (action === 'get_group_member_info') {
+      return { shut_up_timestamp: params.no_cache ? 0 : futureTs };
+    }
+    return {};
+  };
+
+  // 先记一条禁言让编排层进入订阅状态（复检路径）
+  noteMutedAgo(0, 120000);
+  await wakeOnce(orch);   // 这一轮：复检翻案，清除记录（no_cache=true → 真值 0）
+  assert.equal(banPlugin.isMuted(KEY), false);
+
+  // 群主"手动解禁"通知到达：记录已不存在，但必须无条件通知编排层置强制刷新
+  const before = calls.length;
+  banPlugin.noteUnmuted(KEY);
+  assert.equal(banPlugin.isMuted(KEY), false);
+
+  // 缓存刚被穿透成"未禁言"，15s TTL 内不会再查协议端（这是对的）。
+  await wakeOnce(orch);
+  assert.equal(calls.slice(before).filter((c) => c.action === 'get_group_member_info').length, 0,
+    '解禁后缓存新鲜时不应重复查询');
+  // 缓存过期后：身份库旧值仍在（no_cache=false 会读到未来到期时刻），
+  //   但解禁置位的 forceRefresh 必须让这次查询强制刷新拿到真值。
+  clockOffset = 20000;
+  try { await wakeOnce(orch); } finally { clockOffset = 0; }
+  const qs = calls.slice(before).filter((c) => c.action === 'get_group_member_info');
+  assert.ok(qs.length >= 1, '缓存过期后应有一次协议端查询');
+  assert.equal(qs[0].params.no_cache, true, '解禁后的查询必须强制刷新，绕开身份库旧值');
+  assert.equal(markAllReadCalls.length, 0, '解禁后不应再走"跳过处理"路径');
+  banPlugin.noteUnmuted(KEY);
 });
 
 test.after(() => {

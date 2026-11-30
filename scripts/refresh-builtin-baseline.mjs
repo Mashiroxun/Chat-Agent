@@ -20,7 +20,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { refreshBuiltinEntry } from '../src/plugin-loader.js';
+import { refreshBuiltinEntry, checkBuiltinBaseline } from '../src/plugin-loader.js';
 
 const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MANIFEST = path.join(APP_ROOT, 'builtin-modules.json');
@@ -58,26 +58,14 @@ if (args.includes('--list')) {
 // 历史事故（/help 重启后报"触碰了高危能力"）没有被自检入口拦住。
 // 只读、不写文件，绝不把被篡改的模块洗白。
 if (args.includes('--check')) {
-  let checked = 0;
-  let mismatched = 0;
-  for (const m of list) {
-    for (const [rel, expected] of Object.entries(m.files || {})) {
-      for (const root of ['plugins', 'skills']) {
-        const p = path.join(APP_ROOT, root, m.dir, rel);
-        if (!fs.existsSync(p)) continue;
-        const actual = crypto.createHash('sha1').update(fs.readFileSync(p)).digest('hex').slice(0, 16);
-        checked += 1;
-        if (actual !== expected) {
-          console.error(`❌ ${m.id}/${rel}：基线 ${expected}，实际 ${actual}`);
-          mismatched += 1;
-        }
-      }
-    }
-  }
-  console.log(mismatched
-    ? `\n失配 ${mismatched} 处（共核对 ${checked} 个文件）。只刷新你确实改过的模块。`
-    : `✅ ${list.length} 个内置模块 / ${checked} 个文件全部一致`);
-  process.exit(mismatched ? 1 : 0);
+  // 2026-11-26 外部审查（P2）：改为双向核对（缺失/多出/哈希不符都算失败）。
+  //   旧实现只遍历基线里记录的文件，`!existsSync → continue`，多出来的文件也不看。
+  const r = checkBuiltinBaseline({ appRoot: APP_ROOT, manifestFile: MANIFEST });
+  for (const p of r.problems || []) console.error(`❌ ${p}`);
+  console.log(r.ok
+    ? `✅ ${r.modules} 个内置模块 / ${r.checked} 个文件全部一致（含无多余文件）`
+    : `\n失配 ${(r.problems || []).length} 处（共核对 ${r.checked} 个文件）。只刷新你确实改过的模块。`);
+  process.exit(r.ok ? 0 : 1);
 }
 
 const bad = args.filter((a) => !known.includes(a));

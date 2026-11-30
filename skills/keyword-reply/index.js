@@ -1,3 +1,4 @@
+import { withinWindow } from '../../src/elapsed.js';
 // 关键词自动回复 —— 命中关键词时自动发出预设回复，规则可在设置里自由增删。
 //
 // ── 机制说明 ──────────────────────────────────────────────────────────
@@ -56,7 +57,10 @@ export function matchRule(text, rules, { ignoreCase = true, mode = 'contains' } 
 /** 替换回复里的 {nick} 占位符；没给昵称就去掉占位符（不留空括号）。纯函数，便于测试。 */
 export function fillPlaceholders(reply, nickname) {
   const nick = String(nickname ?? '').trim();
-  return String(reply ?? '').replace(/\{nick\}/g, nick || '你');
+  // 2026-11-24 修（P2）：昵称由群成员可控，直接作 replacement 字符串时
+  //   $& / $' / $` / $$ 会被当成替换模式，答非所问且可被改昵称持续污染。
+  //   函数式 replacement 让昵称永远按字面量插入。
+  return String(reply ?? '').replace(/\{nick\}/g, () => nick || '你');
 }
 
 /** 冷却判断：同一个会话 + 同一个关键词，在窗口期内不重复触发。 */
@@ -66,7 +70,7 @@ function isCooling(chatKey, keyword, cooldownSec, now = Date.now()) {
   const key = `${chatKey}::${keyword}`;
   const last = lastHitAt.get(key);
   if (last == null) return false;
-  if (now - last >= sec * 1000) return false;
+  if (!withinWindow(last, sec * 1000, now)) return false;
   return true;
 }
 
@@ -115,13 +119,14 @@ export function setup(api) {
         if (isCooling(ctx.chatKey, hit.keyword, c.cooldownSec)) {
           return { content: `关键词「${hit.keyword}」刚刚触发过（冷却 ${c.cooldownSec} 秒内不重复），本次不发送，请用正常语气回复。` };
         }
-        markHit(ctx.chatKey, hit.keyword);
-
+        // 2026-11-19 修（第十三轮 P3）：markHit 原在发送前写冷却，sendTextBatch 失败时
+        //   无回滚 → 一次失败吞掉一个冷却周期（关键词功能轻量 DoS）。移到发送成功后。
         const message = fillPlaceholders(hit.rule.reply, args?.nickname);
         const options = String(args?.userId ?? '').trim()
           ? { atUserId: String(args.userId).trim() }
           : {};
         await ctx.sender.sendTextBatch(ctx.chatKey, [message], options);
+        markHit(ctx.chatKey, hit.keyword);
         log(`${ctx.chatKey} 命中「${hit.keyword}」→ ${message}`);
         return { content: `已发送关键词回复：${message}。不要再复述一遍。` };
       } catch (error) {

@@ -65,6 +65,16 @@ test('图片 / 媒体 / 拍一拍都有对应形态，不会把回合卡死', as
   assert.equal(items[0].dataUrl, 'data:image/png;base64,AA');
 });
 
+test('react / recall / sendForward 也有 capture 实现，不再 TypeError', async () => {
+  const { items, sender } = sink();
+  assert.equal((await sender.react('group:123', '#45', '76')).ok, true);
+  assert.equal((await sender.recall('group:123', '#45')).ok, true);
+  assert.equal((await sender.sendForward('group:123', [{ type: 'node' }], { summary: '记录' })).ok, true);
+  assert.deepEqual(items.map((i) => i.type), ['reaction', 'recall', 'forward']);
+  assert.equal(items[0].messageId, '#45');
+  assert.equal(items[2].count, 1);
+});
+
 test('不写存档：capture 只收进 items，没有 appendSelf 之类的副作用', async () => {
   const { items, sender } = sink();
   await sender.sendTextBatch('group:123', ['一句话']);

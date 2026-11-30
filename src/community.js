@@ -3,6 +3,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, ROOT, getConfig, updateConfig, FIXED_PRICE_REMOTE_URL } from './config.js';
+// 2026-11-29（E2E 断点2）：云端屏蔽名单变化后必须让记忆注入的 sticky 快照失效，
+//   否则 TTL（默认 30 分钟）内已拉黑群友的印象继续进提示词。
+import { invalidateAllStickyMemory } from './memory-prompt-cache.js';
 
 export const FIXED_PRICE_FEED_URL = FIXED_PRICE_REMOTE_URL;
 const COMMUNITY_KEY_FILE = path.join(ROOT, 'community.key');
@@ -171,6 +174,7 @@ export async function syncGlobalBlocklist({ pushLocal = true } = {}) {
     if (!ids.length && local.length && !communityWriteKey()) ids = local;
     blocklist = new Set(ids);
     blocklistVersion++;
+    try { invalidateAllStickyMemory(); } catch { /* 缓存失效失败不阻塞名单同步 */ }
     writeCache(ids);
     // 本地配置只作兼容缓存；主数据源是云端。
     if (pushLocal) {
@@ -215,15 +219,25 @@ export async function updateGlobalBlocklist(ids, { mode = 'replace' } = {}) {
     let actual = local;
     if (toAdd.length) {
       const res = await request('/blocklist/add', { method: 'POST', body: JSON.stringify({ ids: toAdd }) });
-      actual = normalizeIds(res?.ids ?? [...new Set([...local, ...toAdd])]);
+      // 2026-11-27 BUGHUNT-Y3 BUG-1：服务端可能只回新增的子集（甚至空数组），
+      // 此前 res.ids ?? 本地并集 在"回子集"时不会回退 → 权威名单被整体替换，
+      // 已屏蔽的骚扰号被静默解除（fail-open）并落盘、5 分钟不自愈。
+      // 正确语义：服务端回的是"新增成功的 id"，必须与本地取并集，永不缩小。
+      const added = normalizeIds(res?.ids);
+      actual = normalizeIds([...new Set([...local, ...toAdd, ...added])]);
     }
     let warning = '';
     if (toRemove.length) {
       // 密钥缺失或无效时**不报错中断**：本机照常解除，但要说清云端仍会屏蔽这些号码。
       try {
         if (!key) throw new Error('no-key');
-        const res = await request('/blocklist', { method: 'PUT', body: JSON.stringify({ ids: desired }) });
-        actual = normalizeIds(res?.ids ?? desired);
+        // 不能拿「本机生效名单」整体覆盖云端 —— 那会静默丢掉其它实例举报、
+        // 本机没有的条目，5 分钟后 pushLocal 还会把丢失固化回 config（R14 P2）。
+        // 以云端当前名单为基准，只删掉本次明确解除的号码。
+        const remoteNow = normalizeIds((await request('/blocklist'))?.ids);
+        const remoteNext = remoteNow.filter((id) => !toRemove.includes(id));
+        const res = await request('/blocklist', { method: 'PUT', body: JSON.stringify({ ids: remoteNext }) });
+        actual = normalizeIds(res?.ids ?? remoteNext);
       } catch {
         actual = actual.filter((id) => !toRemove.includes(id));
         warning = '本机已解除屏蔽，但云端移除需要有效的社区管理密钥，其它实例仍会屏蔽这些号码';
@@ -235,8 +249,21 @@ export async function updateGlobalBlocklist(ids, { mode = 'replace' } = {}) {
       }
     }
 
+    // 重新拉黑的号码必须清掉豁免，否则「解除过的号码重新拉黑永久无效」。
+    // 2026-11-23 修（P2）：这里原先遍历 next（调用方传入的 ids）。但 mode='remove'
+    // 时 next 恰好等于 toRemove（本次要解除的号码），会把 237-239 行刚写进豁免的
+    // 号码立即删掉，keyless 解除在 5 分钟同步后被回滚。只应对 toAdd（真正重新
+    // 拉黑的号码）清豁免。
+    if (toAdd.length) {
+      const ex = new Set(getCommunityExemptions());
+      let exChanged = false;
+      for (const id of toAdd) if (ex.delete(id)) exChanged = true;
+      if (exChanged) updateConfig({ communityExemptions: { __replace__: [...ex] } });
+    }
+
     blocklist = new Set(actual);
     blocklistVersion++;
+    try { invalidateAllStickyMemory(); } catch { /* 同上 */ }
     writeCache(actual);
     updateConfig({ globalBlocklist: { __replace__: actual } });
     if (warning) console.warn(`[community] ${warning}`);

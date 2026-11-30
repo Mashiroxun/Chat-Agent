@@ -177,6 +177,7 @@ export function devRoutes(deps, shared) {
         if (!Object.keys(patch).length) return json(res, 400, { ok: false, error: '没有可写入的字段' });
 
         updateConfig({ devApi: patch });
+        try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         const d = getConfig().devApi || {};
         return json(res, 200, {
           ok: true,

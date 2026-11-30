@@ -62,12 +62,16 @@ export function isOwnerId(userId, ids = null) {
 
 /**
  * 一条消息是不是"在叫机器人"。
- * 只用结构化标记（入站时算好的 atMe）和被引用者号码，不做任何文本匹配 ——
+ * 只用结构化标记（入站时算好的 atSelf）和被引用者号码，不做任何文本匹配 ——
  * 名字会撞、会改，还有全角空格昵称，靠文本判 @ 出过抢话事故。
+ *
+ * 2026-11-27 BUGHUNT-W4 BUG-1：此前只读 atMe/atAll，但生产代码（store.js
+ * appendIncoming）唯一写入的字段是 atSelf —— 这个插件里的 atMe 从来没被赋值，
+ * 主人 @机器人时专属人设/规则完全不生效。atMe/atAll 仅作为旧数据兼容保留。
  */
 function isCallingBot(m, selfId) {
   if (!m || m.self) return false;
-  if (m.atMe === true || m.atAll === true) return true;
+  if (m.atSelf === true || m.atMe === true || m.atAll === true) return true;
   const sid = String(selfId ?? '');
   return Boolean(sid) && String(m.reply?.senderId ?? '') === sid;
 }

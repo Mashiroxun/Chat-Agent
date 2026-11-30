@@ -31,7 +31,15 @@ function run(cmd, args, timeoutMs = 20000) {
     try {
       child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     } catch { return finish(null); }
-    const timer = setTimeout(() => { try { child.kill(); } catch { /* ignore */ } finish(null); }, timeoutMs);
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      // 2026-11-24 修（P3）：kill 后等 close 再收尾（最多再等 2s 兜底）—— 原先立即
+      //   resolve，抽帧循环接着 existsSync+readFile，把被杀进程没写完的截断 JPEG
+      //   当有效帧发给识图模型；Windows 下句柄未释放还会让 finally 的 unlink 失败，
+      //   frame_*.jpg 残留随超时次数累积。
+      const grace = setTimeout(() => { clearTimeout(timer); finish(null); }, 2000);
+      child.once('close', () => { clearTimeout(grace); clearTimeout(timer); finish(null); });
+    }, timeoutMs);
     child.stdout.on('data', (d) => { out += d; });
     child.on('error', () => { clearTimeout(timer); finish(null); });
     child.on('close', () => { clearTimeout(timer); finish(out || null); });
@@ -43,6 +51,32 @@ function run(cmd, args, timeoutMs = 20000) {
  *  与 src/image-compress.js 的解析口径保持一致：先随包，再退回 PATH。 */
 const BUNDLED_FFMPEG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'runtime',
   process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+// 随包只有 ffmpeg、没有 ffprobe（见下），所以时长探测要能退回 `ffmpeg -i` 的 stderr。
+const BUNDLED_FFPROBE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'runtime',
+  process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe');
+
+/** 同 run()，但同时收集 stderr（ffmpeg -i 的时长只打在 stderr 里）。 */
+function runCapture(cmd, args, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let out = '', err = '';
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    let child;
+    try {
+      child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+    } catch { return finish(null); }
+    // 2026-11-24 修（P3）：同 run() —— kill 后等 close 再收尾，不再立即 resolve。
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch { /* ignore */ }
+      const grace = setTimeout(() => { clearTimeout(timer); finish(null); }, 2000);
+      child.once('close', () => { clearTimeout(grace); clearTimeout(timer); finish(null); });
+    }, timeoutMs);
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('error', () => { clearTimeout(timer); finish(null); });
+    child.on('close', () => { clearTimeout(timer); finish({ out, err }); });
+  });
+}
 
 /** 找一个可用的 ffmpeg（带缓存；失败结果只缓存 60 秒，之后允许重探）。 */
 let ffmpegCache = null;
@@ -71,16 +105,31 @@ export function resetFfmpegCache() {
   ffmpegCheckedAt = 0;
 }
 
-/** 用 ffprobe 读时长；没有 ffprobe 就返回 0（调用方退回"等间隔猜"）。 */
-export async function probeDuration(filePath, ffprobePath = 'ffprobe') {
-  const txt = await run(ffprobePath, [
-    '-v', 'quiet', '-print_format', 'json', '-show_format', filePath
-  ], 15000);
-  if (!txt) return 0;
-  try {
-    const j = JSON.parse(txt);
-    return Number(j?.format?.duration) || 0;
-  } catch { return 0; }
+/** 用 ffprobe 读时长；没有 ffprobe 时退回 `ffmpeg -i` 的 stderr；都失败返回 0。 */
+export async function probeDuration(filePath, ffprobePath = '') {
+  // ⚠️ 2026-11-18 修（P2）：随包 runtime 只有 ffmpeg.exe、没有 ffprobe.exe，
+  //   而原实现默认只查 PATH 里的 `ffprobe` —— 绝大多数机器上是 0，于是抽帧时间点
+  //   退回固定的 1/3/5/7 秒（10 分钟的视频全取在开场动画上），且日志无提示。
+  const candidates = ffprobePath ? [ffprobePath] : [BUNDLED_FFPROBE, 'ffprobe', 'ffprobe.exe'];
+  for (const c of candidates) {
+    const txt = await run(c, [
+      '-v', 'quiet', '-print_format', 'json', '-show_format', filePath
+    ], 15000);
+    if (!txt) continue;
+    try {
+      const j = JSON.parse(txt);
+      const d = Number(j?.format?.duration) || 0;
+      if (d > 0) return d;
+    } catch { /* 试下一个候选 */ }
+  }
+  // 兜底：用随包 ffmpeg 的 stderr 里那行 "Duration: HH:MM:SS.ms"
+  const exe = await findFfmpeg();
+  if (exe) {
+    const r = await runCapture(exe, ['-hide_banner', '-i', filePath], 15000);
+    const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(String(r?.err || ''));
+    if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  }
+  return 0;
 }
 
 /**
@@ -130,7 +179,9 @@ export async function extractFrames({
   const frames = [];
   const okTimes = [];
   for (const t of times) {
-    const dest = path.join(dir, `frame_${Date.now().toString(36)}_${Math.round(t * 1000)}.jpg`);
+    // 2026-11-27 修（P3）：帧名只带毫秒时，两个并发抽帧（同一视频、同一时间点）
+    // 在同一毫秒内会写到同一个 frame_*.jpg，互相覆盖/截断。加随机段后互不干扰。
+    const dest = path.join(dir, `frame_${Date.now().toString(36)}_${Math.round(t * 1000)}_${Math.random().toString(36).slice(2, 8)}.jpg`);
     // -ss 在 -i 之前 = 输入定位（快）；-frames:v 1 = 只要一帧
     await run(ffmpeg, [
       '-y', '-ss', String(t), '-i', src,
@@ -142,11 +193,15 @@ export async function extractFrames({
     try {
       if (!fs.existsSync(dest)) continue;
       const buf = fs.readFileSync(dest);
-      if (!buf.length) continue;
+      if (buf.length < 4) continue;
+      // 2026-11-24 修（P3）：JPEG SOI/EOI 完整性 —— 兜住"超时杀进程后的半截文件"
+      //   与其它写盘中断路径，残帧不再发给识图模型。
+      if (buf[0] !== 0xff || buf[1] !== 0xd8
+        || buf[buf.length - 2] !== 0xff || buf[buf.length - 1] !== 0xd9) continue;
       frames.push(`data:image/jpeg;base64,${buf.toString('base64')}`);
       okTimes.push(t);
     } catch { /* 单帧失败不影响其它帧 */ } finally {
-      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch { /* ignore */ }
+      try { if (fs.existsSync(dest)) fs.unlinkSync(dest); } catch (e) { console.warn(`[video-frames] 临时帧清理失败（不影响结果）: ${e?.message ?? e}`); }
     }
   }
 

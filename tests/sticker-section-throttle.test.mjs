@@ -69,6 +69,23 @@ test('升级会作废进行中的降档观察', () => {
   assert.equal(s2.pendingCap, null);             // 涨回来了，观察期作废
 });
 
+test('时钟回拨：pendingSince 在未来时按"已满宽限"落地，不无限等待', () => {
+  // 观察期开始后系统时钟被回拨 2 小时：裸减法为负，旧实现永远不降档。
+  const s = smoothCapDowngrade(
+    { cap: 2, pendingCap: 1, pendingSince: T0 + 2 * 3600_000 },
+    1, T0, GRACE
+  );
+  assert.equal(s.cap, 1, '未来时间戳应视为已过期（fail-open）');
+  assert.equal(s.pendingCap, null);
+});
+
+test('时钟回拨：清单段不会因为 prev.at 在未来而永久不刷新', () => {
+  const prev = { text: '旧清单', at: T0 + 2 * 3600_000 };
+  const r = planSectionRender(prev, '新清单', T0, INTERVAL);
+  assert.equal(r.rendered, true, '回拨后应立即按新文本渲染');
+  assert.equal(r.text, '新清单');
+});
+
 test('降档必须持续满宽限才落地', () => {
   const s1 = smoothCapDowngrade({ cap: 2, pendingCap: null, pendingSince: 0 }, 1, T0, GRACE);
   assert.equal(s1.cap, 2);

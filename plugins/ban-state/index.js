@@ -18,6 +18,9 @@
 // 有时长的到期自动失效；没时长的（0）保持到收到明确解禁。
 //
 // ── 状态变化订阅（2026-10-22，报告 F1）─────────────────────────────────
+// 2026-11-27 修（P2）：禁言到期判定引入时钟回拨保护。
+import { elapsedSince } from '../../src/elapsed.js';
+
 // 光有状态不够：编排层的禁言查询结果带 TTL 缓存，状态变了缓存不会自动失效，
 // 于是"已经知道被禁言"了这个事实最多要被缓存蒙 60 秒（2026-10-22 实测：
 // 禁言后 4 次唤醒全部命中禁言前的旧缓存，10 分钟禁言期一次都没刷新）。
@@ -59,18 +62,30 @@ export function noteMuted(chatKey, durationSec = 0) {
   const key = String(chatKey || '');
   if (!key) return;
   const sec = Number(durationSec) || 0;
-  mutedUntil.set(key, { until: sec > 0 ? Date.now() + sec * 1000 : 0, notedAt: Date.now() });
-  log(`群 ${key} 进入禁言${sec > 0 ? `（${sec} 秒）` : '（时长未知）'}，期间跳过处理`);
+  const now = Date.now();
+  const prev = mutedUntil.get(key);
+  // N(第五轮)：明确时长不得被"时长未知"降级。发送拒绝兜底（result=120，含风控
+  // 误判）会调 noteMuted(key, 0)，若此前 group_ban 已记录明确时长（如 600s），
+  //  unconditional 覆盖会把 until 清零、失去到期自动失效。已知时长优先保留。
+  const keepKnown = sec <= 0 && prev && Number(prev.until) > now;
+  const until = keepKnown ? Number(prev.until) : (sec > 0 ? now + sec * 1000 : 0);
+  mutedUntil.set(key, { until, notedAt: now });
+  log(`群 ${key} 进入禁言${sec > 0 ? `（${sec} 秒）` : keepKnown ? '（沿用已知时长）' : '（时长未知）'}，期间跳过处理`);
   notifyChange(key, true);
 }
 
 /** 明确解禁。 */
 export function noteUnmuted(chatKey) {
   const key = String(chatKey || '');
-  if (mutedUntil.delete(key)) {
-    log(`群 ${key} 已解禁，恢复正常处理`);
-    notifyChange(key, false);
-  }
+  const had = mutedUntil.delete(key);
+  // 2026-11-24 修：无论此前是否有记录，都要把"解禁"广播出去。
+  // 原实现只在 delete 返回 true 时通知，但解禁通知常与复检清记录/到期清理
+  // 前后脚到达（各自都清了一遍），此时 delete 为 false → 通知被吞 →
+  // 编排层 #muteCache 继续罩着旧的"禁言中"，而协议端身份库缓存的旧
+  // shutUpTime 又是未来时刻 → 普通查询仍判禁言，机器人永久装聋。
+  // 解禁是单向事实，重复通知无副作用（编排层幂等覆写缓存 + 触发强制刷新）。
+  if (had) log(`群 ${key} 已解禁，恢复正常处理`);
+  notifyChange(key, false);
 }
 
 /** 现在是否处于禁言中（顺带清理已过期的）。 */
@@ -78,7 +93,12 @@ export function isMuted(chatKey) {
   const key = String(chatKey || '');
   if (!mutedUntil.has(key)) return false;
   const rec = mutedUntil.get(key);
-  if (rec.until && Date.now() >= rec.until) {
+  // 时钟回拨（now < notedAt）时 until 落在未来、裸 now>=until 恒假 → 永久装聋。
+  // 视为状态不可信而解除：宁可多说一句被拒，也不能对整个群永久静默。
+  // elapsedSince(notedAt) 在未来/非法时返回 Infinity。
+  const notedAt = Number(rec.notedAt) || 0;
+  const clockSkewed = notedAt > 0 && elapsedSince(notedAt) === Infinity;
+  if (clockSkewed || (rec.until && Date.now() >= rec.until)) {
     mutedUntil.delete(key);
     // 到期自动失效也要通知：否则编排层缓存里"禁言中"会继续蒙到 TTL 结束
     notifyChange(key, false);

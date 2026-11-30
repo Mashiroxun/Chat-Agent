@@ -49,7 +49,12 @@ export function splitModelLabel(label) {
     const before = s.slice(0, half);
     const after = s.slice(half + 1);
     const isScheme = s.slice(half, half + 3) === '://';
-    if (!isScheme && !before.includes('/') && after.trim()) {
+    // 2026-11-28 修（审查 P3）：与 src/model-key.js 同步 —— 裸 `deepseek-chat:free`
+    // 不再被误拆成 vendor=deepseek-chat / model=free。判据：before 含冒号
+    // （host:port 渠道，如 127.0.0.1:3000:gpt-4）或 before 是纯标签（不含 ./-）。
+    const isHostPort = before.includes(':');
+    const looksLikeVendor = !/[.\-]/.test(before);
+    if (!isScheme && !before.includes('/') && after.trim() && (isHostPort || looksLikeVendor)) {
       return { vendor: before.trim(), model: after.trim() };
     }
   }
@@ -107,9 +112,14 @@ export function matchPriceTable(modelId, table) {
   }
 
   let best = null;
+  let bestLen = 0;
   for (const x of list) {
     const xid = normalizeModelId(x?.id).toLowerCase();
-    if (prefixHit(bare, xid) && (!best || xid.length > String(best.id).length)) best = x;
+    if (!prefixHit(bare, xid)) continue;
+    // 2026-11-28 修（审查 P3）：候选长度用归一化后的 xid，在位者却用**原始**
+    // best.id 的长度 —— 价格表 id 带多余空白/大小写差异时两边不可比，
+    // "最长前缀"可能选到归一化后更短的条目。统一按归一化长度比较。
+    if (!best || xid.length > bestLen) { best = x; bestLen = xid.length; }
   }
   if (best) return { ...best, matched: best.id };
   return null;

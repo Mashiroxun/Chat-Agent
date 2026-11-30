@@ -5,7 +5,7 @@
 // 由 memory.status 能力暴露（宿主自带的 memory_status 工具会直接显示它）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { withinWindow } from '../../../src/elapsed.js';
+import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 import { ensureDir, readJson, writeJson } from './util.js';
 
 const FLUSH_INTERVAL_MS = 20000;
@@ -60,7 +60,10 @@ export class Stats {
   /** 累加计数；patch 里非数字的键会覆盖写进 last（如 lastQuery）。 */
   bump(patch = {}) {
     for (const [k, v] of Object.entries(patch)) {
-      if (typeof v === 'number' && Number.isFinite(v)) {
+      // 2026-11-18 修（P2）：`lastDurationMs` 语义是"上一次耗时"，属于 last 类，
+      // 原来被当成计数器无限累加（跑一周就是几百万），与同名的 lastQuery 语义打架。
+      const isLastKey = /^last[A-Z_]/.test(k);
+      if (!isLastKey && typeof v === 'number' && Number.isFinite(v)) {
         this.data.counters[k] = (Number(this.data.counters[k]) || 0) + v;
         const day = todayKey();
         if (!this.data.days[day]) this.data.days[day] = {};
@@ -71,7 +74,7 @@ export class Stats {
     }
     this.data.last.at = Date.now();
     // 节流落盘：钩子里每次都写文件既没必要也会拖慢主流程
-    if (Date.now() - this.lastFlushAt > FLUSH_INTERVAL_MS) this.flush({ force: true });
+    if (expiredSince(this.lastFlushAt, FLUSH_INTERVAL_MS)) this.flush({ force: true });
   }
 
   flush({ force = false } = {}) {
@@ -87,6 +90,11 @@ export class Stats {
   snapshot() {
     const c = this.data.counters;
     const searches = Number(c.searches) || 0;
+    // 2026-11-26 外部审查（P3）：lastQuery 是“最后一个发生检索的会话”的消息前 60 字，
+    //   而 memory.status 是全局能力、任意群都能调 —— 原样返回会把 A 群的话带到 B 群。
+    //   计数/耗时保留，原文不进模型可见的快照。
+    const last = { ...this.data.last };
+    delete last.lastQuery;
     return {
       since: this.data.since,
       searches,
@@ -121,7 +129,7 @@ export class Stats {
       gistRevived: Number(c.gistRevived) || 0,
       // 索引与块文件不一致、被懒自愈摘掉的项数。长期 > 0 说明磁盘/文件有问题
       selfHealed: Number(c.selfHealed) || 0,
-      last: this.data.last
+      last
     };
   }
 }

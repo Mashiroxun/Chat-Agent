@@ -32,7 +32,7 @@ function useConfig(patch = {}) {
   cfg = {
     api: {
       model: 'test-model',
-      baseUrl: 'https://example.invalid/v1',
+      baseUrl: 'http://127.0.0.1:12345/v1',
       apiKey: 'sk-test',
       provider: ''
     },
@@ -63,7 +63,7 @@ const REAL_BODY = {
   tools: [{ type: 'function', function: { name: 'send_message', parameters: { type: 'object' } } }],
   tool_choice: 'auto'
 };
-const API = { baseUrl: 'https://example.invalid/v1', apiKey: 'sk-test', model: 'test-model' };
+const API = { baseUrl: 'http://127.0.0.1:12345/v1', apiKey: 'sk-test', model: 'test-model' };
 
 /** 拦截真实网络：返回「推理把额度吃光」的标准 OpenAI 响应。 */
 function mockUpstream({ status = 200, cached = 6912 } = {}) {

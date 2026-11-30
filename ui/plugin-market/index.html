@@ -183,10 +183,18 @@ async function doAuth(){
   finally{btn.disabled=false;btn.textContent=authMode==='login'?'确认登录':'确认注册'}
 }
 $('#amGo').onclick=doAuth;
-$('#amPassword').addEventListener('keydown',e=>{if(e.key==='Enter'&&authMode==='login')doAuth()});
-$('#amPassword2').addEventListener('keydown',e=>{if(e.key==='Enter')doAuth()});
+$('#amPassword').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.keyCode!==229&&authMode==='login')doAuth()});
+$('#amPassword2').addEventListener('keydown',e=>{if(e.key==='Enter'&&e.keyCode!==229)doAuth()});
 
 function render(){
+  // 2026-11-18 修（P2）：downloadUrl 来自远端市场数据，esc() 只转义字符、不阻止
+  // `javascript:` 伪协议。这里先断言协议再渲染（本页 localStorage 里存着登录票据）。
+  const safeHttpUrl = (u) => {
+    try {
+      const x = new URL(String(u), location.origin);
+      return (x.protocol === 'https:' || x.protocol === 'http:') ? x.href : '';
+    } catch { return ''; }
+  };
   const q = $('#search').value.trim().toLowerCase();
   const list = items.filter(x => (cat==='all'||x.category===cat) && (!q || `${x.name} ${x.description} ${x.id}`.toLowerCase().includes(q)));
   $('#grid').innerHTML = list.length ? list.map(x => `
@@ -195,7 +203,7 @@ function render(){
       <h2>${esc(x.name||x.id)}</h2>
       <p>${esc(x.description||'暂无描述')}</p>
       <div class="meta"><span>${esc(x.author||'未声明作者')}</span><span>${esc(x.id)}</span></div>
-      <div class="actions">${x.downloadUrl?`<a class="btn" href="${esc(x.downloadUrl)}">下载 ZIP</a>`:''}${x.installCode?`<button class="btn code-btn" data-code="${esc(x.installCode)}">复制口令！</button>`:'<span class="meta" style="font-size:12px">待审核通过后开放下载</span>'}</div>
+      <div class="actions">${safeHttpUrl(x.downloadUrl)?`<a class="btn" href="${esc(safeHttpUrl(x.downloadUrl))}">下载 ZIP</a>`:''}${x.installCode?`<button class="btn code-btn" data-code="${esc(x.installCode)}">复制口令！</button>`:'<span class="meta" style="font-size:12px">待审核通过后开放下载</span>'}</div>
     </article>`).join('') : '<div class="empty">没有匹配的插件</div>';
   document.querySelectorAll('[data-code]').forEach(b => b.onclick = async () => {
     await navigator.clipboard?.writeText(b.dataset.code || '');
@@ -205,7 +213,10 @@ function render(){
 
 async function load(){
   try{
-    const d = await fetch(API + '/plugins').then(r => r.json());
+    // 2026-11-18 修（P2）：独立页没有主应用的 api() 封装，这里自己加超时。
+    //   上游"连上但不返回"时，裸 fetch 既不 resolve 也不 reject —— 页面会永远停在
+    //   "正在加载"，catch 永远不执行。
+    const d = await fetch(API + '/plugins', { signal: AbortSignal.timeout(15000) }).then(r => r.json());
     items = (d.items||[]).map(x => ({...x, categoryName: (d.categories||{})[x.category] || x.category}));
     const cats = [['all','全部'], ...Object.entries(d.categories||{})];
     $('#categories').innerHTML = cats.map(([k,v]) => `<button class="cat ${k===cat?'active':''}" data-cat="${esc(k)}">${esc(v)}</button>`).join('');

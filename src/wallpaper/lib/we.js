@@ -150,10 +150,21 @@ export async function openSceneWindow(pkgPath, opts, wallpaperExe) {
     '-width', String(opts.width),
     '-height', String(opts.height)
   ], { stdio: 'ignore', detached: false, windowsHide: true });
+  // 2026-11-28 修（审查 P3）：spawn 无 'error' 监听 —— existsSync 预检与 spawn
+  // 之间存在 TOCTOU（杀软锁定/权限变更），异步 spawn 失败会抛 uncaughtException；
+  // headless 入口的 uncaughtException 处理是 process.exit(1)，一次普通的壁纸导入
+  // 失败会掀掉整个机器人进程。挂上监听折进 waitForWindow 的失败分支（15 秒
+  // 找不到窗口本就有兜底报错）。
+  let spawnError = null;
+  proc.on('error', (error) => { spawnError = error; });
   proc.unref();
 
   const hwnd = await waitForWindow(opts.title, 15_000);
-  if (hwnd === null) throw new SceneWindowError(`渲染窗口「${opts.title}」15 秒内没出现`);
+  if (hwnd === null || spawnError) {
+    throw new SceneWindowError(spawnError
+      ? `渲染进程启动失败：${spawnError.message}`
+      : `渲染窗口「${opts.title}」15 秒内没出现`);
+  }
   // 去掉标题栏/边框：这是十几秒的临时工具窗，带标题栏会被用户手滑拖动
   // （录制按屏幕坐标裁剪，窗口一动就录进别的内容，成品必坏）或点 X 关掉
   // （录制中断）。无边框 = 拖不动也关不掉，录制期间绝对静止。

@@ -160,7 +160,7 @@ export class ConflictGuard {
     if (!String(chatKey || '').startsWith('private:')) return false;
     if (this.check({ now }).level === 'none') return false;
     const cooldownMs = num(s.conflictWarnCooldownMin, COOLDOWN_DEFAULT, COOLDOWN_MIN, COOLDOWN_MAX) * 60000;
-    return now - this.lastAnnouncedAt >= cooldownMs;
+    return !withinWindow(this.lastAnnouncedAt || 0, cooldownMs, now);
   }
 
   /** 记一笔"已经提醒过"。落盘到宿主给的插件存储，重启不重数冷却。 */

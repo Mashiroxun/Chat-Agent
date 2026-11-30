@@ -32,7 +32,11 @@ export function sliderToTier(pos) {
   const p = Math.min(100, Math.max(0, raw));
 
   if (p <= b.tier1End) return { tier: 1, randomPercent: 0 };
-  if (p <= b.tier2End) return { tier: 2, randomPercent: 0 };
+  // ⚠️ tier2 上界用**开区间**（2026-11-17 修）：边界点 tier2End(20) 归 3 档。
+  //   否则 tierToSlider(3, 0)=20 会被这里判回 2 档 —— 3 档概率 0% 的已存配置
+  //   每次回填滑条都被静默改成 2 档，往返不对称。20 归 3 档时概率公式
+  //   (20-20)/70*100 = 0%，正好与 tierToSlider(3,0) 完全一致。
+  if (p < b.tier2End) return { tier: 2, randomPercent: 0 };
   if (p <= b.tier3End) {
     const pct = ((p - b.tier2End) / (b.tier3End - b.tier2End)) * 100;
     return { tier: 3, randomPercent: Math.round(pct * 10) / 10 };

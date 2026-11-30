@@ -36,6 +36,7 @@ export class Cards {
     ensureDir(this.root);
     const raw = readJson(this.file, null);
     this.cards = Array.isArray(raw?.cards) ? raw.cards : [];
+    this.saveTimer = null;   // 节流落盘定时器（见 #saveSoon）
   }
 
   #save() {
@@ -47,6 +48,25 @@ export class Cards {
       this.cards = this.cards.slice(0, max);
     }
     writeJson(this.file, { version: 1, cards: this.cards });
+  }
+
+  /**
+   * 节流落盘（2026-11-18 修，P2）：lastHitAt 这类"可丢的脏标记"不该每轮同步写全库，
+   * 结构性改动仍走立即 #save()。
+   */
+  #saveSoon() {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      try { this.#save(); } catch { /* 落盘失败不影响本轮 */ }
+    }, 30000);
+    this.saveTimer.unref?.();
+  }
+
+  /** 停用/退出时立即落盘（由插件 deactivate 调用）。 */
+  flush() {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    try { this.#save(); } catch { /* ignore */ }
   }
 
   /**
@@ -151,7 +171,11 @@ export class Cards {
     const now = Date.now();
     for (const c of this.cards) {
       // ⚠️ 会话隔离：这是与内置版最重要的差别（内置版恒为 null → 跨群串味）
-      if (effScope === 'chat' && chatKey && String(c.chatKey) !== String(chatKey)) continue;
+      // 2026-11-25 修（P3）：旧写法 `&& chatKey` 在 chatKey 为 null/'' 时整条短路，
+      // 所有会话的卡都会进入匹配（"默认按会话隔离"形同虚设）。归一成字符串再比：
+      // ingest 里空 chatKey 存的就是 ''，所以缺省调用只会命中全局卡，不跨群串味；
+      // 线上调用方总传真实 chatKey，行为完全不变。
+      if (effScope === 'chat' && String(c.chatKey || '') !== String(chatKey || '')) continue;
       const hay = normText(`${c.title} ${c.detail}`);
       let hit = 0;
       for (const w of words) if (hay.includes(w)) hit += 1;
@@ -169,7 +193,10 @@ export class Cards {
     const picked = scored.slice(0, Math.max(1, Number(limit) || 2));
     // 命中反馈：被拿出来用过的卡标记一下，sweep 时不会被当僵尸清掉
     for (const { card } of picked) card.lastHitAt = now;
-    if (picked.length) this.#save();
+    // ⚠️ 2026-11-18 修（P2）：这里原来每次命中都 `#save()`（全库 sort + stringify + 同步写盘），
+    //   而它跑在 5 秒预算的 before-llm-messages 钩子里、每轮一次。lastHitAt 是可丢的
+    //   脏标记，节流 30 秒即可（与 GistStore.save 同款）。结构性改动仍走立即 #save()。
+    if (picked.length) this.#saveSoon();
     return picked.map(({ card, score }) => ({
       type: card.type,
       title: card.title,

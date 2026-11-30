@@ -4,12 +4,25 @@
 // 2026-11-16 P1：详情请求代际号。A→B 快速切换时，A 的 Promise.all 可能晚于 B
 // 回来；旧响应不拦住就会把 B 的详情页盖回 A（"串页"）。
 let memDetailSeq = 0;
+// 群成员列表加载序号（R13 P2）：A 群慢响应晚于 B 群回来时，
+// 旧结果会把 A 的成员表渲染进 B 群详情页并污染 state.groupMembers。
+let memMembersSeq = 0;
+// 最近一次"拉取群成员"对应的群：只在切到别的群时作废在途请求；同群重画
+// （SSE memory-update / 整理完成）不该把正在拉的成员表砍掉。
+let memMembersChatKey = '';
+// 「编辑备注」弹窗打开中的同步锁：防双击叠出两份同 id 弹窗。
+let mnOpening = false;
 
+let memListViewSeq = 0;
+// 设置页 /api/config 读取代际：两个请求乱序返回时，旧配置不能覆盖新配置。
+let settingsLoadSeq = 0;
 async function loadMemoryView() {
+  const seq = ++memListViewSeq;
   try {
     const [cfg, chats] = await Promise.all([api('/api/config'), api('/api/chats')]);
-    state.config = cfg;
     const files = await api('/api/memory-files');
+    if (seq !== memListViewSeq) return;   // 迟到的旧响应不能盖掉刚删除/刚更新的列表
+    state.config = cfg;
     state.memoryFiles = files.files || [];
     state.chats = chats.chats || [];
     // 用后端状态校正本地记录：覆盖"页面刚刷新""SSE 断连期间状态变化"两种情况。
@@ -30,8 +43,10 @@ async function loadMemoryView() {
     renderMemoryList();
     if (state.currentMemoryChatKey) loadMemoryDetail(state.currentMemoryChatKey);
   } catch (e) {
+    if (seq !== memListViewSeq) return;
     console.error('加载记忆视图失败:', e);
-    $('#memory-items').innerHTML = '<div class="bp-empty">加载失败</div>';
+    const box = $('#memory-items');
+    if (box) box.innerHTML = '<div class="bp-empty">加载失败</div>';
   }
 }
 
@@ -50,8 +65,28 @@ function startConsolidateTicker() {
   consolidateTickerSig = Object.keys(state.consolidating).sort().join(',');
   consolidateTicker = setInterval(() => {
     const active = Object.keys(state.consolidating);
-    const sig = active.sort().join(',');
-    if (!active.length) {
+    const now = Date.now();
+    // 兜底：SSE 丢事件时不能永远"整理中"。
+    // 2026-11-29 BUGHUNT-Z5 F2（P2）：原来超过 5 分钟直接删除状态 → 编辑守卫放行，
+    //   但后端整理可能仍在跑（写回用任务开始时的快照、整体替换），用户手写的印象
+    //   被静默覆盖。改为只标记"状态未知"，继续拦截编辑；刷新后由真实状态覆盖。
+    for (const k of active) {
+      const at = Number(state.consolidating[k]?.startedAt) || now;
+      if (now - at > 300000) {
+        const entry = state.consolidating[k];
+        if (entry && !entry.stale) {
+          entry.stale = true;
+          entry.staleAt = now;
+          state.consolidateResult[k] = {
+            note: '整理超过 5 分钟仍未收到结果，状态未知（可能仍在进行）。请切换页面刷新后再确认，避免编辑被覆盖',
+            at: now, failed: true
+          };
+        }
+      }
+    }
+    // 只把"仍在进行"的计入 sig；全部 stale 时让 ticker 停下（条目保留，编辑仍被拦）
+    const sig = Object.keys(state.consolidating).filter((k) => !state.consolidating[k]?.stale).sort().join(',');
+    if (!sig) {
       clearInterval(consolidateTicker);
       consolidateTicker = null;
       consolidateTickerSig = '';
@@ -73,14 +108,60 @@ function startConsolidateTicker() {
   }, 1000);
 }
 
+function memoryListFiltered() {
+  const q = String(state.memoryQuery || '').trim().toLowerCase();
+  const mode = state.memoryFilterMode || 'all';
+  return (state.memoryFiles || []).filter((f) => {
+    if (mode === 'busy' && !state.consolidating?.[f.chatKey]) return false;
+    if (mode === 'has' && !(Number(f.impressionCount) > 0 || Number(f.memberCount) > 0)) return false;
+    if (!q) return true;
+    const name = formatChatTitle(f.chatKey, chatNameOf(f.chatKey));
+    return [name, f.chatKey].filter(Boolean).join('\n').toLowerCase().includes(q);
+  });
+}
+
+function bindMemoryFilter() {
+  const input = $('#memory-q');
+  if (!input || input.__bound) return;
+  input.__bound = true;
+  input.value = String(state.memoryQuery || '');
+  input.addEventListener('input', () => {
+    state.memoryQuery = input.value;
+    renderMemoryList();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    e.stopPropagation();   // 只清搜索，不触发全局 Esc
+    input.value = '';
+    state.memoryQuery = '';
+    renderMemoryList();
+  });
+  document.querySelectorAll('[data-memory-filter]').forEach((btn) => {
+    const active = (state.memoryFilterMode || 'all') === btn.dataset.memoryFilter;
+    btn.classList.toggle('on', active);
+    btn.addEventListener('click', () => {
+      state.memoryFilterMode = btn.dataset.memoryFilter || 'all';
+      document.querySelectorAll('[data-memory-filter]').forEach((b) => b.classList.toggle('on', b === btn));
+      renderMemoryList();
+    });
+  });
+}
+
 function renderMemoryList() {
+  bindMemoryFilter();
   const box = $('#memory-items');
-  const files = state.memoryFiles || [];
+  const files = memoryListFiltered();
+  const total = (state.memoryFiles || []).length;
+  const filtering = String(state.memoryQuery || '').trim() !== '' || (state.memoryFilterMode || 'all') !== 'all';
+  const count = $('#memory-filter-count');
+  if (count) count.textContent = filtering ? `匹配 ${files.length} / 共 ${total}` : '';
   const names = {};
   for (const c of state.chats || []) names[c.key] = formatChatTitle(c.key, chatNameOf(c.key));
   if (!files.length) {
     // R194：列表空态统一用 .bp-empty（与存档列表、会话卡区同一套）
-    box.innerHTML = '<div class="bp-empty">还没有任何记忆（等机器人使用记忆工具后才会出现）</div>';
+    box.innerHTML = total && filtering
+      ? '<div class="bp-empty">没有符合条件的记忆（换个关键词或筛选试试）</div>'
+      : '<div class="bp-empty">还没有任何记忆（等机器人使用记忆工具后才会出现）</div>';
     return;
   }
   // R194（2026-11-04）：列表行与存档页左栏（renderChatList）完全同款 ——
@@ -131,7 +212,12 @@ function renderMemoryList() {
   // 删除本会话的全部记忆（由上面的委托调用；保留 danger 二次确认）
   async function deleteMemoryChat(btn) {
     const key = btn.dataset.key;
-    const name = names[key] || key;
+    // 2026-11-19 修（第二轮 P3）：name 原来取自首次渲染闭包里的 names ——
+    // 事件委托只绑一次（__memItemsBound），回调永久指向首次 renderMemoryList
+    // 的闭包；群改名/新会话后确认框仍显示旧名或裸 group:123456。删除 key 取自
+    // dataset 不受影响；名字改为确认时从当前行 DOM 现取（textContent 已是解码后的明文）。
+    const row = btn.closest?.('.chat-item');
+    const name = row?.querySelector('.bp-rt')?.textContent || names[key] || key;
     if (state.consolidating[key]) { qaAlert('该会话记忆正在整理中，稍后再删'); return; }
     // ⚠️（2026-10-10 r86 修 P2）破坏性 → danger:true
     if (!await qaConfirm({
@@ -161,11 +247,11 @@ function renderMemoryList() {
    ⚠️ 不能用内联 onerror（CSP script-src 'self' 拦）—— 兜底用下面的捕获委托。 */
 function chatHeadAvHtml(chatKey, name) {
   const m = /^(group|private):(\d{5,12})$/.exec(String(chatKey || ''));
-  const fb = esc(String(name || '?').trim().slice(0, 1) || '?');
+  const fb = esc(firstGrapheme(name, '?'));
   if (!m) return `<span class="bp-av"><span class="av-l">${fb}</span></span>`;
   const url = m[1] === 'group'
     ? `https://p.qlogo.cn/gh/${m[2]}/${m[2]}/100`
-    : `/api/avatar/${m[2]}?s=100`;
+    : withConsoleToken(`/api/avatar/${m[2]}?s=100`);
   return `<span class="bp-av" data-avk="${esc(chatKey)}"><img class="av-img" src="${esc(url)}" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-l av-fb" hidden>${fb}</span></span>`;
 }
 
@@ -185,6 +271,10 @@ function bindMemHeadAvFallback(box) {
 
 async function loadMemoryDetail(chatKey) {
   const seq = ++memDetailSeq;
+  // 切到**别的群**才作废之前那个群的"拉取群成员"在途请求。同群重画（SSE
+  // memory-update / 整理完成 / 编辑备注后刷新）不能跟进，否则用户刚点完
+  // 「拉取群成员」，一条推送就把结果丢掉（2026-11-20 复审 P2）。
+  if (memMembersChatKey && memMembersChatKey !== chatKey) memMembersSeq++;
   const detail = $('#memory-detail');
   if (!detail) return;                       // R76：容器不存在（已切页）直接返回
   detail.innerHTML = '<div class="empty-hint">加载中…</div>';
@@ -222,11 +312,11 @@ async function loadMemoryDetail(chatKey) {
       const preview = String(last?.content || '还没有任何印象').replace(/\s+/g, ' ').trim();
       const canAvatar = /^\d{5,12}$/.test(uid);
       const ava = canAvatar
-        ? `<img class="mem-card-ava-img" src="/api/avatar/${esc(uid)}?s=100" alt="" loading="lazy" referrerpolicy="no-referrer" />`
+        ? `<img class="mem-card-ava-img" src="${esc(withConsoleToken(`/api/avatar/${uid}?s=100`))}" alt="" loading="lazy" referrerpolicy="no-referrer" />`
         : '';
       return `<button type="button" class="mem-card" data-qq="${esc(uid)}" title="点击查看「${esc(who)}」的完整记忆">
         <span class="mem-card-avatar">
-          ${ava}<span class="mem-card-ava-fb"${ava ? ' hidden' : ''}>${esc(String(who).trim().slice(0, 1))}</span>
+          ${ava}<span class="mem-card-ava-fb"${ava ? ' hidden' : ''}>${esc(firstGrapheme(who))}</span>
         </span>
         <span class="mem-card-main">
           <span class="mem-card-name">${esc(nickname || who)}${note && note !== nickname ? `<span class="mem-card-note">备注：${esc(note)}</span>` : ''}</span>
@@ -309,7 +399,8 @@ async function loadMemoryDetail(chatKey) {
       try {
         const r = await api('/api/memory-files/consolidate', {
           method: 'POST',
-          body: JSON.stringify({ chatKey })
+          body: JSON.stringify({ chatKey }),
+          timeoutMs: 300000
         });
         if (r.error) {
           delete state.consolidating[chatKey];
@@ -369,11 +460,11 @@ function openMemoryCardModal(chatKey, member) {
   // ⚠️ 不能用内联 onerror（script-src 'self' 会拦），失败回退首字由
   //    bindMemAvatarFallback 在弹窗挂载后用捕获监听兜住。
   const canAvatar = /^\d{5,12}$/.test(uid);
-  const avUrl = canAvatar ? `/api/avatar/${esc(uid)}?s=140` : '';
+  const avUrl = canAvatar ? withConsoleToken(`/api/avatar/${esc(uid)}?s=140`) : '';
   const avInner = avUrl
     ? `<img class="mf-av-img" src="${avUrl}" alt="" referrerpolicy="no-referrer" />
-       <span class="mf-av-fb" hidden>${esc(String(who).trim().slice(0, 1))}</span>`
-    : `<span class="mf-av-fb">${esc(String(who).trim().slice(0, 1))}</span>`;
+       <span class="mf-av-fb" hidden>${esc(firstGrapheme(who))}</span>`
+    : `<span class="mf-av-fb">${esc(firstGrapheme(who))}</span>`;
   // 副行：QQ 号必显；昵称/群名片与主名重复时不重复出现（原型同款去重）。
   const sub = ['QQ ' + (uid || '—')];
   if (nickname && nickname !== who) sub.push('昵称 ' + nickname);
@@ -414,10 +505,24 @@ function openMemoryCardModal(chatKey, member) {
   bindMemAvatarFallback(overlay);
   overlay.querySelector('#mc-close').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#mc-edit').addEventListener('click', () => {
+    // 2026-11-25 修（P1）：整理中用「任务开始时的快照」整体覆盖成员文件，手工
+    //   编辑/删除会在写回时被静默抹掉。与列表级删除的守卫保持同一口径。
+    if (state.consolidating[chatKey]) { qaAlert('该会话记忆正在整理中，稍后再编辑印象'); return; }
+    // 连点两下会排两个 setTimeout → 420ms 后开出两份同 id 弹窗；保存时
+    // document 级 $('#mi-imps') 会取到下层那份，改动被静默丢弃（2026-11-20 P2）。
+    if (overlay._editScheduled) return;
+    overlay._editScheduled = true;
+    const targetChat = chatKey;
     closeModelModal(overlay);
-    setTimeout(() => openMemberImpressModal(chatKey, { ...member, userId: uid, name: nickname }), 420);
+    setTimeout(() => {
+      // 2026-11-23 修（P2）：420ms 是给关闭动画留的时间，但用户完全可能在这段
+      //   时间里切页/切到别的会话。旧实现照样弹旧成员编辑框，保存时写回旧会话。
+      if (state.tab !== 'memory' || state.currentMemoryChatKey !== targetChat) return;
+      openMemberImpressModal(targetChat, { ...member, userId: uid, name: nickname });
+    }, 420);
   });
   overlay.querySelector('#mc-del').addEventListener('click', async () => {
+    if (state.consolidating[chatKey]) { qaAlert('该会话记忆正在整理中，稍后再删'); return; }
     // ⚠️（2026-10-10 r86 修 P2）破坏性 → danger:true
     if (!await qaConfirm({
       danger: true,
@@ -436,6 +541,7 @@ function openMemoryCardModal(chatKey, member) {
   overlay.querySelector('#mc-refresh').addEventListener('click', async (e) => {
     const btn = e.currentTarget;
     if (!/^\d{1,15}$/.test(uid)) { qaAlert('该群友缺少 QQ 号，无法定位聊天记录'); return; }
+    if (state.consolidating[chatKey]) { qaAlert('该会话记忆正在整理中，等它完成后再更新'); return; }
     btn.disabled = true;
     btn.textContent = '已提交…';
     // 记进 state：关掉弹窗 / 切页签回来后仍能看到"整理中"
@@ -444,11 +550,17 @@ function openMemoryCardModal(chatKey, member) {
     startConsolidateTicker();
     renderMemoryList();
     try {
-      await api('/api/memory-files/consolidate', { method: 'POST', body: JSON.stringify({ chatKey, userIds: [uid] }) });
+      const r = await api('/api/memory-files/consolidate', { method: 'POST', body: JSON.stringify({ chatKey, userIds: [uid] }) });
+      if (r?.error) throw new Error(r.error);
       closeModelModal(overlay);
     } catch (err) {
+      // 2026-11-25 修（P2）：失败必须清 consolidating。原实现只恢复按钮文案，
+      //   页面会一直停在"整理中"，删除本会话记忆也被守卫拦住，最长等 5 分钟 ticker。
+      delete state.consolidating[chatKey];
+      state.consolidateResult[chatKey] = { note: `失败：${err.message}`, at: Date.now(), failed: true };
       btn.disabled = false;
       btn.textContent = '更新记忆';
+      renderMemoryList();
       qaAlert(`更新记忆失败：${err.message}`);
     }
   });
@@ -456,6 +568,17 @@ function openMemoryCardModal(chatKey, member) {
 
 /** 编辑/添加某个群友的印象（一行一条，保存后整体替换）。 */
 function openMemberImpressModal(chatKey, member) {
+  // 2026-11-25 修（P1）：整理中禁止编辑/添加/删除群友印象 —— 整理写回用的是
+  //   任务开始时的快照，手工改动会被整体覆盖（见 src/orchestrator.js 的 existing）。
+  // 2026-11-29 Z5 F2：stale（超时状态未知）同样拦截 —— 后端可能仍在跑，
+  //   放行编辑就会被整份覆盖。
+  if (state.consolidating?.[chatKey]) {
+    const stale = state.consolidating[chatKey].stale;
+    qaAlert(stale
+      ? '该会话整理状态未知（可能仍在进行），请切换页面刷新确认后再编辑，避免改动被覆盖'
+      : '该会话记忆正在整理中，稍后再编辑印象');
+    return;
+  }
   const isEdit = !!(member && member.userId);
   const userId = member?.userId || '';
   const name = member?.name || '';
@@ -483,24 +606,37 @@ function openMemberImpressModal(chatKey, member) {
   });
   overlay.querySelector('#mi-cancel').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#mi-save').addEventListener('click', async () => {
-    const qq = ($('#mi-qq')?.value || '').trim();
-    const nm = ($('#mi-name')?.value || $('#mi-nickname')?.value || '').trim();
-    const newNote = ($('#mi-note')?.value || '').trim();
-    const lines = ($('#mi-imps')?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    // ⚠️ 一律在本弹窗内查询：document 级选择器在"两份同 id 弹窗"时会取到下层，
+    //    把原始内容 PUT 回去，用户在上层改的印象静默丢失（2026-11-20 P2）。
+    const qq = (overlay.querySelector('#mi-qq')?.value || '').trim();
+    const nm = (overlay.querySelector('#mi-name')?.value || overlay.querySelector('#mi-nickname')?.value || '').trim();
+    const newNote = (overlay.querySelector('#mi-note')?.value || '').trim();
+    const lines = (overlay.querySelector('#mi-imps')?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
     if (!/^\d{1,15}$/.test(qq)) { qaAlert('QQ 号必须是数字'); return; }
     try {
-      await api(`/api/memory-files/${chatKey.replace(':', '_')}/members/${qq}`, {
+      // 2026-11-26 外部审查（P2）：“添加印象”表单没有备注输入框，旧实现仍发
+      //   note:''；后端把空串解释为“删除备注”，于是刚设置的备注被静默清空。
+      //   只有编辑分支才提交 note，添加分支完全不碰备注字段。
+      const payload = { name: nm, impressions: lines };
+      if (isEdit) payload.note = newNote;
+      const r = await api(`/api/memory-files/${chatKey.replace(':', '_')}/members/${qq}`, {
         method: 'PUT',
-        body: JSON.stringify({ name: nm, note: newNote, impressions: lines })
+        body: JSON.stringify(payload)
       });
       closeModelModal(overlay);
       loadMemoryDetail(chatKey);
+      // 2026-11-29（SILENT-1 T4）：后端已回 truncated/dropped（每人最多 20 条），
+      //   但 UI 一直丢弃不显示 —— 用户以为 25 条都存上了。如实告知。
+      if (r?.truncated) {
+        await qaAlert(`印象较多：每人最多保留 20 条，超出的 ${Number(r.dropped) || 0} 条未保存。`);
+      }
     } catch (e) {
       qaAlert(`保存失败：${e.message}`);
     }
   });
   const delBtn = overlay.querySelector('#mi-del');
   if (delBtn) delBtn.addEventListener('click', async () => {
+    if (state.consolidating[chatKey]) { qaAlert('该会话记忆正在整理中，稍后再删'); return; }
     // ⚠️（2026-10-10 r86 修 P2）破坏性 → danger:true
     if (!await qaConfirm({
       danger: true,
@@ -518,13 +654,22 @@ function openMemberImpressModal(chatKey, member) {
 }
 
 async function loadGroupMembers(chatId, chatKey) {
+  const seq = ++memMembersSeq;
+  memMembersChatKey = chatKey;
   const status = $('#mem-members-status');
   if (status) status.textContent = '拉取中…';
   try {
     const data = await api(`/api/groups/${chatId}/members`);
+    // ⚠️ 2026-11-20 修（P1）：除代际号外还要校验"仍是这个群、仍在记忆页" ——
+    //    切到别的群走的是 loadMemoryDetail，不会推进 memMembersSeq，旧响应用会
+    //    把 A 群的成员表渲染进 B 群的详情页，state.groupMembers 也一起被改。
+    const stillHere = () => seq === memMembersSeq
+      && state.currentMemoryChatKey === chatKey && state.tab === 'memory';
+    if (!stillHere()) return;   // 迟到响应：丢弃，不写 state / DOM
     state.groupMembers = data.members || [];
     state.groupMembersLoaded = true;
     const cfg = state.config || await api('/api/config');
+    if (!stillHere()) return;   // 第二次 await 后同样要拦
     const notes = cfg.memberNotes || {};
     const box = $('#mem-members');
     if (box) {
@@ -544,14 +689,29 @@ async function loadGroupMembers(chatId, chatKey) {
         el.addEventListener('click', () => openMemberNoteModal(el.dataset.qq, chatKey));
       });
     }
-    if (status) status.textContent = `已拉取 ${state.groupMembers.length} 人`;
+    // 状态节点可能已随同群重画被替换：现取一次，别写进离线节点
+    const stNow = $('#mem-members-status');
+    if (stNow) stNow.textContent = `已拉取 ${state.groupMembers.length} 人`;
   } catch (e) {
-    if (status) status.textContent = `拉取失败：${e.message}`;
+    if (seq !== memMembersSeq || state.currentMemoryChatKey !== chatKey || state.tab !== 'memory') return;
+    const stNow = $('#mem-members-status');
+    if (stNow) stNow.textContent = `拉取失败：${e.message}`;
   }
 }
 
 async function openMemberNoteModal(qq, chatKey) {
-  const cfg = state.config || await api('/api/config');
+  // 成员表每一行都有「编辑备注」：双击会叠出两份同 id 弹窗，保存时 document 级
+  // $('#mn-note') 取到的是下层，用户输入被静默丢弃（2026-11-20 复审 P2）。
+  if (mnOpening || document.getElementById('mn-note')) return;
+  mnOpening = true;
+  let cfg;
+  try {
+    cfg = state.config || await api('/api/config');
+  } catch (e) {
+    mnOpening = false;
+    qaAlert(`读取备注失败：${e?.message || e}`);
+    return;
+  }
   const notes = cfg.memberNotes || {};
   const oldNote = notes[String(qq)] || '';
   const member = (state.groupMembers || []).find((m) => String(m.userId) === String(qq));
@@ -567,13 +727,18 @@ async function openMemberNoteModal(qq, chatKey) {
            ${oldNote ? '<button class="btn btn-danger" id="mn-delete">删除备注</button>' : ''}
            <button class="btn btn-primary" id="mn-save">保存</button>`
   });
+  mnOpening = false;
   overlay.querySelector('#mn-cancel').addEventListener('click', () => closeModelModal(overlay));
   overlay.querySelector('#mn-save').addEventListener('click', async () => {
-    const name = $('#mn-note')?.value.trim() || '';
-    const nextNotes = { ...(state.config?.memberNotes || {}) };
-    if (name) nextNotes[String(qq)] = name; else delete nextNotes[String(qq)];
+    // 只读自己这份弹窗（同 id 弹窗叠层时不要读到下层）
+    const name = overlay.querySelector('#mn-note')?.value.trim() || '';
     try {
-      const data = await api('/api/config', { method: 'POST', body: JSON.stringify({ memberNotes: nextNotes }) });
+      // 2026-11-26 外部审查（P3）：不能拿可能为空/过期的 state.config 做 __replace__ 基线
+      //   —— 那会把其他成员的备注整表清掉。保存前重新读一次服务端最新映射。
+      const fresh = await api('/api/config');
+      const nextNotes = { ...(fresh.memberNotes || {}) };
+      if (name) nextNotes[String(qq)] = name; else delete nextNotes[String(qq)];
+      const data = await api('/api/config', { method: 'POST', body: JSON.stringify({ memberNotes: { __replace__: nextNotes } }) });
       state.config = data.config;
       closeModelModal(overlay);
       await loadGroupMembers(chatKey.split(':')[1] || '', chatKey);
@@ -583,10 +748,11 @@ async function openMemberNoteModal(qq, chatKey) {
   });
   const delBtn = overlay.querySelector('#mn-delete');
   if (delBtn) delBtn.addEventListener('click', async () => {
-    const nextNotes = { ...(state.config?.memberNotes || {}) };
-    delete nextNotes[String(qq)];
     try {
-      const data = await api('/api/config', { method: 'POST', body: JSON.stringify({ memberNotes: nextNotes }) });
+      const fresh = await api('/api/config');
+      const nextNotes = { ...(fresh.memberNotes || {}) };
+      delete nextNotes[String(qq)];
+      const data = await api('/api/config', { method: 'POST', body: JSON.stringify({ memberNotes: { __replace__: nextNotes } }) });
       state.config = data.config;
       closeModelModal(overlay);
       await loadGroupMembers(chatKey.split(':')[1] || '', chatKey);
@@ -596,6 +762,9 @@ async function openMemberNoteModal(qq, chatKey) {
   });
 }
 async function loadSettings() {
+  // 2026-11-26 外部审查（P2）：加读取代际。两个 /api/config 同时在途时，先发后到的
+  //   旧快照会覆盖 state.config 并重绘整页；用户随后一保存就把旧值写回后端。
+  const seq = ++settingsLoadSeq;
   // ⚠️ 2026-10-16 修「切换人设不成功」：state.config 必须在**第一个请求**
   // 就绪时立即刷新。旧实现把 7 个接口塞进一个 Promise.all（含 /api/model-prices
   // 联网拉价格表），全部返回才更新 state.config —— 弹窗/市场刚保存完人设的
@@ -603,6 +772,7 @@ async function loadSettings() {
   // 旧 persona 回传、把新人设深合并掉。现在 config 单独先行（本地请求，毫秒级），
   // 其余接口慢到无所谓：它们只喂侧栏/预览/模板列表，不参与 saveConfig 回传。
   const cfg = await api('/api/config');
+  if (seq !== settingsLoadSeq) return;
   state.config = cfg;
   refreshPromptPreview(cfg);
   renderSettings();
@@ -618,6 +788,8 @@ async function loadSettings() {
     // 前端只展示，不自己推断可用性 —— 避免出现第二套口径
     api('/api/skills').catch(() => ({ skills: [], summary: {} }))
   ]).then(([tplData, provData, visionData, priceData, toolsData, skillsData]) => {
+    // 迟到响应守卫：期间已有更新的 loadSettings 发出，整批慢数据都属于旧代。
+    if (seq !== settingsLoadSeq) return;
     // 迟到响应守卫：用户可能已切走设置页，state.* 照常更新但不整页重渲染
     state.providers = provData.providers || [];
     state.visionResults = visionData.results || {};
@@ -706,28 +878,43 @@ function refreshModelPriceCard() {
 
   if (useOfficial) {
     locked = true;
-    const official = matchPriceTable(model, state.modelPrices?.prices || []);
-    if (official) {
+    // 2026-11-25 修（P2）：后端 resolveModelPrice 的优先级是「自定义价 > 官方表」，
+    //   卡片旧实现只查官方表 —— 用户给模型设过自定义价时，界面显示官方价（只读），
+    //   实际计费却用自定义价，两套数字打架。
+    const custom = (api.modelPrices || {})[model];
+    if (custom && (Number(custom.in) || Number(custom.out))) {
       shown = {
-        in: official.in ?? 0,
-        out: official.out ?? 0,
-        cached: official.cached == null ? official.in : official.cached
+        in: Number(custom.in) || 0,
+        out: Number(custom.out) || 0,
+        cached: custom.cached == null ? Number(custom.in) || 0 : Number(custom.cached) || 0
       };
-      const tag = official.src === 'official' ? '厂商官方定价页直取' : '二手折算，仅供参考';
-      sourceTxt = `内置官方价格表已匹配到「${official.id}」（${tag}）。开关开启时只读 —— 要自定义请关闭上方开关。`;
-      if (official.peak) {
-        sourceTxt += `　该模型分时段计价（高峰 ${official.peak.in}/${official.peak.out}/${official.peak.cached}）。`;
-      }
-      if (official.image) {
-        sourceTxt += '　支持图片输入：' + (official.image.mode === 'capped'
-          ? `每张封顶 ${official.image.maxTokensPerImage} token`
-          : official.image.mode === 'pixel'
-            ? `每张 = 宽×高/${official.image.divisor}+${official.image.base} token`
-            : '换算规则待补');
-      }
+      sourceTxt = '已为这个模型设定自定义单价；实际计费时自定义价优先于官方表。要改官方价，请先在「批量自定义价格编辑」里清空它。';
     } else {
-      shown = { in: 0, out: 0, cached: 0 };
-      sourceTxt = '';
+      const official = matchPriceTable(model, state.modelPrices?.prices || []);
+      if (official) {
+        shown = {
+          in: official.in ?? 0,
+          out: official.out ?? 0,
+          cached: official.cached == null ? official.in : official.cached
+        };
+        const tag = official.src === 'official' ? '厂商官方定价页直取' : '二手折算，仅供参考';
+        sourceTxt = `内置官方价格表已匹配到「${official.id}」（${tag}）。开关开启时只读 —— 要自定义请关闭上方开关。`;
+        if (official.peak) {
+          sourceTxt += `　该模型分时段计价（高峰 ${official.peak.in}/${official.peak.out}/${official.peak.cached}）。`;
+        }
+        if (official.image) {
+          sourceTxt += '　支持图片输入：' + (official.image.mode === 'capped'
+            ? `每张封顶 ${official.image.maxTokensPerImage} token`
+            : official.image.mode === 'pixel'
+              ? `每张 = 宽×高/${official.image.divisor}+${official.image.base} token`
+              : '换算规则待补');
+        }
+      } else {
+        shown = { in: 0, out: 0, cached: 0 };
+        // 2026-11-25 修（P3）：原实现把说明清空，卡片只剩只读的 0/0/0，
+        //   用户会以为模型免费或面板坏了。这里明确告诉用户为什么是 0、怎么改。
+        sourceTxt = '官方价格表未收录该模型，当前按 0 估算；关掉上方开关即可手动填写单价。';
+      }
     }
   } else {
     locked = false;

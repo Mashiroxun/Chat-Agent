@@ -1,5 +1,12 @@
 // 〔页签切换 / 启动〕——M9 拆分第 12 段（末段）
 'use strict';
+// 2026-11-27：时钟回拨安全的窗口判据（等价于 src/elapsed.js 的 withinWindow）。
+// ⚠️ classic script 共享全局词法环境，顶层 const 同名会 SyntaxError（收敛复核 P1），
+//    故用 window 属性幂等定义，调用处一律写 window.__elapsedWithin(...)。
+if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function') {
+  window.__elapsedWithin = (at, ms, t) => { const d = (t === undefined ? Date.now() : t) - Number(at); return Number.isFinite(d) && d >= 0 && d < ms; };
+}
+
 
 /* ── 全局防连点（2026-11-16 审查修复，问题7）──────────────────────────────
    2026-10-23 加的那道 400ms 全局点击守卫原本装在 bindSettingsEvents() 里，
@@ -16,8 +23,10 @@ if (!window.__clickGuard) {
   document.addEventListener('click', (e) => {
     const b = e.target && e.target.closest ? e.target.closest('button') : null;
     if (!b) return;
+    // 幂等切换控件不套 400ms 防连点：用户会“点开再点关”。创建型按钮才需要防重复。
+    if (b.matches('[aria-pressed], [role="switch"], .bp-ch, [data-allow-repeat]')) return;
     const now = Date.now();
-    if (b.__lastClick && now - b.__lastClick < 400) {
+    if (b.__lastClick && window.__elapsedWithin(b.__lastClick, 400, now)) {
       e.stopPropagation();
       e.preventDefault();
     } else {
@@ -104,6 +113,11 @@ startSelectEnhancer();
   try {
     const cfg = await api('/api/config');
     state.config = state.config || cfg;
+    // 2026-11-24 修（第五轮 P3）：列表轮询在 02-sse 模块加载时即启动，此刻 /api/config
+    //   还没拉到，refreshIntervalMs() 恒落兑底 15000 —— 配置里的「界面刷新间隔」重启后
+    //   不生效，直到本次会话再保存一次设置。配置就绪后重启一次轮询以让间隔生效
+    //   （startListPoller 自身先 clearInterval，幂等安全）。
+    try { if (typeof startListPoller === 'function') startListPoller(); } catch { /* ignore */ }
     // R90：清掉 R51「自由拖动排布」的历史存档（config.ui.layout）与残留内联 --pane-w。
     // ⚠️（2026-10-17 N3 复核）这一处**刻意保持静默**（只 warn 不提示用户）：
     //    clearLegacyLayout 是"清掉历史遗留排布存档"的乐观清理，失败了也不会

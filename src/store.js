@@ -19,6 +19,7 @@ import path from 'node:path';
 import { DATA_DIR } from './config.js';
 import { logger } from './logger.js';
 import { atomicWriteJson } from './atomic-write.js';
+import { withinWindow } from './elapsed.js';
 
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 // r92（R78-2）：内存缓存的会话数上限。120 个会话 × 单会话消息上限，是
@@ -68,6 +69,14 @@ function chatFile(chatKey) {
   return path.join(MESSAGES_DIR, `${safe}.json`);
 }
 
+// 读存档时可短退避重试的错误码（杀软实时扫描 / 备份软件 / 索引器会短暂独占文件）。
+const RETRYABLE_READ_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
+
+/** 同步短睡（Node 主线程实测可用；不支持时直接跳过退避）。 */
+function sleepSync(ms) {
+  try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); } catch { /* 不支持则跳过 */ }
+}
+
 function loadChat(chatKey) {
   const file = chatFile(chatKey);
   let text;
@@ -75,21 +84,64 @@ function loadChat(chatKey) {
     text = fs.readFileSync(file, 'utf8');
   } catch (error) {
     // 文件不存在 = 真的新会话，正常返回空状态。
-    // 但其它读失败（权限、目录、文件锁）不能一律当"新会话"——
-    // 那会让人以为聊天记录是空的，实际上是读不出来，且无处可查。
-    if (error?.code !== 'ENOENT') {
-      logger.error('store', `读取 ${file} 失败：${error?.message ?? error}`);
+    if (error?.code === 'ENOENT') return { chatKey, nextLocalId: 1, messages: [] };
+
+    // ⚠️ 2026-11-18 修（P0）：其它读失败（EBUSY / EPERM / EACCES / EMFILE）**绝不能**
+    //   当成"新会话"返回空状态。空状态会被 #state 缓存，下一条消息到达时 saveChat
+    //   会拿它整份覆盖原存档 —— 该群全部历史不可恢复，而且只有一行日志。
+    //   实测复现：3 条历史 → 注入一次 EBUSY → 写入后只剩 1 条，无 .corrupt 备份。
+    //   处置与下面的 JSON 解析失败保持一致（拒绝写入、保留原文件），差别只在于
+    //   这里连文件都读不出来，无法生成 .corrupt 备份。
+    if (RETRYABLE_READ_CODES.has(error?.code)) {
+      sleepSync(25);
+      try { text = fs.readFileSync(file, 'utf8'); } catch { text = undefined; }
     }
-    return { chatKey, nextLocalId: 1, messages: [] };
+    if (text === undefined) {
+      logger.error('store', `读取 ${file} 失败（${error?.code || '?'}）：${error?.message ?? error}。已拒绝写入该会话，避免用空状态覆盖既有历史（重启或恢复文件访问后自动解除）。`);
+      return { chatKey, nextLocalId: 1, messages: [], __corrupted: true, __readFailed: true, __corruptBackup: null };
+    }
   }
   if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+  // 2026-11-29 修（P1）：整份空/NUL 的存档没有任何可抢救内容，但旧实现只“复制”
+  //   一份 .corrupt 备份、保留原文件并永久拒绝写入 —— 该群从此只能内存里攒消息，
+  //   重启就清零，提示词历史一直重建，缓存也永远热不起来。
+  //   空/NUL 文件直接**改名**隔离（不是复制），然后按新会话继续写；
+  //   只有“非空但 JSON 坏了”的文件才继续走“保留原文件、拒绝写入”的保守路径。
+  if (!text || !/[^\0\s]/.test(text)) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const backup = `${file}.corrupt-${stamp}`;
+    try {
+      fs.renameSync(file, backup);
+      logger.warn('store', `${chatFile(chatKey)} 是空/NUL 文件（无可恢复内容），已隔离为 ${path.basename(backup)}，将新建会话存档`);
+      return { chatKey, nextLocalId: 1, messages: [] };
+    } catch (e) {
+      logger.error('store', `${chatFile(chatKey)} 是空/NUL 文件且隔离失败（${e?.message ?? e}），本次会话拒绝写入以免覆盖原文件`);
+      return { chatKey, nextLocalId: 1, messages: [], __corrupted: true, __corruptBackup: null };
+    }
+  }
   try {
     const parsed = JSON.parse(text);
     if (parsed && Array.isArray(parsed.messages)) {
-      // r92：合法 JSON 但缺 nextLocalId（或被手改坏）时兜底为 1。原实现原样
-      // 返回，`st.nextLocalId++` 产出 NaN，之后所有本地 id 都是 NaN ——
-      // 消息去重、转发展开、金句引用全对不上。
-      if (!Number.isFinite(Number(parsed.nextLocalId))) parsed.nextLocalId = 1;
+      // r92：合法 JSON 但缺 nextLocalId（或被手改坏）时不能原样返回，
+      // 否则 `st.nextLocalId++` 产出 NaN，之后所有本地 id 都是 NaN。
+      // ⚠️ 2026-11-25 修（审计 #14）：原兜底固定置 1，若存档里已有消息
+      // （历史 id 1..N），下一条 appendIncoming/appendSelf 立刻产出重复 id ——
+      // findByLocalId / markUnreadByIds / removeByLocalIds / 金句引用按 id 查找
+      // 会命中错消息。兜底改为现有最大本地 id + 1（取 id，老数据可退 localId）。
+      // 2026-11-25 复审补：Number(null)=0 / Number('')=0 也是 finite，原判据
+      // 漏掉这两种"看似有值实则无效"的情况。只接受 ≥1 的有限数，其余一律重算。
+      if (!Number.isFinite(Number(parsed.nextLocalId)) || Number(parsed.nextLocalId) < 1) {
+        let maxId = 0;
+        for (const m of parsed.messages) {
+          const v = Number(m?.id ?? m?.localId);
+          if (Number.isFinite(v) && v > maxId) maxId = v;
+        }
+        parsed.nextLocalId = Math.floor(maxId) + 1;
+      }
+      // ⚠️ 2026-11-18 修（P2）：写目标必须由调用方的 chatKey 决定。
+      //   存档文件里的 chatKey 缺失/写错（旧数据、导入覆盖、手工搬文件）会让
+      //   saveChatNow 写进另一个群的存档（串群）或 undefined.json。
+      parsed.chatKey = chatKey;
       return parsed;
     }
     throw new Error('结构异常：缺少 messages 数组');
@@ -126,6 +178,31 @@ function saveChatNow(state) {
 }
 
 /**
+ * 立即写失败后的**退避重试入队**（2026-11-19 修，第九轮 P3-1）。
+ * 原实现：立即写失败挂 1s 重试，重试再失败只打日志不重新入队 —— 该会话脱离
+ * savePending，flushPendingSaves 的退出兜底扫不到它，优雅退出丢消息（违背
+ * 本文件声明的"退出前 flush 不丢窗口内消息"不变量）。现在按
+ * 1s → 5s → 15s → 30s → 60s 退避共 5 次，每次都经 savePending 正式登记 ——
+ * 期间任何新消息或退出兜底都能接管；5 次全失败才放弃（内容仍在内存缓存，
+ * 下一条消息到达会再触发写入）。
+ */
+const SAVE_RETRY_DELAYS_MS = [1000, 5000, 15000, 30000, 60000];
+function requeueFailedSave(key, state, attempt = 0) {
+  if (attempt >= SAVE_RETRY_DELAYS_MS.length) {
+    logger.error('store', `会话 ${key} 连续 ${SAVE_RETRY_DELAYS_MS.length} 次重试落盘失败，放弃自动重试`
+      + '（内容仍在内存缓存：下一条消息到达会再试写；进程退出时 flushPendingSaves 仍会最后试一次）');
+    return;
+  }
+  const timer = setTimeout(() => {
+    savePending.delete(key);
+    saveLastAt.set(key, Date.now());
+    if (!saveChatNow(state)) requeueFailedSave(key, state, attempt + 1);
+  }, SAVE_RETRY_DELAYS_MS[attempt]);
+  try { timer.unref?.(); } catch { /* 某些运行时不支持 */ }
+  savePending.set(key, { state, timer });
+}
+
+/**
  * 落盘一份存档（**按会话节流**，见 SAVE_THROTTLE_MS 的注释）。
  *
  * @param {object} state
@@ -140,7 +217,11 @@ function saveChat(state, { immediate = false } = {}) {
   //   也不能悄悄毁掉别人整段群聊历史（原实现会静默覆盖成 1 条）。
   //   注意这条判定**不参与节流**：它必须在每次调用时立刻生效。
   if (state.__corrupted) {
-    logger.error('store', `会话 ${state.chatKey} 的存档此前已损坏，为避免覆盖原始内容，本次写入已被拒绝。请先处理备份文件 ${state.__corruptBackup || '(无)'}。`);
+    if (state.__readFailed) {
+      logger.error('store', `会话 ${state.chatKey} 的存档此前读取失败（可能是杀软/索引器短暂占用），为避免覆盖原始内容，本次写入已被拒绝。重启后会自动重试读取。`);
+    } else {
+      logger.error('store', `会话 ${state.chatKey} 的存档此前已损坏，为避免覆盖原始内容，本次写入已被拒绝。请先处理备份文件 ${state.__corruptBackup || '(无)'}。`);
+    }
     return false;
   }
 
@@ -156,7 +237,14 @@ function saveChat(state, { immediate = false } = {}) {
       try { clearTimeout(pend.timer); } catch { /* ignore */ }
       savePending.delete(key);
     }
-    return saveChatNow(state);
+    return (() => {
+      const ok = saveChatNow(state);
+      // ⚠️ 2026-11-18 修（P2）：立即写失败（杀软瞬时独占 EPERM/EBUSY）后，原实现
+      //   既不重试也不重新入队 —— 若此后 300ms 内没有新消息，这条内容就只活在内存里，
+      //   直到进程退出。这里挂一次 1 秒后的重试（同一个活对象，不必重新入队）。
+      if (!ok && !savePending.has(key)) requeueFailedSave(key, state, 0);
+      return ok;
+    })();
   }
 
   // 窗口内：登记待写。同一会话只挂一个定时器 —— state 是**活对象**（缓存里那一份），
@@ -166,8 +254,13 @@ function saveChat(state, { immediate = false } = {}) {
   const timer = setTimeout(() => {
     savePending.delete(key);
     saveLastAt.set(key, Date.now());
-    try { saveChatNow(state); } catch (e) { logger.error('store', `延迟落盘 ${key} 失败：${e?.message ?? e}`); }
-  }, Math.max(1, SAVE_THROTTLE_MS - (now - last)));
+    // 2026-11-19 修（第九轮 P3-1）：尾随写失败同样退避重入队 —— 原实现只 catch
+    // 异常，saveChatNow 的 false 返回值被丢弃，会话脱离 savePending，退出兜底
+    // 扫不到（与立即写失败路径同一缺口）。
+    if (!saveChatNow(state)) requeueFailedSave(key, state, 0);
+  // ⚠️ 2026-11-18 修（P2）：时钟回拨时 `now - last` 会变成负数，延时就成"回拨时长 + 300ms"，
+  //   尾随落盘可能被推迟几小时（这期间断电就丢掉所有新消息）。上限压回节流窗口。
+  }, Math.min(SAVE_THROTTLE_MS, Math.max(1, SAVE_THROTTLE_MS - (now - last))));
   // 不因"等落盘"把进程钉住：这个定时器不该阻止进程退出（退出前有显式 flush）。
   try { timer.unref?.(); } catch { /* 某些运行时不支持 */ }
   savePending.set(key, { state, timer });
@@ -226,6 +319,24 @@ export class ChatStore {
   }
 
   /**
+   * 重置数据后丢弃全部内存缓存与待落盘（2026-11-23 修 P1）。
+   *
+   * `/api/reset-data` 清空 data 目录后，stop() 里的 flushPendingSaves() 会把
+   * 内存中还在 300ms 节流窗口 / 退避重试队列里的旧消息重新写回（还会顺带
+   * mkdir 出 messages/），于是"重置后重启聊天记录又回来了"。
+   * 这里连定时器一起取消，并清空消息/元信息缓存。
+   */
+  dropAllCaches() {
+    for (const [, pend] of [...savePending]) {
+      try { clearTimeout(pend.timer); } catch { /* ignore */ }
+    }
+    savePending.clear();
+    saveLastAt.clear();
+    this.chats.clear();
+    this.chatMeta.clear();
+  }
+
+  /**
    * 失效某个会话的内存缓存（数据移植用）。
    * 磁盘上的 messages/<会话>.json 被外部改写后，内存里的旧状态会在下次
    * saveChat 时**反向覆盖**导入内容 —— 必须先丢掉缓存，下次访问重读磁盘。
@@ -238,6 +349,34 @@ export class ChatStore {
     //   把**导入前的旧内容**写回去，把刚移植进来的数据当场盖掉。
     cancelPendingSave(String(chatKey));
     return this.chats.delete(String(chatKey));
+  }
+
+  /**
+   * 把某个会话待落盘的存档**立刻**写下去（数据导入前调用）。
+   *
+   * ⚠️ 2026-11-22 修（P1）：导入流程先用 loadChatFile(dstFile) 读磁盘、再合并写回，
+   *   完全看不见内存里还没落盘的最后几百毫秒消息。旧实现只在导入完成后
+   *   invalidate() 里取消待写定时器 —— 于是用户刚发的新消息/表情回执被静默丢弃，
+   *   存档里只剩导入那一刻的磁盘内容。导入前先 flush，合并/去重才能看到它们。
+   * @returns {true|false|null} true=写成功；false=有内容但写失败；null=本来就没有待写
+   */
+  flushChat(chatKey) {
+    const key = String(chatKey);
+    const pend = savePending.get(key);
+    if (!pend) return null;
+    savePending.delete(key);
+    try { clearTimeout(pend.timer); } catch { /* ignore */ }
+    saveLastAt.set(key, Date.now());
+    try {
+      const ok = saveChatNow(pend.state) === true;
+      // 写失败：重新入队，别让这条消息只在内存里等到进程退出。
+      if (!ok) requeueFailedSave(key, pend.state, 0);
+      return ok;
+    } catch (e) {
+      logger.error('store', `导入前落盘 ${key} 失败：${e?.message ?? e}`);
+      requeueFailedSave(key, pend.state, 0);
+      return false;
+    }
   }
 
   /** 立刻落盘所有待写存档（进程退出前调用）。见 saveChat 的节流注释。 */
@@ -268,7 +407,61 @@ export class ChatStore {
     // LRU 触碰：移到最新端
     this.chats.delete(key);
     this.chats.set(key, cached);
+    // 2026-11-19 修（第九轮 P3-2）：读失败锁定态的**自动解除**。原实现把
+    // __readFailed 状态常驻缓存直到进程重启（日志却宣称"重启或恢复文件访问后
+    // 自动解除"—— 后半句其实不成立），期间该群新消息只活在内存、退出即丢。
+    // 现在命中锁定态时做限频探测（≥15s 一次），磁盘恢复可读就切回磁盘真相。
+    if (cached && cached.__readFailed) return this.#recoverReadFailed(key, cached);
     return cached;
+  }
+
+  /**
+   * 读失败锁定态的恢复探测（2026-11-19 修，第九轮 P3-2）。
+   * 磁盘重新可读时：
+   *   ① 先撤掉 savePending 里挂着的锁定期 state 重试 —— 否则它稍后把孤儿态
+   *      整份写回主文件，覆盖刚恢复的磁盘历史（正是 2026-11-18 P0 的形态）；
+   *   ② 锁定期内在内存积累的消息与磁盘历史**无法安全合并**（两套本地 id 序列
+   *      从 1 起各数各的），整份隔离到 <file>.orphaned-<ts>.json 留证并大声
+   *      记日志，绝不写回主文件；
+   *   ③ 用磁盘真相重建缓存，此后写入恢复正常。
+   * @returns 恢复后的新状态，或仍在锁定时返回原缓存
+   */
+  #readFailedProbedAt = new Map();
+  #recoverReadFailed(key, cached) {
+    const now = Date.now();
+    const last = this.#readFailedProbedAt.get(key) || 0;
+    // 2026-11-27 修（P2）：裸减法在时钟回拨（last 落到现在之后）时差值为负、
+    //   `< 15000` 恒真，15 秒节流变成永久锁死——磁盘已恢复也不再探测。
+    //   withinWindow 把未来时间戳视为已过期，fail-open 放行探测；正常时间下等价。
+    if (withinWindow(last, 15000, now)) return cached;
+    this.#readFailedProbedAt.set(key, now);
+    let fresh = null;
+    try { fresh = loadChat(key); } catch { return cached; }
+    if (!fresh || fresh.__corrupted || fresh.__readFailed) return cached;   // 仍未恢复
+    const pend = savePending.get(key);
+    if (pend) { try { clearTimeout(pend.timer); } catch { /* ignore */ } savePending.delete(key); }
+    const orphanCount = Array.isArray(cached?.messages) ? cached.messages.length : 0;
+    if (orphanCount > 0) {
+      try {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const orphanFile = `${chatFile(key)}.orphaned-${stamp}.json`;
+        fs.writeFileSync(orphanFile, JSON.stringify({
+          chatKey: key,
+          quarantinedAt: new Date(now).toISOString(),
+          reason: '存档读取失败锁定期间积累在内存的消息（无法与磁盘历史安全合并，请人工比对）',
+          messages: cached.messages
+        }, null, 2), { mode: 0o600 });
+        logger.error('store', `会话 ${key} 存档读取已恢复。锁定期内在内存积累的 ${orphanCount} 条消息`
+          + `已整份隔离到 ${orphanFile}，请人工比对合并；此后消息恢复正常落盘。`);
+      } catch (e) {
+        logger.error('store', `会话 ${key} 存档读取已恢复，但锁定期消息隔离失败：${e?.message ?? e}`
+          + `（这 ${orphanCount} 条只存在于内存，退出即丢）`);
+      }
+    } else {
+      logger.warn('store', `会话 ${key} 存档读取已恢复（无孤儿消息），缓存已切回磁盘真相。`);
+    }
+    this.chats.set(key, fresh);
+    return fresh;
   }
 
   /** 超出上限时从最久未用的开始淘汰（跳过刚加入的与损坏态）。 */
@@ -347,7 +540,11 @@ export class ChatStore {
 
     const st = this.#state(key);
     const unread = st.messages.filter((m) => !m.read).length;
-    const last = st.messages[st.messages.length - 1] || null;
+    // 列表预览不能展示已撤回消息的正文（用户撤回后内容不该再被看到）。
+    let last = null;
+    for (let i = st.messages.length - 1; i >= 0; i -= 1) {
+      if (!st.messages[i].recalled) { last = st.messages[i]; break; }
+    }
     // lastText 是**每条**元信息里唯一不定长的字段，而条目上限 4000 —— 一条长消息
     // （转发的合并聊天记录、长文）就是几千字符，乘 4000 是实打实的内存。
     // 它的用途只有两处：列表页的一行预览（CSS 本来就会截断）与 list-chats 工具的
@@ -360,15 +557,22 @@ export class ChatStore {
       lastTs: last?.ts ?? 0,
       lastText: String(last?.text ?? '').slice(0, CHAT_META_LAST_TEXT_MAX)
     };
-    if (stamp) {
-      this.chatMeta.set(key, { stamp, meta });
-      // 超上限：按插入顺序淘汰最旧的（与 #evictIfNeeded 同一思路，但这里
-      // 没有"损坏态必须常驻"的例外 —— 元信息随时可重算，淘汰零风险）。
-      while (this.chatMeta.size > this.maxChatMeta) {
-        const oldest = this.chatMeta.keys().next().value;
-        if (oldest === undefined || oldest === key) break;
-        this.chatMeta.delete(oldest);
-      }
+    // 2026-11-23 修（P2）：读失败/损坏态不能进元信息缓存。
+    //   旧实现只要 stat 成功就缓存，而读失败锁定态的 messages 是空的；磁盘恢复后
+    //   stat 的 mtime/size 没变 → 缓存永远命中，会话列表一直显示 0 条，直到重启
+    //   或来了一条新消息。清掉缓存让下一次 getChatMeta 重新走 #state 的恢复探测。
+    const cacheable = Boolean(stamp) && !st.__readFailed && !st.__corrupted;
+    if (!cacheable) {
+      this.chatMeta.delete(key);
+      return meta;
+    }
+    this.chatMeta.set(key, { stamp, meta });
+    // 超上限：按插入顺序淘汰最旧的（与 #evictIfNeeded 同一思路，但这里
+    // 没有"损坏态必须常驻"的例外 —— 元信息随时可重算，淘汰零风险）。
+    while (this.chatMeta.size > this.maxChatMeta) {
+      const oldest = this.chatMeta.keys().next().value;
+      if (oldest === undefined || oldest === key) break;
+      this.chatMeta.delete(oldest);
     }
     return meta;
   }
@@ -432,7 +636,10 @@ export class ChatStore {
     const st = this.#state(chatKey);
     const unread = st.messages.filter((m) => !m.read && !m.self);
     for (const m of st.messages) m.read = true;
-    saveChat(st);
+    // 2026-11-26：这里必须立即落盘。只要模型跑到一半进程崩了/重启，已读标记若还挂在
+    // 300ms 的写节流里，重启后同一批消息会重新变成未读 → 机器人对同一句话再回一遍。
+    // 一次唤醒只写一次，代价可以忽略。
+    saveChat(st, { immediate: true });
     return unread;
   }
 
@@ -452,7 +659,10 @@ export class ChatStore {
     for (const m of st.messages) {
       if (!m.read && !m.self) { m.read = true; n++; }
     }
-    if (n) saveChat(st);
+    // 2026-11-29（静默失败专项）：与 drainUnread 同理，已读标记必须立即落盘。
+    //   原来走 300ms 写节流，用户点「标记已读」或「屏蔽」后立刻退出/强杀，
+    //   标记丢失 → 重启后这批消息又是未读 → 机器人对同一句话再回一遍。
+    if (n) saveChat(st, { immediate: true });
     return n;
   }
 
@@ -473,7 +683,31 @@ export class ChatStore {
       if (m.self) continue;
       if (m.read && m.ts >= winStart && m.ts <= winEnd) { m.read = false; n++; }
     }
-    if (n) saveChat(st);
+    // 2026-11-29（静默失败专项）：与 drainUnread 同口径 —— "是否该回复"的状态
+    // 翻转必须立即落盘，否则重试期间崩溃会让这批消息永久留在已读、重试后不回。
+    if (n) saveChat(st, { immediate: true });
+    return n;
+  }
+
+  /**
+   * 按本地 id 精确翻回未读（2026-11-18 新增，配合重试）。
+   *
+   * 为什么要它：`markUnreadInWindow` 按时间窗恢复，会把"会话运行期间到达、
+   * 并且已经被后续 drain 会话正常回复过"的消息一起翻回未读 —— 重试那一轮
+   * 再把它们当触发批回一遍，群里就看到两条意思相同、对象相同的回复。
+   * 会话创建时记下了 `trigger` 里那批消息的 id，重试时按 id 精确恢复即可。
+   * @returns {number} 恢复为未读的条数
+   */
+  markUnreadByIds(chatKey, localIds = []) {
+    const st = this.#state(chatKey);
+    const ids = new Set((Array.isArray(localIds) ? localIds : [localIds]).map(Number).filter(Number.isFinite));
+    if (!ids.size) return 0;
+    let n = 0;
+    for (const m of st.messages) {
+      if (m.self) continue;
+      if (ids.has(Number(m.id)) && m.read) { m.read = false; n++; }
+    }
+    if (n) saveChat(st, { immediate: true });   // 同上：重试翻回未读必须立即落盘
     return n;
   }
 
@@ -482,10 +716,14 @@ export class ChatStore {
     return st.messages.filter((m) => !m.read && !m.self).length;
   }
 
-  /** 查看当前未读消息（不置已读），用于“等待中”会话的触发摘要。 */
+  /** 查看当前未读消息（不置已读），用于“等待中”会话的触发摘要/档位预判。
+   *  ⚠️ 2026-11-23 修（P1）：必须取**最新**的 N 条，不能取最旧的 N 条。
+   *  档位预判/被 @ 判定只看这一批；积压 >200 条时，最旧 200 条里没有 @，
+   *  最新的 @ 会被判成“未命中触发条件”，整批被 markAllRead 静默归档。 */
   peekUnread(chatKey, limit = 3) {
     const st = this.#state(chatKey);
-    return st.messages.filter((m) => !m.read && !m.self).slice(0, Math.max(1, Number(limit) || 3));
+    const unread = st.messages.filter((m) => !m.read && !m.self);
+    return unread.slice(-Math.max(1, Number(limit) || 3));
   }
 
   recent(chatKey, { limit = 80, offset = 0, includeSelf = true } = {}) {
@@ -498,7 +736,10 @@ export class ChatStore {
 
   findByMid(chatKey, mid) {
     const st = this.#state(chatKey);
-    const target = String(mid);
+    // 工具描述与提示词都要求「#消息id」；这里统一剥掉前导 #。
+    // 之前只有 react/recall 走了 parseMessageId，get_message_detail /
+    // get_message_images / read_forward / read_video 用 #123 永远查不到。
+    const target = String(mid ?? '').trim().replace(/^#/, '');
     return st.messages.find((m) => String(m.mid) === target) || null;
   }
 
@@ -509,12 +750,14 @@ export class ChatStore {
    */
   markRecalled(chatKey, mid) {
     const st = this.#state(chatKey);
-    const target = String(mid);
+    const target = String(mid ?? '').trim().replace(/^#/, '');
     const m = st.messages.find((x) => String(x.mid) === target);
     if (!m) return false;
     m.recalled = true;
     m.read = true;   // 撤回的消息也算"已读"，不再触发回复
-    saveChat(st);
+    // 2026-11-29（静默失败专项）：撤回状态必须立即落盘 —— 走节流时，
+    // 撤回后立刻退出/强杀会让标记丢失，重启后模型继续引用一句群里已看不见的话。
+    saveChat(st, { immediate: true });
     return true;
   }
 
@@ -557,7 +800,9 @@ export class ChatStore {
     const before = st.messages.length;
     st.messages = st.messages.filter((m) => !ids.has(m.id));
     const removed = before - st.messages.length;
-    if (removed) saveChat(st);
+    // 2026-11-29（静默失败专项）：删除消息是破坏性操作，必须立即落盘，
+    // 否则节流窗口内退出/强杀会让"已删除"的消息在重启后重新出现。
+    if (removed) saveChat(st, { immediate: true });
     return removed;
   }
 
@@ -577,11 +822,20 @@ export class ChatStore {
   densify(chatKey) {
     const st = this.#state(chatKey);
     const before = st.nextLocalId;
-    let n = 0;
-    for (const m of st.messages) m.id = ++n;
+    // 2026-11-29（SILENT-4 BUG-5）：记录 oldId -> newId 映射 —— 会话快照 s.trigger
+    //   里存的是旧 id，重排后原地重试会按旧 id 恢复不到消息（该回的沉默、已回的
+    //   再回一遍）。路由层拿这个映射同步会话快照。
+    const idMap = new Map();
+    let n = 0;   // 2026-11-29：重写 id 映射时漏掉声明，densify 会抛 ReferenceError
+    for (const m of st.messages) {
+      const oldId = Number(m.id);
+      const newId = ++n;
+      if (Number.isFinite(oldId)) idMap.set(oldId, newId);
+      m.id = newId;
+    }
     st.nextLocalId = n + 1;
-    saveChat(st);
-    return { before, after: n + 1, holes: before - (n + 1) };
+    saveChat(st, { immediate: true });   // 结构性重排必须立即落盘
+    return { before, after: n + 1, holes: before - (n + 1), idMap };
   }
 
   /**
@@ -593,7 +847,10 @@ export class ChatStore {
     const removed = st.messages.length;
     if (removed) {
       st.messages = [];
-      saveChat(st);
+      // 2026-11-29（静默失败专项）：清空是破坏性操作，必须立即落盘 ——
+      //   走节流写入时，用户点「清空」后立刻退出/强杀，磁盘上的消息还在，
+      //   重启后"清空过的记录又回来了"。
+      saveChat(st, { immediate: true });
     }
     return removed;
   }

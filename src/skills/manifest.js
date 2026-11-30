@@ -30,6 +30,7 @@
 //    入口声明仍然写在 configSchema 里（作者熟悉的位置），拆分只发生在加载时。
 
 import { collectPanels, stripPanelActions } from './panel.js';
+import { finiteOr } from '../util.js';
 
 export const SKILL_API_VERSION = 1;
 
@@ -139,7 +140,7 @@ export function normalizeManifest(raw, { fallbackId = '' } = {}) {
       configSchema,
       panels,
       settings: (raw.settings && typeof raw.settings === 'object' && !Array.isArray(raw.settings)) ? raw.settings : {},
-      prompt: normalizePrompt(raw.prompt),
+      prompt: normalizePrompt(raw.prompt, id),
       deprecated: raw.deprecated === true
     },
     problems
@@ -147,24 +148,32 @@ export function normalizeManifest(raw, { fallbackId = '' } = {}) {
 }
 
 /** 提示词片段声明：一律带 priority，且强制低于核心安全规则（100）。 */
-function normalizePrompt(prompt) {
+function normalizePrompt(prompt, skillId = '') {
   // 字符串快捷写法视为 instruction —— 以前直接静默丢弃（返回 null），
   // 扩展装上了、开关开了、提示词却无声消失，排查毫无线索（收包人报告③"格式错静默降级"）。
   if (typeof prompt === 'string') prompt = { instruction: prompt };
   if (!prompt || typeof prompt !== 'object') return null;
+  // N2 修：默认 id 必须带技能前缀。manager.js 的 getPromptSections 用裸 id 去重
+  // （同 id 后写覆盖是"显式 id 可跨技能覆盖"的有意设计），所以省略 id 的段若都叫
+  // section-0/main，第二个技能会把第一个的段静默覆盖掉。带前缀后默认 id 全局唯一，
+  // 显式声明的 id 原样保留 —— 内置插件都是显式带前缀 id，行为零变化。
+  const prefix = skillId ? `${skillId}-` : '';
   const sections = Array.isArray(prompt.sections) ? prompt.sections : [];
   const normalized = sections
     .map((s, i) => ({
-      id: cleanString(s?.id, `section-${i}`),
+      id: cleanString(s?.id, `${prefix}section-${i}`),
       title: cleanString(s?.title, ''),
       content: String(s?.content ?? '').trim(),
       // Skill 不得覆盖核心安全规则：priority 上限 99
-      priority: Math.min(99, Number(s?.priority) || 50)
+      // 2026-11-28 修（审查 P3）：显式 priority: 0（排最末，缓存热区用）被
+      // `|| 50` 吞成 50 —— manager.js 的动态分支已修过同款问题并留了注释，
+      // 静态清单分支漏改。用 finiteOr 区分"没写/null/空串"与"显式 0"。
+      priority: Math.min(99, finiteOr(s?.priority, 50))
     }))
     .filter((s) => s.content);
   if (!normalized.length && !prompt.instruction) return null;
   if (!normalized.length && prompt.instruction) {
-    normalized.push({ id: 'main', title: '', content: String(prompt.instruction).trim(), priority: 50 });
+    normalized.push({ id: `${prefix}main`, title: '', content: String(prompt.instruction).trim(), priority: 50 });
   }
   return { sections: normalized };
 }

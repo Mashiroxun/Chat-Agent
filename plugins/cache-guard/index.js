@@ -164,7 +164,7 @@ function userBlocks(text) {
 
 function pct(n) { return `${(n * 100).toFixed(1)}%`; }
 
-function buildReport() {
+function buildReport({ chatKey = '' } = {}) {
   const lines = ['📊 前缀缓存哨兵 · 报表', ''];
   const days = Object.keys(state.days).sort().slice(-3);
   if (!days.length) {
@@ -173,17 +173,27 @@ function buildReport() {
   for (const d of days) {
     const s = state.days[d];
     const rate = s.prompt ? s.cached / s.prompt : 0;
+    // 2026-11-27（BUGHUNT-D1 BUG-3）：全是缺字段调用时 minRate=1/maxRate=0 从未
+    // 被更新，显示成"最低 100% / 最高 0%"自相矛盾。只在真有调用参与极值时显示。
+    const hasRate = (Number(s.rateCalls) || 0) > 0;
     lines.push(`${d}：${s.calls} 次调用 · prompt ${s.prompt.toLocaleString()} tok · 命中 ${pct(rate)}`
-      + (s.calls ? `（单次最低 ${pct(s.minRate)} / 最高 ${pct(s.maxRate)}）` : ''));
+      + (hasRate ? `（单次最低 ${pct(s.minRate)} / 最高 ${pct(s.maxRate)}）` : '')
+      + (s.noCacheFieldCalls ? ` · 上游缺缓存字段 ${s.noCacheFieldCalls} 次（未计入最低值）` : ''));
+    // 2026-11-27（对标报告 X3）：群聊里只显示当前会话，不把别的群/私聊
+    // 的 chatKey 与调用量列出来。总量仍保留，用于判断“今天是不是整体变差”。
     const chats = Object.entries(s.chats || {})
+      .filter(([ck]) => !chatKey || String(ck) === String(chatKey))
       .sort((a, b) => b[1].prompt - a[1].prompt).slice(0, 5);
     for (const [ck, c] of chats) {
       lines.push(`   · ${ck}：${c.calls} 次 · 命中 ${c.prompt ? pct(c.cached / c.prompt) : '—'}`);
     }
   }
-  if (state.drift.length) {
-    lines.push('', `⚠️ 系统提示漂移记录（最近 ${state.drift.length} 条，每条都会击穿缓存前缀）：`);
-    for (const d of state.drift.slice(0, 8)) {
+  const driftRows = chatKey
+    ? state.drift.filter((d) => String(d.chatKey || '') === String(chatKey))
+    : state.drift;
+  if (driftRows.length) {
+    lines.push('', `⚠️ 系统提示漂移记录（最近 ${driftRows.length} 条，每条都会击穿缓存前缀）：`);
+    for (const d of driftRows.slice(0, 8)) {
       const t = new Date(d.at).toLocaleTimeString('zh-CN', { hour12: false });
       lines.push(`   · ${t} [${d.chatKey || '?'}] 变更段：${(d.sections || []).join('、') || '无'}`
         + `${d.added?.length ? ` 新增：${d.added.join('、')}` : ''}`
@@ -219,9 +229,9 @@ export function setup(api) {
   api.registerTool({
     id: 'cache_report',
     name: '缓存命中率报表',
-    description: '查看前缀缓存命中率统计、分群命中情况与系统提示漂移记录。当用户问缓存/成本相关问题时调用。',
+    description: '查看前缀缓存命中率统计与当前会话的命中情况。当用户问缓存/成本相关问题时调用。',
     parameters: { type: 'object', properties: {} },
-    execute: async () => ({ content: buildReport() })
+    execute: async (ctx) => ({ content: buildReport({ chatKey: ctx?.chatKey || '' }) })
   });
   log(`已启动（数据目录：${dataDir}）`);
 }
@@ -281,9 +291,17 @@ export const hooks = {
       d.calls += 1;
       d.prompt += c.prompt;
       d.cached += c.cached;
-      const r = c.prompt ? c.cached / c.prompt : 1;
-      if (r < d.minRate) d.minRate = r;
-      if (r > d.maxRate) d.maxRate = r;
+      // 2026-11-27：上游没返 cached_tokens 字段时 cached=0 是"没给这个数"，
+      // 不是真的整段击穿。仍计入总量（保守，不虚报命中），但不让它污染 minRate——
+      // 否则 doctor 天天报"单次最低 0%"，把真实的记忆段翻转告警淹掉。
+      if (c.cacheFieldMissing) {
+        d.noCacheFieldCalls = (Number(d.noCacheFieldCalls) || 0) + 1;
+      } else {
+        const r = c.prompt ? c.cached / c.prompt : 1;
+        d.rateCalls = (Number(d.rateCalls) || 0) + 1;   // 参与极值的调用数
+        if (r < d.minRate) d.minRate = r;
+        if (r > d.maxRate) d.maxRate = r;
+      }
       const ck = ctx.chatKey || '?';
       const cd = d.chats[ck] || (d.chats[ck] = { calls: 0, prompt: 0, cached: 0 });
       cd.calls += 1; cd.prompt += c.prompt; cd.cached += c.cached;
