@@ -93,6 +93,7 @@ function buildManifest(module, meta) {
  * @returns {{ok:boolean, modules:Array<{id:string,ok:boolean,error?:string}>}}
  */
 let bootstrapped = false;
+const setupDone = new Set();   // module.id：setup 成功后才置位（失败允许重扫重试）
 export function registerHarness({ skillManager, log = console.log } = {}) {
   if (!skillManager) throw new Error('registerHarness 需要 skillManager');
   const results = [];
@@ -118,11 +119,19 @@ export function registerHarness({ skillManager, log = console.log } = {}) {
         dataRoot: DATA_DIR,
         core: true
       };
-      if (!bootstrapped && typeof mod.setup === 'function') mod.setup(api);
+      if (!setupDone.has(module.id)) {
+        if (typeof mod.setup === 'function') mod.setup(api);
+        // 只有 setup 成功才记；抛错进 catch，下一次 registerHarness 会重试。
+        setupDone.add(module.id);
+      }
       const skill = {
         manifest,
         kind: 'core',
         source: 'core',
+        // 2026-12-06：harness core 是宿主自身代码，hook 上下文保留原始对象。
+        builtin: true,
+        trusted: true,
+        fullHostAccess: true,
         relDir: `src/${module.dir || `harness/${module.key}`}`,
         // 工具归属：重扫后新 skill 对象也要带上，否则孤儿清扫会删掉它们
         toolIds: module.toolIds,

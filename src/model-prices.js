@@ -321,7 +321,12 @@ export function resolveOfficialPrice(modelId) {
 
   // 去掉 provider 前缀：openai/gpt-5.6-luna → gpt-5.6-luna
   const bare = bareModelId(raw);
-  if (bare !== raw && table[bare]) return { ...table[bare], matched: bare };
+  // 2026-12-06（P3）：与上面的 table[raw] 同口径，必须只认自有属性 ——
+  // 否则 `openai/__proto__` / `openai/constructor` 会命中原型链，返回一个
+  // 没有 in/out 的伪 official 条目（成本 0 且 locked）。
+  if (bare !== raw && Object.prototype.hasOwnProperty.call(table, bare) && table[bare]) {
+    return { ...table[bare], matched: bare };
+  }
 
   // 前缀匹配：z-ai/glm-5.3 → glm-5.3（取最长匹配，避免 glm-5 抢先命中 glm-5.3）
   // 边界由 prefixHit 保证：`glm-50` 不会命中 `glm-5`。
@@ -659,7 +664,9 @@ export function resolveModelPrice(modelId, cfg, priceTable = null) {
     return {
       in: fi,
       out: fo,
-      cached: Number(api.priceCachedPerM) || fi,
+      // 2026-12-11 修（DA-1）：显式填 0 不能被 `||` 当成"未设置"而回退成 fi
+      // （与上面 custom/official 分支"区分未设置与显式 0"的口径一致）。
+      cached: api.priceCachedPerM == null || api.priceCachedPerM === '' ? fi : (Number(api.priceCachedPerM) || 0),
       peak: null, image: null,
       source: 'manual',
       matched: null,

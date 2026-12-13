@@ -37,9 +37,46 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { listTools } from '../../src/tool-registry.js';
 import { DATA_DIR } from '../../src/config.js';
+import { withinWindow } from '../../src/elapsed.js';
 
 let cfg = () => ({});
 let log = () => {};
+
+// ── 同一轮的工具回复认领（与 keyword-reply 共用）──────────────────────────
+// help-board 和 keyword-reply 的触发词天然重叠（默认关键词里有「菜单|功能|能干啥」，
+// 而本技能的提示词也要求「菜单/有什么功能」必须调用 help_board）。模型同一轮把两个
+// 工具都调一次时，用户会连续收到两张内容重复的回复。这里用 session 上的共享 Symbol
+// 记一条短 TTL 认领：谁先真正发出消息，同轮另一个工具就跳过，不再由提示词互相打架。
+// TTL 只覆盖同一轮连续工具调用（orchestrator 串行执行、前一个返回后下一个才开始），
+// 不做跨消息去重，避免用户 5 秒后再问一次菜单却被静默吞掉。
+const REPLY_CLAIM = Symbol.for('qqagent.toolReplyClaim');
+const REPLY_CLAIM_TTL_MS = 5000;
+
+function replyKeyOf(ctx) {
+  const session = ctx?.session;
+  if (!session || typeof session !== 'object') return '';
+  return `${String(session.id || '')}|${String(session.triggerText || '').slice(0, 500)}`;
+}
+
+function isHelpTriggerText(text) {
+  return /(?:\/help|help|帮助|菜单|功能|能干啥|指令列表|有什么功能)/i.test(String(text || ''));
+}
+
+function replyAlreadySent(ctx, now = Date.now()) {
+  const key = replyKeyOf(ctx);
+  const rec = key ? ctx?.session?.[REPLY_CLAIM] : null;
+  if (!rec || rec.key !== key || !withinWindow(rec.at, REPLY_CLAIM_TTL_MS, now)) return false;
+  // keyword-reply 的认领只在它命中的**就是帮助触发词**时才抑制 help-board。
+  // 否则同一批 unread 里有人说了「谢谢」，会误把另一个人的 /help 吞掉。
+  if (rec.source === 'keyword-reply') return isHelpTriggerText(rec.text);
+  return true;
+}
+
+function markReplySent(ctx, source = 'help-board', now = Date.now()) {
+  const key = replyKeyOf(ctx);
+  if (!key) return;
+  try { ctx.session[REPLY_CLAIM] = { key, at: now, source }; } catch { /* session 只读也不影响发消息 */ }
+}
 
 /** 项目根目录（本文件在 <ROOT>/skills/help-board/ 下）。 */
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -532,6 +569,11 @@ export function setup(api) {
     },
     async execute(ctx, args) {
       try {
+        // 同一轮已经由 keyword-reply 发过命中回复 → 不再重复发一张功能一览。
+        // 反向情况由 keyword-reply 里的同一认领拦下。
+        if (replyAlreadySent(ctx)) {
+          return { content: '这一轮已经发过关键词自动回复，不再重复发送功能一览，避免同一句话回两遍。' };
+        }
         const c = cfg();
         const exclude = c.excludeSelf !== false ? ['help-board'] : [];
         const manifests = loadManifests();
@@ -598,7 +640,24 @@ export function setup(api) {
             log(`图片渲染失败，降级为文字：${renderError?.message ?? renderError}`);
             if (c.textFallback === false) throw renderError;
             const text = buildText({ groups, passive, subtitle: c.subtitle || '', showState: c.showState !== false });
-            await ctx.sender.sendTextBatch(ctx.chatKey, [text]);
+            const delivery = await ctx.sender.sendTextBatch(ctx.chatKey, [text]);
+            // 2026-12-13（T4）：文字降级也可能分片部分失败 / 全被去重。
+            // 旧实现无条件 markReplySent 并回"已改为发送"，用户只收到半份却看到完成。
+            const sent = Array.isArray(delivery?.sent) ? delivery.sent : [];
+            const failed = Array.isArray(delivery?.failed) ? delivery.failed : [];
+            const delivered = sent.filter((s) => s && s.deduped !== true);
+            if (failed.length) {
+              if (delivered.length) markReplySent(ctx, 'help-board');
+              return {
+                content: `文字版一览${delivered.length ? '部分送达' : '发送失败'}：`
+                  + `${delivered.length} 片成功，${failed.length} 片失败（${failed.map((f) => String(f?.error || '未知错误')).join('；')}）。`,
+                isError: true
+              };
+            }
+            if (!delivered.length && sent.length) {
+              return { content: '文字版一览被去重跳过（相同内容刚发过），本次不再重复发送。', isError: true };
+            }
+            markReplySent(ctx, 'help-board');
             return { content: `当前环境不支持生成图片，已改为发送文字版一览：\n${text}\n不要再复述一遍。` };
           }
           // ② 发送。2026-11-18 修（P2）：
@@ -614,6 +673,7 @@ export function setup(api) {
           } finally {
             try { fs.unlinkSync(file); } catch { /* 协议端可能还在读，删不掉就留给下次覆盖 */ }
           }
+          markReplySent(ctx, 'help-board');
           const total = groups.reduce((n, g) => n + g.items.length, 0);
           log(`已发送功能一览图：${groups.length} 个插件 / ${total} 条指令 / ${passive.length} 项自动功能（${args?.reason ?? '未注明原因'}）`);
           return { content: `功能一览图已发出（${groups.length} 个插件 / ${total} 条指令 / ${passive.length} 项自动功能）。不要再复述一遍列表。` };
@@ -629,5 +689,6 @@ export function available() { return true; }
 export const internals = {
   escapeHtml, shorten, loadManifests, loadSkillNames, cleanWhen, extractTriggers,
   mergeTriggers, loadTriggerOverrides, seedTriggerFile, buildGroups, collectPassive,
-  buildBoardHtml, buildText, renderPng, ROOT, OUT_DIR, TRIGGER_FILE, DEFAULT_PASSIVE_EXCLUDE
+  buildBoardHtml, buildText, renderPng, ROOT, OUT_DIR, TRIGGER_FILE, DEFAULT_PASSIVE_EXCLUDE,
+  replyAlreadySent, markReplySent, REPLY_CLAIM_TTL_MS
 };

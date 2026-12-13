@@ -104,7 +104,7 @@ test('P3-3 单行就超长时注明剩余已省略，且不谎报读完整个文
 test('P3-4 copyDirFiltered 有深度上限并跳过符号链接/junction', () => {
   const code = src('src/harness/forge/index.js');
   const fn = code.slice(code.indexOf('function copyDirFiltered('), code.indexOf('/** 统计一个目录下的文件总数'));
-  assert.match(fn, /depth > 8/, '必须有深度上限');
+  assert.match(fn, /depth > (?:8|MAX_DRAFT_DIR_DEPTH)/, '必须有深度上限');
   assert.match(fn, /isSymbolicLink\(\)/, '必须检测链接');
   assert.match(fn, /if \(link\) continue;/, '链接必须跳过，不能递归');
 });

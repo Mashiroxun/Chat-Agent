@@ -36,16 +36,17 @@ import {
   ensureDir, newFixId, newApprovalToken, sanitizeId, fixesDir,
   stagingDir, sandboxDir, backupDir, recordFile,
   readRecord, writeRecord, writeVerify, readVerify, listRecords, deleteRecord, pruneRecords,
-  resolveTarget, stagedPath, backupPath, commit, rollback, classify,
+  resolveTarget, stagedPath, backupPath, commit, rollback,
   writeJsonAtomic, diffStat, simpleDiff, sha1
 } from './core.js';
-import { runProtocolGate, runVerifyPlan, VERIFIERS, VERIFIER_IDS } from './checks.js';
+import { runProtocolGate, runVerifyPlan, validateManifestFile, VERIFIERS, VERIFIER_IDS } from './checks.js';
 import { buildProposePrompt, parseProposal, applyHunks } from './prompt.js';
 import { buildEvidencePack, packToMarkdown, buildDocx, buildReportPrompt, parseReport, grepLogs } from './doc.js';
 
 const DEFAULTS = {
   fixEnabled: false,
   maxReruns: 3,
+  maxVerifyRounds: 8,
   verifyTimeoutSec: 30,
   auditKeepDays: 90,
   auditMaxRecords: 500,
@@ -55,7 +56,6 @@ const DEFAULTS = {
 
 let cfg = () => DEFAULTS;
 let log = (..._a) => {};
-let askCapability = () => undefined;
 
 /**
  * 批准票据的有效期（2026-10-28 审计 M4）。
@@ -96,6 +96,7 @@ function guardEnabled() {
 
 const WINDOW = 60;      // 命中行上下各留多少行
 const MAX_CHARS = 24000;
+const MANIFEST_PATH_RE = /^(?:plugins|skills)\/[^/]+\/(?:plugin|skill)\.json$/i;
 
 function readWindow(abs, line) {
   let text = '';
@@ -113,12 +114,20 @@ function readWindow(abs, line) {
 function mentionedFiles(text, appRoot) {
   const out = new Set();
   const re = /([\w./-]+\.(?:js|mjs|cjs|json|css|html))/g;
+  let rootReal = '';
+  try { rootReal = fs.realpathSync(appRoot); } catch { return []; }
   let m;
   while ((m = re.exec(String(text || '')))) {
     const rel = m[1].replace(/\\/g, '/').replace(/^\.\//, '');
     if (!/^(src|ui|plugins|skills)\//.test(rel)) continue;
+    if (rel.split('/').includes('..')) continue;
     if (/(^|\/)node_modules\//.test(rel)) continue;
-    if (fs.existsSync(path.join(appRoot, rel))) out.add(rel);
+    const abs = path.join(appRoot, rel);
+    let real;
+    try { real = fs.realpathSync(abs); } catch { continue; }
+    const inside = path.relative(rootReal, real);
+    if (inside === '..' || inside.startsWith('..' + path.sep) || path.isAbsolute(inside)) continue;
+    out.add(rel);
     if (out.size >= 3) break;
   }
   return [...out];
@@ -127,11 +136,16 @@ function mentionedFiles(text, appRoot) {
 function collectRelevantFiles({ target, answer }) {
   const files = [];
   const push = (rel, line, scope = 'code') => {
-    if (files.some((f) => f.path === rel)) return;
-    const abs = path.join(scope === 'code' ? appRoot : dataRoot, rel);
-    const w = readWindow(abs, line);
+    // 2026-12-06（审计 P1）：这里以前直接 path.join 读任意文件，绕开了
+    // resolveTarget 的凭据/用户数据/L0/realpath 四道闸，能把 config.json 或
+    // messages/*.json 拼进 prompt。现在所有候选都先过同一套写入闸（只读用途，
+    // 但拒读规则与拒写一致）。
+    const r = resolveTarget(root, appRoot, dataRoot, { scope, path: rel });
+    if (!r.ok) return;
+    if (files.some((f) => f.path === r.rel)) return;
+    const w = readWindow(r.abs, line);
     if (!w) return;
-    files.push({ scope, path: rel, level: classify(rel), lines: w.total, excerpt: w.excerpt });
+    files.push({ scope: r.scope, path: r.rel, level: r.level, lines: w.total, excerpt: w.excerpt });
   };
   if (target?.file) push(String(target.file).replace(/\\/g, '/'), target.line, target.scope === 'data' ? 'data' : 'code');
   for (const rel of mentionedFiles(answer, appRoot)) push(rel, 0);
@@ -157,7 +171,9 @@ function stageOne(id, change) {
     // 新文件：必须从第 1 行开始写整段，否则会静默产出半截文件
     return { ok: false, error: `目标文件不存在（${change.path}）：新建文件时 hunk 必须从第 1 行开始` };
   }
-  const after = applyHunks(before, change.hunks);
+  let after;
+  try { after = applyHunks(before, change.hunks); }
+  catch (e) { return { ok: false, error: `应用 hunks 失败（${change.path}）：${e?.message || e}` }; }
   const st = stagedPath(root, id, change);
   ensureDir(path.dirname(st));
   fs.writeFileSync(st, after, 'utf8');
@@ -290,8 +306,14 @@ function stampBaseline(rec) {
  * 老工单（无 baseSha1）跳过 —— 向后兼容，不把历史工单全部卡死。
  */
 function findBaselineDrift(rec) {
+  const written = new Set(
+    (rec?.snapshot?.written || []).map((f) => `${String(f?.scope || 'code')}:${String(f?.path || '')}`)
+  );
   for (const c of (rec?.proposal?.changes || [])) {
     if (!c?.baseSha1) continue;
+    // 部分落地后重试：本工单自己已经写成功的文件，当前内容当然不等于提案时
+    // 的 baseSha1。只对尚未写成功的文件做外部漂移复核。
+    if (written.has(`${String(c?.scope || 'code')}:${String(c?.path || '')}`)) continue;
     const now = baseSha1Of(c);
     if (now !== String(c.baseSha1)) {
       return { path: String(c?.path || ''), expected: String(c.baseSha1), actual: now };
@@ -323,7 +345,6 @@ function reissueApproval(rec, why = '') {
 export function setup(api) {
   cfg = () => ({ ...DEFAULTS, ...(api.config() || {}) });
   log = api.log;
-  askCapability = api.capability || (() => undefined);
 
   root = path.join(DATA_DIR, 'plugin-data', 'self-fix');
   // <DATA_DIR> = root 往上两级（root=<DATA>/plugin-data/self-fix）
@@ -371,6 +392,7 @@ export const providers = {
       allowCoreFiles: cfg().allowCoreFiles === true,
       limits: {
         maxReruns: Number(cfg().maxReruns) || 3,
+        maxVerifyRounds: Number(cfg().maxVerifyRounds) || 8,
         verifyTimeoutSec: Number(cfg().verifyTimeoutSec) || 30,
         auditKeepDays: Number(cfg().auditKeepDays) || 0,
         auditMaxRecords: Number(cfg().auditMaxRecords) || 0
@@ -406,9 +428,10 @@ export const providers = {
   /** 拼提案 prompt（不调模型）。 */
   'fix.prompt': ({ fixId, question = '', answer = '', target = null, extraNote = '' } = {}) => {
     const g = guardEnabled(); if (g) return g;
+    const actualFixId = String(fixId || '').trim() || newFixId();
     const files = collectRelevantFiles({ target, answer });
-    const p = buildProposePrompt({ fixId: fixId || newFixId(), question, answer, target, files, extraNote });
-    return { ok: true, sys: p.sys, user: p.user, files: files.map((f) => ({ path: f.path, level: f.level, lines: f.lines })) };
+    const p = buildProposePrompt({ fixId: actualFixId, question, answer, target, files, extraNote });
+    return { ok: true, fixId: actualFixId, sys: p.sys, user: p.user, files: files.map((f) => ({ path: f.path, level: f.level, lines: f.lines })) };
   },
 
   /** 解析提案（不调模型）。 */
@@ -419,13 +442,17 @@ export const providers = {
   },
 
   /** 落一笔工单（status=proposed）。**不写任何真实文件**。 */
-  'fix.create': ({ question = '', answer = '', target = null, proposal = null, model = '' } = {}) => {
+  'fix.create': ({ fixId = '', question = '', answer = '', target = null, proposal = null, model = '' } = {}) => {
     const g = guardEnabled(); if (g) return g;
     if (!proposal || !Array.isArray(proposal.changes)) return { ok: false, error: '缺少 proposal' };
     // 空提案 = 「本次无需代码修复」（prompt 允许的合法产物，见 checks.js 的同名注释）。
     // 标出来，好让界面把它显示成正常终态，而不是"被闸门拦下的失败单"。
     const noChange = proposal.changes.length === 0;
-    const id = newFixId();
+    // prompt 阶段已经生成过 fixId；create 复用它，模型在 prompt 里看到的工单号
+    // 才和实际工单一致。自定义 id 只接受安全字符且不能覆盖已有工单。
+    const preferred = String(fixId || '').trim();
+    const candidate = preferred ? sanitizeId(preferred) : '';
+    const id = candidate && candidate !== 'fix' && !readRecord(root, candidate) ? candidate : newFixId();
     const rec = {
       id,
       createdAt: Date.now(), updatedAt: Date.now(),
@@ -574,6 +601,9 @@ export const providers = {
     rec.approval.approvedAt = Date.now();
     rec.status = 'applied';
     rec.appliedAt = Date.now();
+    // 新一轮应用从干净快照开始；旧 written 只属于上一轮 commit/回滚，
+    // 不能带进新一轮的进度合并（否则回滚会拿旧 hashAfter 与新文件比较）。
+    rec.snapshot = { files: [], written: [] };
     rec.protocol = runProtocolGate(root, appRoot, dataRoot, rec);
     // 协议闸会再做一次 changes 归一化（level 等），指纹必须在它之后落定，
     // 否则下一次 apply 算出的指纹会和这里存的不一致（create 里也踩过同一条）。
@@ -622,6 +652,14 @@ export const providers = {
       writeRecord(root, fixId, rec);
       return { ok: true, verify: { plan: [], items: [], passed: true, failCount: 0, failureKey: '' }, note: '本次没有改动，无需自验' };
     }
+    const priorRounds = Array.isArray(rec.rounds) ? rec.rounds : [];
+    const maxVerifyRounds = Math.max(1, Number(cfg().maxVerifyRounds) || 8);
+    if (priorRounds.length >= maxVerifyRounds) {
+      return {
+        ok: false,
+        error: `自验轮次已达上限（${maxVerifyRounds} 次）。请根据当前产物决定通过/丢弃，不要无限重跑到通过。`
+      };
+    }
     // 沙箱：先把受影响文件复制过去（改动后的版本）
     const sb = sandboxDir(root, rec.id);
     try {
@@ -637,16 +675,9 @@ export const providers = {
       return { ok: false, error: `准备沙箱失败：${e.message}` };
     }
 
-    let scanProject = null;
-    try {
-      const scanCap = askCapability('doctor.scan-project');
-      if (typeof scanCap === 'function') scanProject = (a) => scanCap(a || {});
-    } catch { scanProject = null; }
-
-    const ctx = { ...ctxOf(), sandbox: sb, scanProject };
+    const ctx = { ...ctxOf(), sandbox: sb };
     const res = runVerifyPlan(root, appRoot, dataRoot, rec, ctx);
 
-    const priorRounds = Array.isArray(rec.rounds) ? rec.rounds : [];
     const n = priorRounds.length + 1;
     // 收敛保护：连续两轮失败项集合没有缩小 → 停（由 routes 读 lastTwoSameFailure 决定）
     const prev = priorRounds[priorRounds.length - 1];
@@ -750,19 +781,74 @@ export const providers = {
           + '拒绝写回真实文件。请基于当前文件重新提案。'
       };
     }
-    const out = commit(root, rec.id, appRoot, dataRoot, rec);
+    // 2026-12-06（审计 P2）：先把“计划清单 + 已写进度”落盘，再开始写真实文件。
+    // 进程在写文件后、最终 writeRecord 前崩溃时，工单仍有 partial snapshot，
+    // rollback 能按 written 找到备份；不能只把 snapshot 留在内存里。
+    // 重试时 commit 会重新走 prepared，必须保留上一轮已写文件，否则工单落盘
+    // 进度会在下一次 prepared 被清空，崩溃后回滚又看不见它们。
+    const previousWritten = Array.isArray(rec.snapshot?.written) ? rec.snapshot.written : [];
+    const mergeWritten = (current) => {
+      const map = new Map();
+      for (const f of previousWritten) map.set(`${f.scope || 'code'}:${f.path}`, f);
+      for (const f of (current || [])) map.set(`${f.scope || 'code'}:${f.path}`, f);
+      return [...map.values()];
+    };
+    const persistProgress = ({ phase, files, written }) => {
+      rec.snapshot = {
+        files,
+        written: mergeWritten(written),
+        at: Date.now(),
+        partial: true,
+        pending: phase === 'prepared' && mergeWritten(written).length === 0
+      };
+      writeRecord(root, fixId, rec);
+    };
+    const out = commit(root, rec.id, appRoot, dataRoot, rec, { onProgress: persistProgress });
     if (!out.ok) {
       // 中途失败但部分文件已落地：快照必须写回工单，否则回滚找不到清单。
       // 状态不改成 committed —— 这是部分落地，需要用户明确选择回滚。
       if (out.files?.length && rec?.id) {
-        rec.snapshot = { files: out.files, at: Date.now(), partial: true };
+        rec.snapshot = {
+          files: out.files,
+          written: mergeWritten(out.written || []),
+          at: Date.now(),
+          partial: true
+        };
         writeRecord(root, fixId, rec);
       }
       return out;
     }
+    // 2026-12-06（审计 P1）：落地后对真实 manifest 再跑一遍 normalizeManifest。
+    // 协议闸阶段已做语义 diff；这里防“暂存文件被替换/写入后清单仍不可加载”。
+    const manifestErrors = [];
+    for (const f of (out.files || [])) {
+      if (f.scope !== 'code' || !MANIFEST_PATH_RE.test(String(f.path || ''))) continue;
+      const r = resolveTarget(root, appRoot, dataRoot, { scope: 'code', path: f.path });
+      if (!r.ok) { manifestErrors.push(`${f.path}：${r.error}`); continue; }
+      const fallbackId = path.posix.basename(path.posix.dirname(String(f.path).replace(/\\/g, '/')));
+      const err = validateManifestFile(r.abs, fallbackId);
+      if (err) manifestErrors.push(`${f.path}：${err}`);
+    }
+    if (manifestErrors.length) {
+      rec.snapshot = { files: out.files, written: out.written || [], at: Date.now() };
+      const rb = rollback(root, rec.id, appRoot, dataRoot, rec);
+      rec.manifestCheck = { ok: false, errors: manifestErrors, at: Date.now() };
+      rec.status = 'failed';
+      rec.failReason = `commit 后 manifest 校验失败：${manifestErrors.join('；')}`;
+      if (rb.ok) rec.snapshot = { ...rec.snapshot, rolledBackAt: Date.now() };
+      else rec.snapshot = { ...rec.snapshot, partial: true };
+      writeRecord(root, fixId, rec);
+      return {
+        ok: false,
+        error: `commit 后 manifest 校验失败，已${rb.ok ? '回滚' : '尝试回滚但失败'}：${manifestErrors.join('；')}`,
+        manifestErrors,
+        rolledBack: rb.ok
+      };
+    }
+    rec.manifestCheck = { ok: true, at: Date.now() };
     // 落地动到内置模块的话，core 里已同步重算过基线（见 core.js refreshTouchedBuiltins）
     for (const b of (out.baseline || [])) log(`已重算内置基线：${b.dir}（${b.files} 个文件）`);
-    rec.snapshot = { files: out.files, at: Date.now() };
+    rec.snapshot = { files: out.files, written: out.written || [], at: Date.now() };
     rec.status = 'committed';
     rec.committedAt = Date.now();
     rec.decision = { ...(rec.decision || {}), verdict: 'accept', decidedAt: Date.now() };
@@ -819,6 +905,7 @@ export const providers = {
 
   /** 丢弃（理由必填并落盘 —— "不采纳"比"采纳"信息量大得多）。 */
   'fix.discard': ({ fixId, reason = '' } = {}) => {
+    const g = guardEnabled(); if (g) return g;
     const rec = readRecord(root, fixId);
     if (!rec) return { ok: false, error: '工单不存在' };
     if (rec.status === 'committed') return { ok: false, error: '已落地的工单不能丢弃，请用「回滚」' };
@@ -832,11 +919,16 @@ export const providers = {
   },
 
   /** 删一笔审计（是否连删快照要显式指定）。 */
-  'fix.delete': ({ fixId, deleteSnapshot = false } = {}) => deleteRecord(root, fixId, { deleteBackup: !!deleteSnapshot }),
+  'fix.delete': ({ fixId, deleteSnapshot = false } = {}) => {
+    const g = guardEnabled(); if (g) return g;
+    return deleteRecord(root, fixId, { deleteBackup: !!deleteSnapshot });
+  },
 
   /** 批量清理（dryRun 先给预览）。 */
-  'fix.prune': ({ before = 0, status = '', maxRecords = 0, dryRun = true } = {}) =>
-    pruneRecords(root, { before: Number(before) || 0, status: String(status || ''), maxRecords: Number(maxRecords) || 0, dryRun: dryRun !== false }),
+  'fix.prune': ({ before = 0, status = '', maxRecords = 0, dryRun = true } = {}) => {
+    const g = guardEnabled(); if (g) return g;
+    return pruneRecords(root, { before: Number(before) || 0, status: String(status || ''), maxRecords: Number(maxRecords) || 0, dryRun: dryRun !== false });
+  },
 
   /** 导出报告：Markdown（主产物）或 .docx（分发形态）。 */
   'fix.export': ({ fixId, format = 'md' } = {}) => {

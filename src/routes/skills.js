@@ -3,7 +3,7 @@
 // 本文件由 src/routes.js 拆分而来（2026-11-04，R164）。**handler 代码逐字节原样搬运**，
 // 只换了所在文件与函数外壳 —— 拆分的目的只是把 5248 行的单一函数按域切开，
 // 不改任何一条路由的行为。新增路由请按域放进对应文件，不要再往 routes.js 里堆。
-import { skillRuntimeContext } from './_shared.js';
+import { skillRuntimeContext, configPersistStatus } from './_shared.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { getConfig, updateConfig, getConfigWriteBlock, getLastConfigPersist, getConfigVersion, deepMerge as deepMergeConfig, withTrustedPluginGrant } from '../config.js';
@@ -293,10 +293,12 @@ export function skillsRoutes(deps, shared) {
         //   所以这里必须是**目录名**，不能是 row.id。
         const id = path.basename(String(row.dir || base).replace(/\\/g, '/')) || base;
         const ids = Array.isArray(getConfig().trustedPlugins) ? getConfig().trustedPlugins.map(String) : [];
+        let persist = {};
         if (!ids.includes(id)) {
           // 只有走过上面「确实因高危被拦」这条闸的调用，才能拿到一次性授予去改白名单。
           // 直接打 /api/config 写 trustedPlugins 不会带授予，会被 config.js 吞掉（2026-11-16）。
           withTrustedPluginGrant(id, () => updateConfig({ trustedPlugins: [...ids, id] }));
+          persist = configPersistStatus();
           logger.info('routes', `用户主动信任模块：${id}（准入闸要求显式确认；清单 id=${row.id}）`);
         }
 
@@ -313,6 +315,7 @@ export function skillsRoutes(deps, shared) {
         const context = skillRuntimeContext();
         return json(res, 200, {
           ok: true,
+          ...persist,
           trusted: id,
           stillFailing: failRow ? (failRow.error || '仍然失败') : null,
           skills: skillManager.list(context),
@@ -398,9 +401,11 @@ export function skillsRoutes(deps, shared) {
         for (const id of removable) delete next[id];
         // deepMerge 传 {} 删不掉已有键，必须用 __replace__ 整体替换
         updateConfig({ skills: { __replace__: next } });
+        const persist = configPersistStatus();
         emit('status', { configUpdated: true });
         return json(res, 200, {
           ok: true,
+          ...persist,
           removed: removable,
           skipped: ids.filter((id) => installed.has(id)),
           config: sanitizeConfig(getConfig())
@@ -611,6 +616,13 @@ export function skillsRoutes(deps, shared) {
         // 拒绝本次覆盖并返回 409 + 最新配置，让 UI 提示冲突并重拉，而不是用旧快照
         // __replace__ 整体回滚别人的改动。
         // 兼容策略：没带 rev 的请求（老前端 / 直接调接口 / 测试）照旧放行，不破坏既有调用。
+        // 2026-12-13（C1）：先把请求体读完，再做版本比较和提交。旧顺序是"先比 rev、
+        // 再 await bodyOf"；两个请求都用旧 rev 时，A 慢读正文、B 先写入 999，A 读完
+        // 仍按旧 rev 通过并写 111，后写覆盖先写。读完再比较，A 会拿到 409。
+        const patch = await bodyOf(req);
+        // 2026-12-13（A4）：无关设置保存不应重排主动话题的定时器。
+        // updateConfig 是深合并，先克隆一份 proactive 标量快照，改完再比较。
+        const prevProactive = { ...(getConfig().proactive || {}) };
         const sentRev = req.headers?.['x-config-rev'];
         const curRev = getConfigVersion();
         if (sentRev !== undefined && String(sentRev) !== String(curRev)) {
@@ -622,10 +634,6 @@ export function skillsRoutes(deps, shared) {
             config: sanitizeConfig(getConfig())
           });
         }
-        // 2026-11-26 第八轮快审：这里原先直接调 readBody，绕过了 bodyOf 的形状守卫。
-        // JSON body 为 "x" / 42 / [] 时 updateConfig 会把它们当对象展开，
-        // 给 config 写入 "0" 之类的野键并落盘。统一走 bodyOf（null→{}，非对象→400）。
-        const patch = await bodyOf(req);
         const wasTelemetryDisabled = getConfig().telemetry?.enabled === false;
         const next = updateConfig(patch);
         res.setHeader?.('X-Config-Rev', String(getConfigVersion()));
@@ -634,7 +642,14 @@ export function skillsRoutes(deps, shared) {
         if (wasTelemetryDisabled && next.telemetry?.enabled !== false) void onTelemetryEnabled(log);
         store.setMaxPerChat(next.store?.maxMessagesPerChat ?? 0);
         sessions?.setKeepFiles?.(next.store?.keepSessionFiles ?? 0);
-        if (next.proactive?.enabled) orchestrator.startProactiveLoop(); else orchestrator.stopProactiveLoop();
+        // 只有主动话题相关设置变化（或从关到开）才重启循环；普通设置保存保持
+        // 当前到期时间，避免用户每保存一次就把 30 分钟重置成 15 秒。
+        const proactiveChanged = JSON.stringify(prevProactive) !== JSON.stringify(next.proactive || {});
+        if (next.proactive?.enabled) {
+          if (proactiveChanged || !prevProactive.enabled) orchestrator.startProactiveLoop();
+        } else {
+          orchestrator.stopProactiveLoop();
+        }
         initPriceFeed(FIXED_PRICE_FEED_URL);
         emit('status', { configUpdated: true });
         // ⚠️ 必须脱敏：updateConfig 返回的是内存里的活配置对象，含明文 apiKey /
@@ -707,10 +722,21 @@ export function skillsRoutes(deps, shared) {
         const args = body?.args && typeof body.args === 'object' ? body.args : {};
         if (!ALLOWED.has(name)) return json(res, 403, { ok: false, error: '该工具不允许从面板调用' });
         try {
-          const { getTool } = await import('../tool-registry.js');
+          const { getTool, getToolAvailability } = await import('../tool-registry.js');
           const def = getTool(name);
           if (!def || typeof def.execute !== 'function') {
             return json(res, 404, { ok: false, error: '工具不存在或当前不可用' });
+          }
+          // 2026-12-11 修（DB-2）：此前只查"注册 + 有 execute"就直接执行，绕过了
+          // getToolAvailability —— 用户在设置里禁用 sticker 技能后，面板通道仍能
+          // 调用它的工具（UI 显示已关、实际仍可执行）。与 plugin-loader.callTool
+          // 的 H2 修口径对齐：执行前一律校验可用性，不可用返回 403。
+          // toolsCfg 取自当前配置；skills 用全局单例（缺省行为，确保技能开关不会被绕过）。
+          let toolsCfg = {};
+          try { toolsCfg = getConfig()?.tools || {}; } catch { /* 配置未就绪时按缺省，仍走技能/能力检查 */ }
+          const av = getToolAvailability(name, { toolsCfg });
+          if (!av.enabled) {
+            return json(res, 403, { ok: false, error: `工具当前不可用：${av.reason || av.code || '已禁用'}` });
           }
           const r = await def.execute({}, args);
           if (r && r.isError) return json(res, 200, { ok: false, error: String(r.content || '执行失败') });

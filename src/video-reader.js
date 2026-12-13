@@ -143,11 +143,14 @@ let _ffprobePath = null;
 let _ffmpegPath = null;
 let _ffChecked = false;
 let _ffCheckedAt = 0;
+let _ffProbePromise = null;
 const FF_RETRY_MS = 60000;
 export async function ensureFf() {
   // 任一找到就长期缓存；都没找到（用户可能随后安装）60 秒后重探，免重启
   if (_ffChecked && (_ffprobePath || _ffmpegPath)) return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
+  if (_ffProbePromise) return _ffProbePromise;
   if (_ffChecked && withinWindow(_ffCheckedAt, FF_RETRY_MS)) return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
+  _ffProbePromise = (async () => {
   _ffChecked = true;
   _ffCheckedAt = Date.now();
   // 随包优先，再退回 PATH（多数用户机器 PATH 里没有 ffmpeg）
@@ -164,6 +167,8 @@ export async function ensureFf() {
     }
   }
   return { ffprobe: _ffprobePath, ffmpeg: _ffmpegPath };
+  })();
+  try { return await _ffProbePromise; } finally { _ffProbePromise = null; }
 }
 
 export class VideoReader {
@@ -372,7 +377,18 @@ export class VideoReader {
       for (const action of ['get_video', 'get_file', 'get_image']) {
         try {
           const ret = await this.onebot.call(action, { file: String(media.file) });
-          const p = ret?.file && fs.existsSync(String(ret.file)) ? String(ret.file) : '';
+          // 2026-12-06（P2）：ret.file 也可能来自消息段可控的 file 参数（NapCat 的
+          // get_file/get_image 是本地路径 API）。不能只 existsSync 就采用，必须与
+          // 路径 0 同一套缓存归属/realpath/命名白名单；否则 media.path 的闸被绕过。
+          // 视频优先；get_image 返回的图片缓存也放行，后续抽帧/转码会按实际内容处理。
+          let p = '';
+          if (ret?.file) {
+            const raw = String(ret.file);
+            for (const kind of ['video', 'image']) {
+              const gate = resolveCachedMediaPath(raw, { kind });
+              if (gate.ok) { p = gate.path; break; }
+            }
+          }
           if (p) return p;
           if (ret?.url) {
             const dl = await this.#download(String(ret.url));

@@ -33,6 +33,73 @@ const MAX_ZIP_BYTES = 8 * 1024 * 1024;
 
 const log = (fn, ...args) => logger[fn]('market', ...args);
 
+/**
+ * 流式读取响应体，超过 maxBytes 立刻 cancel 并抛错。
+ * 不能只信 content-length：chunked / 说谎的 content-length 都能绕过预检。
+ * 返回文本；供 marketFetch / web-search / price-feed 统一使用。
+ */
+export async function readTextCapped(res, { maxBytes = 2 * 1024 * 1024, what = '响应' } = {}) {
+  const limit = Math.max(1, Number(maxBytes) || 2 * 1024 * 1024);
+  const tooLarge = () => {
+    const e = new Error(`${what}超过体积上限（${Math.round(limit / 1024)}KB），已中止`);
+    e.tooLarge = true;
+    return e;
+  };
+  const reader = res?.body?.getReader?.();
+  if (!reader) {
+    // 非流式/无 body reader 的兜底：读完后仍按实际字节数校验。
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > limit) throw tooLarge();
+    return text;
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    total += chunk.length;
+    if (total > limit) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw tooLarge();
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  if (!chunks.length) return '';
+  return Buffer.concat(chunks, total).toString('utf8');
+}
+
+/** readTextCapped 的 JSON 版本；解析失败由调用方决定如何报错。 */
+export async function readJsonCapped(res, opts = {}) {
+  const text = await readTextCapped(res, opts);
+  return text ? JSON.parse(text) : {};
+}
+
+/** 流式读取二进制（下载安装包用），超限立即 cancel。 */
+export async function readBytesCapped(res, { maxBytes = 8 * 1024 * 1024, what = '下载内容' } = {}) {
+  const limit = Math.max(1, Number(maxBytes) || 8 * 1024 * 1024);
+  const reader = res?.body?.getReader?.();
+  if (!reader) {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > limit) throw new Error(`${what}超过体积上限（${Math.round(limit / 1024)}KB），已中止`);
+    return buf;
+  }
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+    total += chunk.length;
+    if (total > limit) {
+      try { await reader.cancel(); } catch { /* ignore */ }
+      throw new Error(`${what}超过体积上限（${Math.round(limit / 1024)}KB），已中止`);
+    }
+    chunks.push(Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks, total);
+}
+
 /** 读本地凭据列表：[{ username, token, savedAt }]。 */
 export function listAccounts() {
   try {
@@ -83,7 +150,10 @@ export async function removeAccount(username, { revoke = true } = {}) {
  * @param {string} pathname 以 / 开头，拼在 MARKET_API_BASE 后
  * @param {object} options { method, token, json, body(headers 自动), timeoutMs }
  */
-export async function marketFetch(pathname, { method = 'GET', token = '', json = null, body = null, headers = {}, timeoutMs = FETCH_TIMEOUT_MS } = {}) {
+export async function marketFetch(pathname, {
+  method = 'GET', token = '', json = null, body = null, headers = {},
+  timeoutMs = FETCH_TIMEOUT_MS, maxBytes = 2 * 1024 * 1024
+} = {}) {
   // 只重试"无副作用"的请求：GET/HEAD 且不带 body。
   // 登录 / 发布 / 装包这类 POST 一旦发出就不能重发（可能重复提交、重复扣配额），
   // 宁可直接报错让用户自己决定。
@@ -111,7 +181,23 @@ export async function marketFetch(pathname, { method = 'GET', token = '', json =
       // 而 res.ok 仍是 true，于是向上返回"空列表"。实测 /skills 在 60s 处
       // 正好命中这个路径：市场页显示「共 0 个」，用户以为市场是空的，
       // 实际是响应根本没传完。这里改成：读完 + 解析，失败就按失败报。
-      const raw = await res.text();
+      //
+      // 2026-12-06（P2）：读取必须带字节上限。错误响应给 256KB 展示预算，
+      // 成功响应由调用方 maxBytes 控制（列表 2MB / personas 6MB）。
+      let raw;
+      try {
+        raw = await readTextCapped(res, {
+          maxBytes: res.ok ? maxBytes : Math.min(maxBytes, 256 * 1024),
+          what: '市场响应'
+        });
+      } catch (readError) {
+        if (!res.ok) {
+          const e = new Error(`市场服务 HTTP ${res.status}`);
+          e.status = res.status;
+          throw e;
+        }
+        throw readError;
+      }
       // 2026-11-26 积压修复（P2）：原来先 JSON.parse 再判 res.ok —— 5xx 返回
       // 非 JSON 体（网关 502 HTML 错误页很常见）时，解析失败先抛出一个**不带
       // status** 的错误，下面的重试判据 `e.status >= 500` 就永远为假，重试失效。
@@ -196,6 +282,10 @@ export async function publishModule({ kind, id, displayName, description, token,
   if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) {
     throw new Error(`目录不存在：${dir}`);
   }
+  // 只发布带清单的模块目录：防止把任意本地目录（本地导入的 staging）直接当模块上传。
+  if (!fs.existsSync(path.join(dir, 'plugin.json')) && !fs.existsSync(path.join(dir, 'skill.json'))) {
+    throw new Error('只能发布包含 plugin.json / skill.json 的模块目录');
+  }
   const zipBuffer = await zipDirectory(dir);
   // FormData（Node 18+ 原生）：zip 用 Blob 传，文件名服务端不敏感
   const form = new FormData();
@@ -215,8 +305,9 @@ export async function publishModule({ kind, id, displayName, description, token,
   //   服务端 200 但 body 为空/HTML/半截 JSON（WAF、网关拦截、连接被截断）时 data={}，
   //   被判成功、路由回 {ok:true}，界面显示"✅ 上传完成，待审核"，实际什么都没传上去。
   //   服务端回 {ok:false,error} 的也一样被丢。必须确认拿到了可解析对象且非 ok:false。
-  const data = await res.json().catch(() => null);
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+  // 2026-12-06：响应也走流式限读（发布响应不需要大 body）。
+  const data = await readJsonCapped(res, { maxBytes: 2 * 1024 * 1024, what: '发布响应' }).catch(() => null);
+  if (!data || typeof data !== 'object' || Array.isArray(data) || Object.keys(data).length === 0) {
     throw new Error(`发布失败：服务器返回了无法解析的内容（HTTP ${res.status}，可能被网关/代理拦截）`);
   }
   if (!res.ok) throw new Error(data?.error || `发布失败：HTTP ${res.status}`);
@@ -237,6 +328,9 @@ async function zipDirectory(dir) {
     if (depth > MAX_DEPTH) throw new Error(`目录嵌套过深（>${MAX_DEPTH} 层）：${rel}`);
     for (const name of fs.readdirSync(d)) {
       if (++visited > MAX_VISIT) throw new Error(`目录文件数过多（>${MAX_VISIT}），拒绝打包`);
+      // 安装来源标记属于本机安装态，不能随发布包上传；大小写不敏感，
+      // 与 zip-install / module-import 的剥离口径保持一致。
+      if (name.toLowerCase() === '.forge-origin.json') continue;
       const fp = path.join(d, name);
       const st = fs.statSync(fp);
       if (st.isDirectory()) walk(fp, rel ? `${rel}/${name}` : name, depth + 1);
@@ -274,7 +368,7 @@ async function zipDirectory(dir) {
     const lfh = Buffer.alloc(30);
     lfh.writeUInt32LE(0x04034b50, 0);
     lfh.writeUInt16LE(20, 4);            // version needed
-    lfh.writeUInt16LE(0, 6);             // flags
+    lfh.writeUInt16LE(0x0800, 6);        // flags：UTF-8 文件名（EFS）
     lfh.writeUInt16LE(method, 8);
     lfh.writeUInt16LE(0, 10);            // time
     lfh.writeUInt16LE(0x21, 12);         // date（固定合法值即可）
@@ -294,7 +388,7 @@ async function zipDirectory(dir) {
     cdh.writeUInt32LE(0x02014b50, 0);
     cdh.writeUInt16LE(20, 4);            // version made by
     cdh.writeUInt16LE(20, 6);            // version needed
-    cdh.writeUInt16LE(0, 8);
+    cdh.writeUInt16LE(0x0800, 8);        // flags：UTF-8 文件名（EFS）
     cdh.writeUInt16LE(c.method, 10);
     cdh.writeUInt16LE(0, 12);
     cdh.writeUInt16LE(0x21, 14);
@@ -374,15 +468,17 @@ export async function downloadModuleZip({ code, verified = null } = {}) {
     signal: AbortSignal.timeout(120000)
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
+    let text = '';
+    try {
+      text = await readTextCapped(res, { maxBytes: 128 * 1024, what: '下载错误响应' });
+    } catch { /* 错误响应过大/读失败：只保留状态码 */ }
     throw new Error(`下载失败：HTTP ${res.status} ${text.slice(0, 120)}`);
   }
-  // r92：先按 content-length 预拦再整体读入。原实现 Buffer.from(arrayBuffer())
-  // 之后才查 8MB 上限 —— 恶意/损坏服务端推超大 body 时内存已经爆了。
-  // （content-length 可能缺失/说谎，下面的长度复查保留。）
+  // r92：content-length 只做快速预拦；真正防线是 readBytesCapped 的流式累计。
+  // chunked / 短报头 / 说谎的 content-length 都不会先被完整读进内存。
   const declared = Number(res.headers.get('content-length') || 0);
   if (declared > MAX_ZIP_BYTES) throw new Error('安装包超过 8MB 上限');
-  const zipBuffer = Buffer.from(await res.arrayBuffer());
+  const zipBuffer = await readBytesCapped(res, { maxBytes: MAX_ZIP_BYTES, what: '安装包' });
   if (zipBuffer.length > MAX_ZIP_BYTES) throw new Error('安装包超过 8MB 上限');
   // 结构校验放在下载之后、落地之前：这条路径同样要过（forge 侧还会再过一遍，
   // 两边口径一致 —— 不信任任何传输环节）。
@@ -581,7 +677,8 @@ const PERSONA_CATEGORY_LABEL = {
 
 /** 人设列表（不含 prompt 正文）。 */
 export async function listPersonaItems() {
-  const data = await marketFetch('/personas');
+  // 官网 /personas 整包实测 3.7MB，列表接口单独放宽到 6MB。
+  const data = await marketFetch('/personas', { maxBytes: 6 * 1024 * 1024 });
   const raw = Array.isArray(data?.items) ? data.items : [];
   const items = raw.map((it) => {
     const prompt = typeof it?.prompt === 'string' ? it.prompt : '';
@@ -642,7 +739,7 @@ export async function fetchPersonaPrompt(id) {
   } catch { /* 端点不存在 / 网络失败 → 走下面的兜底 */ }
 
   // 兜底：拉整包自己找（此时不得不取全量，只在主路径失效时才会走到）
-  const raw = await marketFetch('/personas');
+  const raw = await marketFetch('/personas', { maxBytes: 6 * 1024 * 1024 });
   const one = (Array.isArray(raw?.items) ? raw.items : []).find((x) => String(x?.id) === pid);
   if (!one) throw new Error('找不到这个人设');
   const prompt = String(one?.prompt || '');
@@ -657,4 +754,9 @@ export async function fetchPersonaPrompt(id) {
     updatedAt: one?.updatedAt || '',
     prompt
   };
+}
+
+/** 仅测试用：直接调用发布打包器，检查 UTF-8 标志与内部文件过滤。 */
+export function __testZipDirectory(dir) {
+  return zipDirectory(dir);
 }

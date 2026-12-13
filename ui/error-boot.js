@@ -68,6 +68,12 @@
     var el = document.createElement('div');
     el.id = 'qa-error-boot-bar';
     el.setAttribute('role', 'alert');
+    // 2026-12-06：错误条自己的三个按钮（详情 / 复制 / 关闭）也要有按下反馈。
+    // 它们是用内联样式手搓的，挂不进 09-click-feedback.css；这里带一小段
+    // 自包含 style（index.html 的 CSP 允许 style-src 'unsafe-inline'）。
+    var pressStyle = document.createElement('style');
+    pressStyle.textContent = '#qa-error-boot-bar button { transition: opacity .1s ease; } #qa-error-boot-bar button:active { opacity: .55; }';
+    el.appendChild(pressStyle);
     el.style.cssText = [
       'position:fixed', 'right:14px', 'bottom:14px', 'z-index:2147483647',
       'max-width:min(460px,calc(100vw - 28px))', 'box-sizing:border-box',
@@ -196,6 +202,13 @@
     try {
       var t = ev && ev.target;
       if (t && t !== window && t.tagName && (t.src || t.href)) {
+        // 2026-12-10（B-06）：头像/表情等 <img> 加载失败很常见（QQ CDN 超时、
+        // 对方换头像），UI 已有首字/默认图兜底。不要把它当“界面错误”弹红色提示条，
+        // 否则一次网络抖动就会让用户以为程序坏了。只留 console.debug 供排查。
+        if (String(t.tagName).toUpperCase() === 'IMG') {
+          try { console.debug('[界面错误·图片加载失败已静音]', t.src || t.href); } catch (e) { /* ignore */ }
+          return;
+        }
         record('资源加载失败', '<' + String(t.tagName).toLowerCase() + '> ' + (t.src || t.href), '');
         return;
       }

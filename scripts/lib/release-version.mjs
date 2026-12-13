@@ -7,27 +7,69 @@
 // manifest.base 变成客户端对不上的版本串 → 全员回退全量包，补丁通道静默失效。
 // 把判据收敛到这一份，两边都 import，不再有分叉。
 
-// ── 版本号解析：必须与客户端 src/app.js 的 compareSemver 完全同构 ───────────
-// 坑（2026-11-14 实测）：本项目版本号是**四段式**（0.4.9.4），而线上 version.json
-// 历史上只有三段（0.4.0）。客户端为此把段数改成取 max(len) 逐段比较 —— 若
-// 写死三段，第一件事就是把 v0.4.9.4 判成"非规范 tag"直接拒绝发布。
-// 所以照搬同一套语义：按 . 切段、逐段 parseInt（非数字按 0）、段数取两侧最大值。
-// 校验口径一旦与客户端分裂，"本地全绿、用户收不到"就会重新出现。
+// ── 版本号解析：与客户端 src/app.js 的 compareSemver 同构（2026-12-11 A-5）──
+// 四段式（0.4.9.4）与三段式（0.4.0）并存，段数取 max(len) 逐段比；
+// 预发布版低于正式版、两侧都有预发布时按点分标识逐段比（数字 < 非数字的 SemVer 口径
+// 按客户端实现走 localeCompare）。校验口径一旦与客户端分裂，
+// “本地全绿、客户端把更旧的预发布版判成更新”就会重新出现。
+// 基线 tag 继续排除 `-hotfix` 这类维护标记；`-beta.1` 等正式预发布版可用。
+const VERSION_RE = /^v?(\d+(?:\.\d+)+)(?:-([0-9A-Za-z-.]+))?(?:\+([0-9A-Za-z-.]+))?$/;
+
 export function isValidVersion(value) {
-  const s = String(value || '').trim();
-  return /^v?\d+(?:\.\d+)+$/.test(s);      // 至少两段，且每段都是纯数字
+  const m = VERSION_RE.exec(String(value || '').trim());
+  if (!m) return false;
+  // 预发布标识按 SemVer 原样接受；仅保留「裸 hotfix 维护 tag 不当基线」的历史口径。
+  return !m[2] || !/^hotfix(?:[.-]|$)/i.test(m[2]);
 }
 
+/** 与客户端 compareSemver 的 parse 同构；预发布信息挂在数组属性上，保持旧 API 形状。 */
+function parseVersion(value) {
+  const s = String(value ?? '').trim().replace(/^v/i, '');
+  const [coreWithPre, build] = s.split('+');
+  const dash = coreWithPre.indexOf('-');
+  const core = dash < 0 ? coreWithPre : coreWithPre.slice(0, dash);
+  const pre = dash < 0 ? '' : coreWithPre.slice(dash + 1);
+  const nums = String(core || '').split('.').map((x) => parseInt(x, 10) || 0);
+  const preParts = pre === ''
+    ? null
+    : pre.split('.').map((x) => (/^\d+$/.test(x) ? { n: Number(x), s: x } : { n: null, s: x }));
+  return { nums, preParts, build };
+}
+
+/** 返回数字段数组（兼容旧调用方）；附带 preParts/build 供 cmpSemver 做 SemVer 比较。 */
 export function splitVersion(value) {
-  return String(value || '').trim().replace(/^v/i, '').split('.')
-    .map((x) => parseInt(x, 10) || 0);
+  const { nums, preParts, build } = parseVersion(value);
+  return Object.assign(nums, { preParts, build });
 }
 
 export function cmpSemver(a, b) {
-  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
-    const x = a[i] || 0;
-    const y = b[i] || 0;
-    if (x !== y) return x - y;
+  const numsA = Array.isArray(a) ? a : (a?.nums || []);
+  const numsB = Array.isArray(b) ? b : (b?.nums || []);
+  const preA = a?.preParts ?? null;
+  const preB = b?.preParts ?? null;
+  const len = Math.max(numsA.length, numsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const x = numsA[i] || 0, y = numsB[i] || 0;
+    if (x > y) return 1;
+    if (x < y) return -1;
+  }
+  if (!preA && !preB) return 0;
+  if (!preA) return 1;
+  if (!preB) return -1;
+  const plen = Math.max(preA.length, preB.length);
+  for (let i = 0; i < plen; i += 1) {
+    const x = preA[i], y = preB[i];
+    // 预发布段更短的那个更低：1.0.0-beta < 1.0.0-beta.2（与客户端同口径）。
+    if (!x) return -1;
+    if (!y) return 1;
+    if (x.n !== null && y.n !== null) {
+      if (x.n > y.n) return 1;
+      if (x.n < y.n) return -1;
+    } else {
+      const c = String(x.s).localeCompare(String(y.s));
+      if (c > 0) return 1;
+      if (c < 0) return -1;
+    }
   }
   return 0;
 }

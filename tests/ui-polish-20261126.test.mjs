@@ -245,12 +245,12 @@ test('存档页：工具栏吸顶、可一键回到最新', () => {
   assert.ok(src.includes("$('#chat-jump-latest')?.addEventListener"), '回到最新按钮没有接线');
 });
 
-test('左栏搜索：Ctrl+K 提示、Esc 清空、Enter 打开第一个结果、始终显示计数', () => {
+test('左栏搜索：Ctrl+K 提示、Esc 清空、Enter 打开第一个结果、不再显示会变长的计数', () => {
   const src = read('ui/app/15-chat-chrome.js');
   assert.ok(src.includes('搜索群 / 好友（Ctrl+K）'), '搜索框应提示 Ctrl+K');
   assert.ok(src.includes("e.key === 'Escape'") && src.includes("e.target.id !== 'cc-q'"), '搜索框 Esc 应清空');
   assert.ok(src.includes("W_LIST.querySelector('#cc-rows-g .bp-row, #cc-rows-p .bp-row')"), 'Enter 应打开第一个结果');
-  assert.ok(src.includes("'共 ' + gs.length + ' 个聊天'"), '未筛选时也要显示总数');
+  assert.equal(src.includes('cc-filter-count'), false, '筛选计数已移除：它会让会话 / 存档 / 记忆的筛选栏高度变化，列表上下跳');
 });
 
 test('文案：运行次数不再叫“会话”；卡片 token 用“总”与详情一致；缓存有解释', () => {
@@ -335,7 +335,8 @@ test('消息键盘操作：↑/↓ 换行、c 复制、Enter 菜单、Delete 删
 
 test('更新报告：默认只展开最新版，旧版本收进折叠区', () => {
   const chrome = read('ui/app/14-chrome.js');
-  assert.ok(chrome.includes("'<details class=\"sr-history\"><summary>历史版本（'"), '旧版本应折叠');
+  // 2026-12-12：历史版本改懒渲染（details 带 data-lazy-history，展开时才注入节点）
+  assert.ok(chrome.includes("'<details class=\"sr-history\" data-lazy-history=\"1\"><summary>历史版本（'"), '旧版本应折叠（懒渲染）');
   assert.ok(chrome.includes('latestHtml'), '最新版单独保留');
   const css = read('ui/06-stage.css');
   assert.ok(css.includes('.sr-history > summary'), '缺少历史版本折叠样式');

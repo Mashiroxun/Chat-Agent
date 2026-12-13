@@ -13,7 +13,7 @@ import {
   loadStickerStore, saveStickerStore, mergeStickerLibrary, isStickerFetchComplete,
   findSticker, findStickerExact, formatStickerList, applyStickerNote, markStickerUsed,
   loadHiddenSet, saveHiddenSet, visibleEntries, isHidden, mergeDiskStickerStore,
-  describeStickerPayload
+  describeStickerPayload, migrateHiddenSet, MAX_NOTE_LEN, MAX_USAGE_LEN, MAX_TAG_LEN
 } from './stickers.js';
 
 /**
@@ -51,6 +51,11 @@ const APP_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 // ⚠️ Windows 上是 runtime/ffmpeg.exe（带扩展名），spawn 一个无扩展名的路径会 ENOENT ——
 //    2026-10-28 踩过：hydrate 静默返回 0，一张素材都没生成。
 const FFMPEG_BIN = path.join(APP_ROOT, 'runtime', process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg');
+// 协议端返回的本地文件只允许来自这些受控媒体根（realpath 后再做归属校验）。
+// runtime/qq-portable-data 是便携 QQ 的媒体缓存；用户自定义腾讯文件目录时通过
+// 插件设置 protocolMediaRoots 追加，默认空 = 不接受外部目录。
+const PORTABLE_MEDIA_ROOT = path.join(APP_ROOT, 'runtime', 'qq-portable-data');
+const PERSIST_RETRY_MS = 5 * 60 * 1000;
 
 /** 统一命名：id → 文件名安全片段（与 materializeThumbs 原逻辑保持一致）。 */
 function safeStickerId(id) {
@@ -167,7 +172,13 @@ export class StickerManager {
     // entries 始终是**完整库**（含已隐藏条目）。隐藏只是把 id 记进 this.hidden，
     // 由 visible() 在消费点摘出去 —— 详见 lib/stickers.js 的隐藏名单注释。
     this.entries = loadStickerStore();
-    this.hidden = loadHiddenSet();
+    // 历史版本可能把 resId 写进隐藏名单；启动时迁移成稳定 id，避免 id/resId
+    // 交叉误伤（详见 migrateHiddenSet / isHidden 注释）。
+    const migrated = migrateHiddenSet(this.entries, loadHiddenSet());
+    this.hidden = migrated.hidden;
+    if (migrated.changed) {
+      try { saveHiddenSet(this.hidden); } catch { /* 迁移写盘失败不阻塞启动，下次再试 */ }
+    }
     this.syncedAt = 0;
     this.syncing = null;
     this.collectTimes = [];
@@ -568,9 +579,18 @@ export class StickerManager {
         // 2026-11-23 修（P2）：剪枝开关此前从未接线（allowPrune 永远是 false），
         // 用户在 QQ 侧取消收藏后本地库只增不减 → 继续列出/发送已失效的死链。
         // 现在由设置项显式开启（默认关：宁可留残留，也不冒整库误删的风险）。
-        const complete = isStickerFetchComplete(fetched.length, count, { allowPrune: this.pruneRemovedOnSync });
+        // 2026-12-06（P2）：完整性还要求每一项都能解析出 id；坏响应绝不剪枝。
+        const validFetched = fetched.filter((item) =>
+          item && typeof item === 'object'
+          // 必须与 mergeStickerLibrary 同口径用 ||：协议端可能把 emoji_id 给成空串、
+          // 真正的 id 在 resId/id 里；用 ?? 会把这种正常条目当坏项丢掉。
+          && String(item.emoji_id || item.resId || item.id || '').trim());
+        const complete = isStickerFetchComplete(fetched.length, count, {
+          allowPrune: this.pruneRemovedOnSync,
+          validCount: validFetched.length
+        });
         const before = this.entries.length;
-        const merged = mergeStickerLibrary(this.entries, fetched, { prune: complete });
+        const merged = mergeStickerLibrary(this.entries, validFetched, { prune: complete });
         // 本轮被剪枝的 id：mergeDiskStickerStore 从旧的磁盘全量库回加时要跳过它们，
         // 否则刚剪掉的表情会在同一次同步内复活，剪枝功能完全失效。
         const prunedIds = complete
@@ -655,11 +675,15 @@ export class StickerManager {
     if (!sticker?.id || !sticker?.url) return sticker;
     const url = String(sticker.url);
     if (url.toLowerCase().startsWith('file:///')) return sticker;
-    if (sticker._persistTried) return sticker;
+    // 失败不永久封死：只在一个短窗口内避免对同一张图疯狂重试；窗口过后允许再转存。
+    if (sticker._persistTried && withinWindow(Number(sticker._persistTriedAt) || 0, PERSIST_RETRY_MS)) return sticker;
     sticker._persistTried = true;
+    sticker._persistTriedAt = Date.now();
+    let persisted = false;
     try {
       const local = await this.#persistImage(`st_${sticker.id}`, { url });
       if (local) {
+        persisted = true;
         sticker.url = local;
         sticker.localFile = local;
         // E1：这条写盘同样要先并入磁盘外部改动（同 sync() 口径）
@@ -673,12 +697,19 @@ export class StickerManager {
         if (freshUrl && !freshUrl.toLowerCase().startsWith('file:///') && freshUrl !== url) {
           const local = await this.#persistImage(`st_${sticker.id}`, { url: freshUrl });
           if (local) {
+            persisted = true;
             sticker.url = local;
             sticker.localFile = local;
             try { saveStickerStore(mergeDiskStickerStore(this.entries).entries); } catch { /* 落盘失败不致命：下次同步会重写 */ }
           }
         }
       } catch { /* 重同步也失败：就用手上这份原始 URL，不影响发表情 */ }
+    }
+    if (!persisted) {
+      // 下次发送立即重试（不要再等 5 分钟）；成功时保留标记也无所谓，
+      // 因为 sticker.url 已经变成 file:///，开头就会提前返回。
+      delete sticker._persistTried;
+      delete sticker._persistTriedAt;
     }
     return sticker;
   }
@@ -743,10 +774,10 @@ export class StickerManager {
     // 标签归一化：模型可能给数组、也可能给"无语,翻白眼"这种串 —— 两种都收。
     // 上限 20 个（与 applyStickerNote 同口径），空串丢掉。
     const normTags = (Array.isArray(tags) ? tags : String(tags ?? '').split(/[,，、;；\s]+/))
-      .map((t) => String(t ?? '').trim())
+      .map((t) => String(t ?? '').trim().slice(0, MAX_TAG_LEN))
       .filter(Boolean)
       .slice(0, 20);
-    const normUsage = String(usage ?? '').trim().slice(0, 60);
+    const normUsage = String(usage ?? '').trim().slice(0, MAX_USAGE_LEN);
     this.collectTimes = this.collectTimes.filter((t) => withinWindow(t, 3600000, now));
     if (this.collectTimes.length >= Math.max(1, Number(this.config?.maxCollectPerHour) || 10)) {
       throw new Error('收藏太频繁了，一小时后再试');
@@ -760,6 +791,25 @@ export class StickerManager {
       // 不这么做的话：note() 会因为我们刚加的隐藏拦截返回 null，
       // 表现为"说了一句收藏，机器人回你『找不到』"，很莫名。
       if (isHidden(existing, this.hidden)) this.unhide(id);
+      // 2026-12-06：以前图片转存失败时仍会落一条 url 为空的坏条目，重新收藏
+      // 只走 note() 永远修不好。这里对空 url 的旧条目再试一次转存；成功就补上
+      // 本地文件/远端地址，失败且没有可用的 http(s) 兜底时明确报错，不再假装成功。
+      if (!String(existing.url || '').trim()) {
+        let repaired = '';
+        try {
+          repaired = await this.#persistImage(id, { url, file });
+        } catch (error) {
+          this.api.warn(`旧表情重新转存失败：${error?.message ?? error}`);
+        }
+        if (!repaired && !/^https?:\/\//i.test(url)) {
+          throw new Error('这个表情之前没有转存成功，这次也没能从消息里取到可用图片；请重新发一次那张图再收藏');
+        }
+        existing.url = repaired || url;
+        existing.localFile = repaired || '';
+        existing.sourceUrl = url || existing.sourceUrl || '';
+        existing.updatedAt = new Date().toISOString();
+        this.#saveMerged();
+      }
       return this.note(id, { note: String(note || ''), tags: normTags, usage: normUsage });
     }
 
@@ -768,6 +818,12 @@ export class StickerManager {
       localFile = await this.#persistImage(id, { url, file });
     } catch (error) {
       this.api.warn(`收藏图片转存失败，退回存 url（可能 1 小时后失效）: ${error?.message ?? error}`);
+      // 2026-12-06：只有 http(s) 地址才值得作为兜底落盘。没有 URL 或只是
+      // file:/// 时保存下来也发不出去，会变成"收藏成功但列表里是坏图"。
+      // 这种情况直接失败，让模型/用户重试，而不是制造一条永远修不好的坏条目。
+      if (!/^https?:\/\//i.test(url)) {
+        throw new Error('收藏图片转存失败，且这条消息没有可用的网络地址；请重试或换一张图');
+      }
     }
 
     const entry = {
@@ -778,7 +834,7 @@ export class StickerManager {
       localFile: localFile || '',
       md5: '',
       desc: String(note || '').slice(0, 20),
-      localNote: String(note || ''),
+      localNote: String(note || '').trim().slice(0, MAX_NOTE_LEN),
       tags: normTags,
       usage: normUsage,
       source: 'ai',
@@ -795,18 +851,30 @@ export class StickerManager {
   }
 
   /**
-   * 协议端返回的本地路径白名单（2026-11-19 修，第五轮 P3）。
-   * 本机同权限的协议端"本来就能读这些文件"，这条闸不增加任何能力；它拦的是
-   * **远程 WS 中继**（协议端部署在另一台机器 / 第三方托管）让本机读任意文件、
-   * 再作为表情发进群的外泄链。反方向（回读本插件自己的图片）早有
-   * localStickerPath 的 root 白名单，入方向补上同一道闸：
+   * 协议端返回的本地路径白名单（2026-12-06 收紧）。
+   *
+   * 它拦的是**远程 WS 中继**（协议端部署在另一台机器 / 第三方托管）让本机读
+   * 任意文件、再作为表情发进群的外泄链。旧实现只拒绝 DATA_DIR 与敏感文件名，
+   * 用户目录里的私人图片（合法 JPEG/PNG）仍会被 `detectImageType` 放行并复制，
+   * 魔数校验挡不住"合法的私人照片"。
+   *
+   * 现在的口径：
    *   · 必须是存在且常规文件的绝对路径（realpath 消符号链接）；
    *   · DATA_DIR（config.json / plugin-data 里的凭据）内一律拒绝；
-   *   · APP_ROOT 内只放行 runtime/（便携 QQ 的媒体缓存所在），src / ui /
-   *     skills / plugins / node_modules / package.json 等程序文件一律拒绝；
-   *   · 两个根之外的路径放行 —— QQ 的媒体缓存（便携副本与系统 QQ 的
-   *     Tencent Files）都在这两个根之外，正常路径不受影响。
+   *   · 只允许受控媒体根：便携 QQ 的 runtime/qq-portable-data，以及用户在
+   *     插件设置 protocolMediaRoots 里显式追加的协议媒体缓存目录；
+   *   · 根内的允许路径再做一次 realpath 归属 + 敏感文件形态兜底。
+   * 远程中继返回根外路径会被拒绝，自然回落到 ret.url 的 safe-fetch 下载路径。
    */
+  #protocolMediaRoots() {
+    const configured = String(this.api?.config?.()?.protocolMediaRoots || '')
+      .split(/[,，;；\n]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .filter((s) => path.isAbsolute(s));
+    return [PORTABLE_MEDIA_ROOT, ...configured];
+  }
+
   #isAllowedProtocolFile(p) {
     const s = String(p ?? '');
     if (!s || !path.isAbsolute(s)) return false;
@@ -816,25 +884,18 @@ export class StickerManager {
       real = fs.realpathSync(s);
     } catch { return false; }
     const inside = (root) => {
-      const rel = path.relative(root, real);
-      return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+      let realRoot = '';
+      try { realRoot = fs.realpathSync(root); } catch { return false; }
+      if (real === realRoot) return false;   // 根目录本身不是文件
+      const rel = path.relative(realRoot, real);
+      return !rel.startsWith('..') && !path.isAbsolute(rel);
     };
     if (inside(DATA_DIR)) return false;
-    const relApp = path.relative(APP_ROOT, real);
-    if (relApp === '' || (!relApp.startsWith('..') && !path.isAbsolute(relApp))) {
-      return /^runtime[/\\]/.test(relApp);
-    }
-    // 2026-11-19 修（第十三轮 P2）：原 `return true` 对两个根之外的任意绝对路径
-    //   一律放行，而用户目录（桌面/下载/.ssh/浏览器配置）恰在两外之外，等于把
-    //   "远程中继让本机读任意文件再当表情外泄"整条链敞开。改为拒绝已知高敏感
-    //   文件形态（私钥/凭据/配置/Shell 历史/数据库）；合法 QQ 媒体缓存路径
-    //   （Tencent Files 等）不含这些形态，正常收藏不受影响。
-    //   注意：这是纵深防御，**真正的根治是下方的 detectImageType 魔数校验**——
-    //   即便路径漏过，非图片字节也无法伪装成表情落盘。
+    if (!this.#protocolMediaRoots().some((root) => inside(root))) return false;
+    // 纵深防御：即使某个受控根里混进了凭据/数据库，也不当表情读。
     const lower = real.toLowerCase().replace(/\\/g, '/');
     const SENSITIVE = /(?:\.ssh[/\\]|\.aws[/\\]|\.gnupg[/\\]|\.kube[/\\]|\.npmrc$|\.gitcredentials$|\.env$|(?:^|\/)id_rsa(?:\.|$)|(?:^|\/)id_ed25519(?:\.|$)|(?:^|\/)\.bash_history$|(?:^|\/)\.zsh_history$|(?:^|\/)login\.keychain$|(?:^|\/)credentials$|(?:^|\/)config\.json$|(?:^|\/)settings\.json$|\.sqlite$|\.db$|\.pem$|\.key$|\.pfx$|\.p12$)/i;
-    if (SENSITIVE.test(lower)) return false;
-    return true;
+    return !SENSITIVE.test(lower);
   }
 
   async #persistImage(id, { url, file }) {

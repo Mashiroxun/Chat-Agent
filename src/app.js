@@ -7,8 +7,8 @@ import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { getConfig, updateConfig, getConsoleToken, rotateConsoleToken, getConfigWriteBlock, getLastConfigPersist, ROOT, DATA_DIR, isChatAllowed, setConfigProvider, asIdArray } from './config.js';
-import { withinWindow } from './elapsed.js';
+import { getConfig, updateConfig, getConsoleToken, rotateConsoleToken, getConfigWriteBlock, getLastConfigPersist, getConfigVersion, ROOT, DATA_DIR, isChatAllowed, setConfigProvider, asIdArray } from './config.js';
+import { withinWindow, expiredSince } from './elapsed.js';
 // 版本迁移：处理跨版本升级后残留的旧插件目录/配置引用（详见该文件头部注释）。
 // 必须在 reloadSkills 之前跑 —— 插件扫描读的就是 config.trustedPlugins。
 import { runUpgrades } from './upgrade.js';
@@ -18,10 +18,13 @@ import { OneBotClient, segmentsToText, extractMediaFromSegments, expandForwardNo
 // 协议端配置探测（2026-10-24）：令牌是 SnowLuma 按账号随机生成的，让新用户
 // 从 WebUI 手抄两串 43 位字符串是首次配置最容易失败的一步 —— 这里直接读它的
 // 配置文件把端点与令牌填好。只读，且令牌不出进程（对外的 publicView 会删掉）。
-import { detectProtocol, publicView as protocolDetectView } from './protocol-detect.js';
+import { detectProtocol, publicView as protocolDetectView, isOwnProtocolEndpoint } from './protocol-detect.js';
 import { createProtocolLauncher } from './protocol-launcher.js';
 import { createWebuiClient } from './protocol-webui.js';
 import { createProtocolOnboard } from './protocol-onboard.js';
+// 多开（QQ_AGENT_PROFILE=N）：端点自动填充必须认得出"自己是不是多开实例"，
+// 否则会把 #2 接到主实例的协议端上（见 autoFillProtocol 里的守卫）。
+import { isSecondary, portOffset } from './profile.js';
 // isAtMe 是「是否被艾特」的唯一权威实现（含 QQ 号判定，见 prompt.js 注释）。
 // 这里曾经就地抄过一份只认名字的判定，结果群昵称改了就漏判 —— 统一走权威实现。
 import { isAtMe, setPromptProviders } from './prompt.js';
@@ -38,6 +41,7 @@ import { initPriceFeed, stopPriceFeed } from './price-feed.js';
 import { startTelemetryLoop, stopTelemetryLoop } from './telemetry.js';
 import { startCacheWarm, loadPersistedPrefix, seedPrefixFromSessions, warmOnce, markCurrentShapeWarmed } from './cache-warm.js';
 import { diskPressure, diskPressureText } from './disk-space.js';
+import { dedupeCorruptBackups } from './data-janitor.js';
 import { loadPlugins, watchPlugins, setOnebotClient, PLUGINS_DIR, SKILLS_DIR } from './plugin-loader.js';
 // 启动组合（0.4.9.2）：组件装配改为查表，见 src/composition/factories.js。
 // 不传 components 时全部回落到洛版原实现，行为与 0.4.9.1 一致。
@@ -53,7 +57,7 @@ import { skillManager, setSkillManager } from './skills/manager.js';
 // 插件界面契约：常量 / 路径规则 / URL 拼装 / CSP 全部来自这一份，
 // 前端（06-settings-render.js）与插件侧（api.panel）也 import 同一份 ——
 // 三处各写一遍的时候，任何一处改动漏掉另一处都表现为"按钮点了白屏"且不报错。
-import { PANEL_ROUTE_PREFIX, PANEL_DATA_SEGMENT, PANEL_FILE_TYPES, panelCsp } from './skills/panel.js';
+import { PANEL_ROUTE_PREFIX, PANEL_DATA_SEGMENT, PANEL_FILE_TYPES, panelCsp, panelIdFromUrl } from './skills/panel.js';
 import { extractCandidateUrls, dispatchMediaLinks } from './media-links.js';
 import { createRoutes } from './routes.js';
 // 应用内自更新服务（2026-11-12，方案 A+B）：/api/update-apply 三条路由的后端。
@@ -66,7 +70,7 @@ import * as instanceLockModule from './instance-lock.js';
 import { logger, setLogger } from './logger.js';
 import { startCommunitySync, isGloballyBlocked, FIXED_PRICE_FEED_URL } from './community.js';
 import { noteMuted, noteUnmuted } from './ban-state-client.js';
-import { buildUsageStats, buildUsageBreakdown, collectUsageRows, dayKeyOf, warmUsageArchive, setUsageProvider } from './usage-stats.js';
+import { buildUsageStats, buildUsageBreakdown, collectUsageRows, dayKeyOf, setUsageProvider } from './usage-stats.js';
 
 // 全局 fetch（undici）默认连接建立超时只有 10 秒，openrouter.ai 这类海外端点
 // 握手慢时会直接报 "Connect Timeout Error ... timeout: 10000ms"（注意这不是
@@ -81,6 +85,44 @@ try {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UI_DIR = path.resolve(__dirname, '..', 'ui');
+
+// ── 静态资源缓存（2026-12-05）─────────────────────────────────────────────
+// 控制台一次要拉 30+ 个 JS/CSS；原实现每个请求都 fs.readFileSync + 无 ETag，
+// 刷新/切页会反复读盘。这里按 path 缓存 Buffer，每次请求只 stat 一次：
+// mtime/size 没变就直接复用，变了才重读。ETag 用 size-mtime，浏览器带
+// If-None-Match 时回 304，连 body 都不用发。
+// 只缓存 UI 静态文件；插件面板里的 @data 是运行时数据，仍按原逻辑读盘。
+const STATIC_CACHE_MAX = 300;
+const staticFileCache = new Map();
+
+function readStaticFileCached(file, { cache = true, maxBytes = 4 * 1024 * 1024 } = {}) {
+  let st;
+  try { st = fs.statSync(file); } catch { return null; }
+  if (!st.isFile()) return null;
+  const etag = `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
+  const useCache = cache && st.size <= maxBytes;
+  if (useCache) {
+    const hit = staticFileCache.get(file);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit;
+  }
+  try {
+    const data = fs.readFileSync(file);
+    const entry = { data, etag: useCache ? etag : '', mtimeMs: st.mtimeMs, size: st.size };
+    if (useCache) {
+      if (staticFileCache.size >= STATIC_CACHE_MAX) staticFileCache.clear();
+      staticFileCache.set(file, entry);
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function ifNoneMatch(req, etag) {
+  const raw = String(req.headers['if-none-match'] || '');
+  if (!raw) return false;
+  return raw.split(',').some((part) => part.trim() === etag);
+}
 
 // ── 插件界面（`/plugin-panel/<id>/…`）──────────────────────────────────────
 // 契约（常量、路径规则、URL 拼装、CSP）全在 src/skills/panel.js —— 这里只负责
@@ -116,14 +158,10 @@ function localVersion() {
 }
 
 /**
- * 逐段数字比较；返回 1 / 0 / -1。非数字段按 0 处理。
- *
- * ⚠️ 段数必须取两侧的**最大值**（2026-10-16 第二轮审查修）：本项目的版本号是
- *    四段（package.json 现为 0.4.8.7），而线上 version.json 只有三段（0.4.0）。
- *    原实现写死 `i < 3`，只比前三段 —— 一旦线上改用四段、且变化只发生在第四段
- *    （0.4.8.5 → 0.4.8.6），比较结果恒为 0，`hasUpdate` 永远是 false，
- *    用户收不到任何更新提示。按 max(len) 走：两侧都是三段时行为与原来完全一致，
- *    四段版本也不会再漏判。
+ * 版本比较的历史注记（实现见下方 compareSemver）：
+ * 早期只是「逐段数字比较、非数字段按 0」，段数取两侧最大值以兼容三段/四段并存；
+ * 2026-11-27 起升级为完整 SemVer —— 预发布版低于正式版、预发布按点分标识比较。
+ * 发版脚本 scripts/lib/release-version.mjs 与本实现保持同构。
  */
 /**
  * 版本号比较（2026-11-27 BUGHUNT-U2 BUG-2）。
@@ -133,6 +171,259 @@ function localVersion() {
  * 现在按 SemVer 语义：先比主版本号（忽略 +build 元信息），预发布版**低于**
  * 对应正式版；两个预发布版按点分标识逐段比较（数字段按数值，字母段按字典序）。
  */
+/**
+ * 拍一拍是否该唤醒模型（纯函数，便于回归）。
+ *
+ * 2026-12-04 群友反馈「一直检测到自己的戳戳，无限回复」：旧实现对**所有**拍一拍
+ * 都调用 onIncoming，包括机器人自己回拍产生的 notice（target=群友、pokeSelf=false）。
+ * 一旦 self_id 缺失/错号，这条回拍就会被当成"群友在拍我"，再回复、再回拍 → 死循环。
+ *
+ * 口径：
+ *   · 只有**拍机器人**（pokeSelf）才是召唤；群友之间互拍只存档、不唤醒；
+ *   · self_id / operator 缺失、或 operator 就是自己 → 不唤醒；
+ *   · 同一会话 60 秒内最多唤醒 8 次，防刷屏/防循环。
+ */
+export function pokeWakeDecision({
+  pokeSelf = false, evSelfId = '', operatorId = '', chatKey = '',
+  now = Date.now(), wakeTimes = new Map(), limit = 8,
+  userWakeTimes = new Map(), userCooldownMs = 0
+} = {}) {
+  if (pokeSelf !== true) return { wake: false, reason: 'not-self' };
+  const selfId = String(evSelfId || '');
+  const op = String(operatorId || '');
+  if (!selfId || !op) return { wake: false, reason: 'unknown-identity' };
+  if (op === selfId) return { wake: false, reason: 'self-echo' };
+  const key = String(chatKey || '');
+  // 2026-12-10：同一用户重复拍 —— 仍由调用方入库（聊天记录能看到），但不再唤醒。
+  // 旧实现只有“全群 60 秒 8 次”的粗粒度限制；同一个人连拍 4 次仍会唤醒 4 次，
+  // 每次回一句 + 自动回拍，群里看起来像按摩店。时钟回拨（now < last）按过期处理。
+  const ukey = `${key}|${op}`;
+  const cooldown = Math.max(0, Number(userCooldownMs) || 0);
+  const lastUserWake = Number(userWakeTimes.get(ukey) || 0);
+  if (cooldown > 0 && lastUserWake > 0 && now >= lastUserWake && now - lastUserWake < cooldown) {
+    return { wake: false, reason: 'user-cooldown' };
+  }
+  const max = Math.max(1, Number(limit) || 8);
+  const times = (wakeTimes.get(key) || []).filter((t) => withinWindow(t, 60000, now));
+  if (times.length >= max) {
+    wakeTimes.set(key, times);
+    return { wake: false, reason: 'burst' };
+  }
+  times.push(now);
+  wakeTimes.set(key, times);
+  if (cooldown > 0) {
+    userWakeTimes.set(ukey, now);
+    // 与 wakeTimes 同一套上限：长跑分身不为每个来过的用户永久留表。
+    if (userWakeTimes.size > 4000) {
+      for (const [k, t] of userWakeTimes) {
+        if (!(Number(t) > 0) || now - Number(t) >= cooldown) userWakeTimes.delete(k);
+      }
+      while (userWakeTimes.size > 4000) {
+        const oldest = userWakeTimes.keys().next().value;
+        if (oldest === undefined) break;
+        userWakeTimes.delete(oldest);
+      }
+    }
+  }
+  // 2026-12-06（自激/泄漏专项）：wakeTimes 原来只按 chatKey 增，从不删 ——
+  // 长期运行的分身会为每个来过的群永久留一个数组，且空闲群也占额度表。
+  // 超过上限时清掉 60 秒内没有唤醒记录的群；仍满再按插入序丢最旧。
+  if (wakeTimes.size > 2000) {
+    for (const [k, list] of wakeTimes) {
+      if (!(Array.isArray(list) ? list : []).some((t) => withinWindow(t, 60000, now))) wakeTimes.delete(k);
+    }
+    while (wakeTimes.size > 2000) {
+      const oldest = wakeTimes.keys().next().value;
+      if (oldest === undefined) break;
+      wakeTimes.delete(oldest);
+    }
+  }
+  return { wake: true, reason: '' };
+}
+
+// ── 入站事件的身份 / 去重纯函数（2026-12-06 自激触发专项）────────────────
+//
+// 这一组函数刻意保持无副作用，便于把「机器人自己的动作又被当成输入」这类
+// 回归钉在单测里。app.js 主流程只负责取 onebot.selfId、查存档和调用它们。
+
+/** 规范化 self_id：空串、0、'0'、null 都视为「身份未知」。 */
+export function normalizeSelfId(value) {
+  const s = String(value ?? '').trim();
+  return s && s !== '0' ? s : '';
+}
+
+/**
+ * 事件自带 self_id 优先，不可用时回落到连接期 get_login_info 的 selfId。
+ * 0 / '0' 必须视为「不可用」而不是一个真 QQ 号 —— 否则 message_sent 的
+ * fail-closed 分支会被 '0' 这个 truthy 字符串绕过（拍一拍曾踩过同一坑）。
+ */
+export function resolveSelfId(eventSelfId, fallbackSelfId = '') {
+  return normalizeSelfId(eventSelfId) || normalizeSelfId(fallbackSelfId);
+}
+
+/** 取第一个非空 id（协议端常把 user_id 发成空串，不能用 ?? 然后拿空串继续）。 */
+function firstNonEmptyId(...values) {
+  for (const raw of values) {
+    const s = String(raw ?? '').trim();
+    if (s) return s;
+  }
+  return '';
+}
+
+/** 一条 message 事件里所有可能代表「发送者」的字段（去重后）。 */
+export function selfEventSenderIds(event) {
+  if (!event || typeof event !== 'object') return [];
+  const out = [];
+  for (const raw of [event.user_id, event.sender?.user_id, event.sender_id]) {
+    const id = String(raw ?? '').trim();
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/**
+ * 入库用的唯一发送者 id。字段优先级与 store 的 senderId 一致，但必须
+ * **跳过空串**：协议端会把 sender.user_id 发成 '' 而把真发送者放在 event.user_id
+ * （或反过来）。旧写法 `sender?.user_id ?? event.user_id` 遇到空串不会回落，
+ * 自消息过滤拿到空 senderId 就漏判 → 入库 → 唤醒 → 再发送。
+ */
+export function eventSenderId(event) {
+  if (!event || typeof event !== 'object') return '';
+  return firstNonEmptyId(event.sender?.user_id, event.user_id, event.sender_id);
+}
+
+/** 这条消息的发送者是不是机器人自己（入库侧最后一道 self 闸）。 */
+export function isSelfInboundMessage(event, selfId = '') {
+  const self = normalizeSelfId(selfId);
+  if (!self) return false;
+  return eventSenderId(event) === self;
+}
+
+/**
+ * 入站消息对应的会话键（必须与 app.js 入库 / store / sender 的口径一致）。
+ *
+ * ⚠️ 群临时会话（message_type=private, group_id 也存在）必须按 private:<user_id>
+ * 归档；旧去重键优先用 group_id，会把临时会话和同群普通消息混成一个命名空间，
+ * 同 mid 时误判重复。message_sent 的私聊目标是 target_id（user_id 是自己）。
+ */
+export function inboundChatKey(event) {
+  if (!event || typeof event !== 'object') return '';
+  const type = String(event.message_type || '');
+  const gid = event.group_id;
+  if (type !== 'private' && gid != null && String(gid) !== '') return `group:${gid}`;
+  if (type === 'group' && gid != null && String(gid) !== '') return `group:${gid}`;
+  const uid = event.post_type === 'message_sent'
+    ? firstNonEmptyId(event.target_id, event.user_id, event.sender?.user_id)
+    : firstNonEmptyId(event.user_id, event.sender?.user_id);
+  return uid ? `private:${uid}` : '';
+}
+
+/** 消息事件里可比较的纯文本（数组段取 text；CQ 字符串原样；空则回落 raw_message）。 */
+export function eventPlainText(event) {
+  if (!event || typeof event !== 'object') return '';
+  if (Array.isArray(event.message)) {
+    return event.message
+      .filter((s) => String(s?.type ?? '') === 'text')
+      .map((s) => String(s?.data?.text ?? ''))
+      .join('');
+  }
+  const raw = event.message ?? event.raw_message;
+  return typeof raw === 'string' ? raw : '';
+}
+
+/**
+ * 这条消息事件是否应作为「机器人自己的回显」丢弃。
+ *
+ * 触发条件（任一）：
+ *   · message_sent：OneBot v11 语义就是本账号发出的消息，一律不当作入站输入
+ *     （发送时 SendQueue 已 appendSelf 留档）。身份缺失时旧实现只丢弃，
+ *     这里同样 fail-closed，避免协议端把回显塞进 message 路径时自触发。
+ *   · 发送者字段里出现 self_id（兼容 user_id / sender.user_id 两种口径）。
+ *   · 私聊目标就是机器人自己（private:<selfId>）：这个会话只可能是自己发给自己的回显。
+ *   · 存档里同会话同 mid 已有一条 self 记录（发送成功但 self_id 暂时缺失时兜底）。
+ *
+ * @returns {string} 丢弃原因；空串 = 正常入站
+ */
+export function selfEchoDropReason({ event = null, selfId = '', storedSelfMid = false, recentOutbound = false } = {}) {
+  if (!event || typeof event !== 'object') return '';
+  const postType = String(event.post_type || '');
+  if (postType !== 'message' && postType !== 'message_sent') return '';
+  const self = normalizeSelfId(selfId);
+  if (postType === 'message_sent') return self ? 'message_sent-self' : 'message_sent-without-self';
+  if (self) {
+    if (inboundChatKey(event) === `private:${self}`) return 'self-private-chat';
+    if (selfEventSenderIds(event).includes(self)) return 'sender-is-self';
+  }
+  if (storedSelfMid === true) return 'stored-self-mid';
+  // 只在调用方确认 selfId 不可用时才会传 true（见 handleOneBotEvent）：
+  // `/api/chats/:key/test-send` 这类直连 OneBot 的发送没有 mid 留档，
+  // 靠 onebot.recentOutboundMatch 的「会话 + 同文本 + 30 秒」兜底。
+  if (recentOutbound === true) return 'recent-outbound';
+  return '';
+}
+
+/**
+ * 这次撤回是不是机器人自己发起的（撤回自己的消息）。
+ * 自己撤自己的消息是「撤回」工具/纠错动作；反撤回插件若在 onRecall 里把原文
+ * 再发回群，等于机器人刚撤回又自己贴回去。注意 `user_id` 在 OneBot v11 的
+ * group_recall 里是**操作者**，不是原消息发送者；管理员撤回bot的消息时不会命中。
+ */
+export function isSelfRecallEvent(event, selfId = '') {
+  const self = normalizeSelfId(selfId);
+  if (!self || !event || typeof event !== 'object') return false;
+  const operator = firstNonEmptyId(event.operator_id, event.user_id);
+  return operator === self;
+}
+
+/** 撤回通知的去重键：同一个会话的同一条消息只可能被撤回一次。 */
+export function recallNoticeKey(event, chatKey = '') {
+  if (!event || typeof event !== 'object') return '';
+  const ck = String(chatKey || '') || (event.notice_type === 'group_recall'
+    ? (event.group_id != null ? `group:${event.group_id}` : '')
+    : (event.user_id != null ? `private:${event.user_id}` : ''));
+  const mid = String(event.message_id ?? '').trim();
+  return ck && mid ? `${ck}|${mid}` : '';
+}
+
+/** 禁言通知的去重键：群 + 被禁言者（只处理自己）+ 动作 + 事件时间。 */
+export function banNoticeKey(event) {
+  if (!event || typeof event !== 'object' || event.group_id == null) return '';
+  const at = event.time != null ? String(event.time) : '';
+  return `group:${event.group_id}|${String(event.user_id ?? '')}|${String(event.sub_type ?? '')}|${at}`;
+}
+
+/**
+ * 有界「最近见过」表。返回 true = 窗口内已见过（本次应跳过）。
+ *
+ * 每个条目记自己的窗口（事件带 time 的通知可以用 5 分钟覆盖断线重连，
+ * 不带 time 的只能短窗口，避免把正常的连续动作误判成重放）。超过上限时
+ * 先删过期项，仍满才按插入序丢最旧——与 seenMessageIds 的取舍一致，
+ * 只是这里的条数上限更高（通知量远小于消息量）。
+ */
+export function markNoticeSeen(map, key, windowMs = 5 * 60 * 1000, max = 2048, now = Date.now()) {
+  if (!key) return false;
+  const entry = map.get(key);
+  const at = typeof entry === 'number' ? entry : Number(entry?.at);
+  const ownWindow = typeof entry === 'object' && entry
+    ? (Number(entry.windowMs) || windowMs)
+    : windowMs;
+  if (Number.isFinite(at) && withinWindow(at, ownWindow, now)) return true;
+  map.set(key, { at: now, windowMs: Math.max(1, Number(windowMs) || 1) });
+  if (map.size >= max) {
+    for (const [k, v] of map) {
+      const t = typeof v === 'number' ? v : Number(v?.at);
+      const w = typeof v === 'number' ? windowMs : (Number(v?.windowMs) || windowMs);
+      if (!Number.isFinite(t) || !withinWindow(t, w, now)) map.delete(k);
+    }
+    while (map.size >= max) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+  return false;
+}
+
 export function compareSemver(a, b) {
   const parse = (v) => {
     const s = String(v ?? '').trim().replace(/^v/i, '');
@@ -198,6 +489,38 @@ export function mergeForwardText(outer, expanded) {
   // 同类 bug 已在 skills/schedule/index.js 修过，这里漏修。改函数式替换。
   if (text.includes('[合并转发聊天记录]')) return text.replace('[合并转发聊天记录]', () => expanded);
   return `${text}\n${expanded}`;
+}
+
+/**
+ * 被引用的消息是否明显不属于当前会话。
+ * 2026-11-28 修（P2）：message_id 跨群会撞号，resolveReply 之前直接 getMsg 就
+ * 把正文/发言人拼进当前会话的引用块 —— 群 A 里可能引用到群 B 的内容。
+ * 只在协议端给出了归属字段、且明确对不上时才拒绝（字段缺失时保持旧行为，
+ * 避免把某些协议端的正常引用误杀）。
+ *
+ * 2026-12-04：私聊里机器人自己发的消息也算本会话（selfId）；旧实现只认对方 QQ，
+ * 引用机器人自己的话会被当成别的会话丢掉。
+ */
+export function quoteOwnershipMismatch(msg, kind, id, selfId = '') {
+  if (!msg || typeof msg !== 'object') return false;
+  const gid = msg.group_id ?? msg.groupId;
+  // 0 视为“没有群”：部分协议端给私聊消息也带 group_id: 0。
+  const gidNum = Number(gid);
+  const hasGroup = gid !== undefined && gid !== null && gid !== ''
+    && (Number.isFinite(gidNum) ? gidNum > 0 : true);
+  if (kind === 'group') {
+    if (!hasGroup) return false;
+    return String(gid) !== String(id);
+  }
+  if (kind === 'private') {
+    if (hasGroup) return true;
+    const uid = msg.user_id ?? msg.sender?.user_id ?? msg.sender?.uin;
+    if (uid === undefined || uid === null || uid === '') return false;
+    const self = String(selfId || '').trim();
+    const u = String(uid);
+    return u !== String(id) && (!self || u !== self);
+  }
+  return false;
 }
 
 export function createApp({ log = console.log, desktopPetHost = null, components = {}, composition = null, lifecycle: injectedLifecycle = null } = {}) {
@@ -393,6 +716,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   let obStopping = false;          // 2026-11-19（第十二轮 P3）：stop() 期间阻止在途轮询复活 WS 连接
   let unsubscribeAuthError = null; // 2026-11-19（第十二轮 P3）：onAuthError 订阅，stop() 时退订
   let diskPatrolTimer = null;      // 数据盘空间巡检（stop() 时要 clear，start() 里赋值）
+  let dataJanitorTimer = null;     // 重复损坏备份清理（stop() 时要 clear）
   // 事件出口（0.4.9.3）：core.events 可以接管，但**第三个参数是原实现 next**。
   //   · 想旁路观察（记日志/镜像/统计）：调 next(type, payload) 再返回
   //   · 想完全接管（过滤/改写）：不调 next
@@ -516,10 +840,10 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 2026-11-28 修（P1）：message_id 只在一个会话内唯一，跨群/跨私聊会撞号。
     //   旧实现只用 mid 做键，群 A 的 #1234 会让群 B 同号消息在 5 分钟内被当成重复丢弃。
     //   与 store/image-cache 的键口径一致：chatKey + mid。
-    const chat = event.group_id != null
-      ? `group:${event.group_id}`
-      : `private:${event.user_id ?? event.sender?.user_id ?? ''}`;
-    return `${chat}:${event.message_id}`;
+    // 2026-12-06：chatKey 统一走 inboundChatKey —— 群临时会话（message_type=private
+    //   且带 group_id）必须按 private:<user> 归档，不能与同群普通消息撞命名空间。
+    const chat = inboundChatKey(event);
+    return chat ? `${chat}:${event.message_id}` : '';
   }
   function isDuplicateInbound(event) {
     const key = inboundKeyOf(event);
@@ -527,9 +851,12 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const now = Date.now();
     const at = seenMessageIds.get(key);
     // 淘汰过期项（只在需要时扫描，避免每次都遍历）
+    // 2026-12-05 修（NEW-P3-004）：窗口判定必须走 elapsed.js。裸减法在时钟回拨后
+    //   （at 落到未来）差值为负：① 命中恒判重复；② 清理永不发生 → Map 涨到上限
+    //   后按插入序强淘汰，被淘汰的 mid 在窗口内重放会被当新消息重复入库。
     if (seenMessageIds.size >= SEEN_MID_MAX) {
       for (const [k, t] of seenMessageIds) {
-        if (now - t > SEEN_MID_WINDOW_MS) seenMessageIds.delete(k);
+        if (expiredSince(t, SEEN_MID_WINDOW_MS, now)) seenMessageIds.delete(k);
       }
       // 仍满（极端流量）→ 丢最老的一条，保证有界
       while (seenMessageIds.size >= SEEN_MID_MAX) {
@@ -538,7 +865,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         seenMessageIds.delete(oldest);
       }
     }
-    if (at !== undefined && now - at <= SEEN_MID_WINDOW_MS) return true;
+    if (at !== undefined && withinWindow(at, SEEN_MID_WINDOW_MS, now)) return true;
     seenMessageIds.set(key, now);
     return false;
   }
@@ -550,8 +877,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
 
   function ingestQueueKey(event) {
     if (!event || typeof event !== 'object') return 'misc';
+    // 与 inboundChatKey 同口径：群临时会话（message_type=private 且带 group_id）
+    // 按 private:<user> 入队，别和同群普通消息共用一个串行队列。
+    if (event.message_type === 'private') {
+      const uid = firstNonEmptyId(event.user_id, event.sender?.user_id);
+      if (uid) return `private:${uid}`;
+    }
     if (event.group_id != null) return `group:${event.group_id}`;
-    if (event.user_id != null) return `private:${event.user_id}`;
+    const uid = firstNonEmptyId(event.user_id, event.sender?.user_id, event.target_id);
+    if (uid) return `private:${uid}`;
     return 'misc';
   }
   const onebot = factories['transport']({
@@ -633,6 +967,31 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const hit = await detectProtocol({ dir: dir || undefined, isPortOpen });
     if (!hit.found) return { ok: false, found: false, reason: hit.reason };
 
+    // ── 多开守卫（2026-12-10）─────────────────────────────────────────────
+    // 探测按「端口在监听」排序，而多开时主实例的 3001 几乎总是开着、profile 实例
+    // 自己的端口反而没开 → 不设防就会把 #2 的 wsUrl 改写成主实例的端点，
+    // 两个实例连同一个 OneBot，同一条消息被处理两遍（群里重复回复）。
+    // 规则：profile 实例只接受**自己偏移后端口**上的探测结果；探测到别处
+    // （多半就是主实例）就整体跳过 —— 地址与令牌都不动，让用户显式填。
+    // 主实例（offset=0）走原逻辑，行为零变化。判定实现见 isOwnProtocolEndpoint。
+    //
+    // ⚠️ dir 非空时**不走**守卫：那是用户在连接页亲手点选的目录（"我知道装在哪"），
+    //    属于显式表态。守卫要防的是"启动时自动扫描按端口排序选错"，不是防用户手选 ——
+    //    否则 #2 的用户选了自己那份协议端目录、却因为端口不是 3201 被拒，
+    //    会变成"选了却不让配"。他若真选了主实例的目录，后果由他明确的选择承担。
+    if (!dir && !isOwnProtocolEndpoint(hit, { secondary: isSecondary(), offset: portOffset() })) {
+      return {
+        ok: true,
+        ...protocolDetectView(hit),
+        applied: false,
+        // skipped 是给调用方（runAutoFill / 401 轮换）看的标记：这次不是"已是最新"，
+        // 而是"探测到的不是自己的协议端，主动放弃"。没有它，日志会误报
+        // "探测到协议端配置，与当前设置一致"，用户就不知道为什么 #2 一直连不上。
+        skipped: 'not-own-endpoint',
+        reason: `多开实例只使用自己偏移后的端口 ${3001 + portOffset()}，本次探测到的是 ${Number(hit.wsPort) || '未知'}（可能是主实例的协议端），已跳过自动填充；请在「设置 → 连接 QQ」手动填写端点`
+      };
+    }
+
     const next = {};
     // 当前 WS 端口没开、而探测到的那份在开 → 说明地址也填错了，一并纠正
     const curPortOpen = await isPortOpen('127.0.0.1', protocolWsPort());
@@ -670,7 +1029,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   }
 
   // 远程价格表固定为官网公开地址；不从用户配置读取，避免被页面/配置篡改。
-  initPriceFeed(FIXED_PRICE_FEED_URL);
+  // 远端表可能在用量预热之后才回来，价格指纹变化会让第一次点用量页重算；
+  // 回调里按新价格再预热一次 7 天统计，把这次重算提前到后台。
+  initPriceFeed(FIXED_PRICE_FEED_URL, {
+    onUpdated: () => {
+      buildUsageStats({ range: '7' })
+        .then((s) => log(`[usage] 价格表就绪后统计已刷新（${Number(s?.totals?.runs) || 0} 次运行）`))
+        .catch((error) => log(`[usage] 价格表更新后统计刷新失败（首次打开时会重算）：${error?.message ?? error}`));
+    }
+  });
 
   // 云端统一屏蔽名单：启动先用 data 缓存，后台同步；网络失败不影响本地拦截。
   const communitySyncTimer = startCommunitySync(log);
@@ -741,30 +1108,10 @@ export function createApp({ log = console.log, desktopPetHost = null, components
    * 只在协议端给出了归属字段、且明确对不上时才拒绝（字段缺失时保持旧行为，
    * 避免把某些协议端的正常引用误杀）。
    */
-  function quoteOwnershipMismatch(msg, kind, id) {
-    if (!msg || typeof msg !== 'object') return false;
-    const gid = msg.group_id ?? msg.groupId;
-    // 0 视为“没有群”：部分协议端给私聊消息也带 group_id: 0。
-    const gidNum = Number(gid);
-    const hasGroup = gid !== undefined && gid !== null && gid !== ''
-      && (Number.isFinite(gidNum) ? gidNum > 0 : true);
-    if (kind === 'group') {
-      if (!hasGroup) return false;
-      return String(gid) !== String(id);
-    }
-    if (kind === 'private') {
-      if (hasGroup) return true;
-      const uid = msg.user_id ?? msg.sender?.user_id ?? msg.sender?.uin;
-      if (uid === undefined || uid === null || uid === '') return false;
-      return String(uid) !== String(id);
-    }
-    return false;
-  }
-
   async function resolveReply(messageId, kind = '', id = '') {
     try {
       const msg = await onebot.getMsg(messageId);
-      if (quoteOwnershipMismatch(msg, kind, id)) return null;
+      if (quoteOwnershipMismatch(msg, kind, id, onebot.selfId)) return null;
       const senderName = msg?.sender?.card || msg?.sender?.nickname || '';
       let text = '';
       let quoteCap = 120;
@@ -827,8 +1174,18 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       : (typeof event.message === 'string' && event.message
         ? cqStringToSegments(event.message)
         : null);
-    const senderId = String(event.sender?.user_id ?? event.user_id ?? '');
+    // 2026-12-06：字段优先级不变，但空串必须跳过（?? 不会回落）。
+    // 修正后的 senderId 同时用于 self 闸与 senderName 的兜底。
+    const senderId = eventSenderId(event);
     const senderName = String(event.sender?.card || event.sender?.nickname || senderId || '');
+    // 2026-12-06（自激触发专项）：身份过滤不能只放在 handleOneBotEvent 的
+    // `event.user_id` 判定上。协议端字段形态不一（user_id 为空、sender.user_id
+    // 才是真发送者、群临时会话 group_id 与 user_id 并存），任何一处漏判都会让
+    // 机器人自己的消息以群友身份入库 → 唤醒 → 再发送 → 再回显。这里按入库字段
+    // 再兜一道；selfId 未知时不误杀（无法判定就不阻断正常消息）。
+    // self_id=0/'0' 统一视为未知并回落 onebot.selfId（与 poke/ban 同口径）。
+    const selfQq = resolveSelfId(event.self_id, onebot.selfId);
+    if (isSelfInboundMessage(event, selfQq)) return;
 
     // 2026-10-29：**本条消息自己**有没有艾特机器人 —— 只看 at 段，不看拍平后的正文。
     // 为什么必须单独算：合并转发会被展开成正文塞进 text，里面别人的 "@机器人"
@@ -838,8 +1195,11 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 与同文件 :874/:945/:992 统一口径：事件自带 self_id 是"这次是谁的视角"
     // 的权威值，onebot.selfId 来自连接期 get_login_info，慢启动/切号时空窗或串号
     // 会让 @ 判定错（误唤醒/叫不醒）。false 是权威结论，下游不会回退文本判定。
-    const selfQq = String(event.self_id ?? '') || String(onebot.selfId ?? '').trim();
-    const atSelf = segments
+    // 身份未就绪（selfQq 为空）时不能把 atSelf 写成 false：下游约定
+    // atSelf != null 时不再用文本兜底；false 会被当成"权威地没 @ 我"，
+    // 之后 selfId 恢复也不会重新识别，这条 @ 永久丢失。未知必须是 null。
+    const selfQqUsable = Boolean(selfQq);
+    const atSelf = (segments && selfQqUsable)
       ? segments.some((s) => String(s?.type ?? '') === 'at' && String(s?.data?.qq ?? '') === selfQq)
       : null;
 
@@ -1050,6 +1410,24 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     });
   }
 
+  const recentPokeEvents = new Map();   // 协议端重连/重放：同一 notice 不重复处理
+  const recentRecallEvents = new Map(); // 撤回通知重放：同一消息只跑一次 onRecall
+  const recentBanEvents = new Map();    // 禁言通知重放：避免重复 noteMuted 把时长越滚越长
+  const pokeWakeTimes = new Map();      // chatKey → 最近 60 秒唤醒时间（防拍一拍刷屏）
+  const pokeUserWakeTimes = new Map();  // `${chatKey}|${operatorId}` → 上次唤醒时间（防同一人连拍）
+  const POKE_WAKE_LIMIT = 8;
+  const POKE_USER_COOLDOWN_MS = 10 * 60 * 1000;
+  let pokeMissingIdWarned = false;
+  let selfEchoWarned = false;
+  // 2026-12-05 修（D-6）：selfEchoWarned 原本是"终身只告警一次"的布尔 —— 协议端长期拿不到
+  //   self_id 时，第一条之后**全部** message_sent 都被静默丢弃、日志里再无任何痕迹，
+  //   排障时只能看到"机器人不回复自己的消息"却查不到原因。改成节流计数：首次必告警，
+  //   之后每丢弃 SELF_ECHO_WARN_EVERY 条或每过 SELF_ECHO_WARN_INTERVAL_MS 再告警一次。
+  let selfEchoDropCount = 0;
+  let selfEchoLastWarnAt = 0;
+  const SELF_ECHO_WARN_EVERY = 50;
+  const SELF_ECHO_WARN_INTERVAL_MS = 30 * 60 * 1000;
+
   async function ingestPoke(event) {    // OneBot v11: notice_type=notify, sub_type=poke；群拍 target_id，私聊拍自己
     const isGroup = event.group_id != null;
     const id = isGroup ? String(event.group_id) : String(event.user_id);
@@ -1066,8 +1444,19 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     //      "X 拍了拍 我"**，机器人误以为在拍自己、按 1 档响应 —— 用户反馈的
     //     "拍别人时机器人总会认为在拍自己"。self_id 是每条事件自带的真值，
     //     不依赖连接期的全局查询，才是"这次是谁的视角"的权威来源。
-    const evSelfId = String(event.self_id ?? '') || onebot.selfId;
-    if (operatorId && operatorId === evSelfId) return;
+    const evSelfId = resolveSelfId(event.self_id, onebot.selfId);
+    // 2026-12-04（群友反馈「一直检测到自己的戳戳，无限回复」）：
+    //   self_id 缺失/为 0、selfInfo 还没拉到时，旧实现会把自己的回拍当成别人拍，
+    //   触发新一轮回复 → 再回拍 → 无限循环。拿不到可靠身份就**不处理**（fail-closed），
+    //   宁可漏一次拍一拍，也不能把回拍当召唤。
+    if (!evSelfId || !operatorId) {
+      if (!pokeMissingIdWarned) {
+        pokeMissingIdWarned = true;
+        logger.warn('poke', '拍一拍事件缺少可靠的 self_id / user_id，已忽略（避免把自己的回拍当成群友拍）');
+      }
+      return;
+    }
+    if (operatorId === evSelfId) return;
     // 屏蔽名单对拍一拍同样生效（操作者是被屏蔽群员则丢弃）：全局优先，其次按群
     if (operatorId) {
       if (isGloballyBlocked(operatorId)) return;
@@ -1079,6 +1468,15 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 会覆盖同一 QQ 在普通消息里的真实昵称 —— 记忆整理时取名字会拿到这个占位符，
     // 导致"某群友的名字叫（拍一拍事件）"这种脏数据。
     const chatKeyNow = `${isGroup ? 'group' : 'private'}:${id}`;
+    // 协议端断线重连/重放时会把同一条 notice 再推一遍；旧实现没有去重，
+    // 每来一遍就唤醒一次模型。event.time 是事件自带时间，能唯一标识这次拍一拍。
+    // 2026-12-06：带 time 的精确事件把窗口扩到 5 分钟（与消息补发窗口同口径）——
+    // 15 秒覆盖不了"断线半分钟才重连"的补发；同一秒同一人拍同一目标的合法重复
+    // 本来也无法与重放区分，宁可少唤醒一次。不带 time 的协议端用 15 秒兜底键，
+    // 不再完全裸奔。
+    const pokeEventTime = Number(event.time) || 0;
+    const pokeKey = `${chatKeyNow}|${operatorId}|${targetId}|${pokeEventTime || 'na'}`;
+    if (markNoticeSeen(recentPokeEvents, pokeKey, pokeEventTime ? 5 * 60 * 1000 : 15000, 2048)) return;
     let operatorName = isGroup ? ((await resolveAtName(id, operatorId)) || '') : '';
     if (!operatorName) {
       const prior = (store.recent(chatKeyNow, { limit: 500 }) || [])
@@ -1125,8 +1523,25 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       isPoke: true,
       pokeSelf
     });
-    emit('chat-update', `${isGroup ? 'group' : 'private'}:${id}`);
-    orchestrator.onIncoming(`${isGroup ? 'group' : 'private'}:${id}`);
+    emit('chat-update', chatKeyNow);
+    // 2026-12-04（群友反馈）：只有**拍机器人**才是召唤；群友之间互拍只存档、不唤醒模型。
+    // 旧实现对所有拍一拍都 onIncoming，机器人自己的回拍（target=群友，pokeSelf=false）
+    // 也会被当成新一轮召唤 → 回拍 → 再触发，形成无限回复。现在口径收进纯函数，
+    // 同时限制 60 秒内最多唤醒 8 次（防刷屏/防循环）。
+    const decision = pokeWakeDecision({
+      pokeSelf, evSelfId, operatorId, chatKey: chatKeyNow,
+      wakeTimes: pokeWakeTimes, limit: POKE_WAKE_LIMIT,
+      userWakeTimes: pokeUserWakeTimes, userCooldownMs: POKE_USER_COOLDOWN_MS
+    });
+    if (!decision.wake) {
+      if (decision.reason === 'burst') {
+        logger.warn('poke', `${chatKeyNow} 60 秒内被拍次数过多，本次不再唤醒模型（防刷屏）`);
+      } else if (decision.reason === 'user-cooldown') {
+        logger.info('poke', `${chatKeyNow} 同一用户 ${Math.round(POKE_USER_COOLDOWN_MS / 60000)} 分钟内重复拍，已存档但不唤醒模型`);
+      }
+      return;
+    }
+    orchestrator.onIncoming(chatKeyNow);
   }
 
   async function handleOneBotEvent(event) {
@@ -1137,15 +1552,75 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       // 视角"），回落到 onebot.selfId —— 后者来自连接时的 get_login_info，
       // 在协议端慢启动/切号期间可能为空或指向别的账号，用错时机器人的
       // 发言会被当群友消息入库、真群友的消息反被丢弃（与拍一拍同一根因）。
-      const evSelfId = String(event.self_id ?? '') || onebot.selfId;
-      if (String(event.user_id ?? event.sender?.user_id ?? '') === evSelfId) return;
+      // 2026-12-06（自激触发专项）：身份判定统一收进纯函数。
+      //   · message_sent 按规范全是本账号发出的：无条件丢弃（发送时已 appendSelf），
+      //     不再依赖 self_id 是否可用，也不存在"身份可用就入库"的缝。
+      //   · message 路径同时检查 user_id / sender.user_id / private:<selfId>，
+      //     并用「同会话同 mid 已作为 self 留档」兜底 self_id 缺失的窗口。
+      //   · 旧实现用 `event.user_id ?? sender.user_id`：user_id 若是空串（?? 不会
+      //     回落到 sender），自己的消息会被当群友入库 → 再唤醒 → 再发送。
+      const evSelfId = resolveSelfId(event.self_id, onebot.selfId);
+      // 只有身份不可用时才查存档：findByMid 是 O(n) 线性扫描（2 万条消息的单群
+      // 每条消息都要扫一遍），身份可用时 eventSenderId 已能直接判定 self，这趟
+      // 查询纯属浪费 —— 热群每来一条消息都会在主线程上多付一次全量遍历。
+      let storedSelfMid = false;
+      if (!evSelfId && event.message_id != null && event.post_type === 'message') {
+        const chat = inboundChatKey(event);
+        if (chat) {
+          try { storedSelfMid = store.findByMid(chat, event.message_id)?.self === true; } catch {
+            /* 存档读不出来时按"未留档"处理，交给身份字段与去重 */
+          }
+        }
+      }
+      // self_id 不可用时（0/空 + get_login_info 未就绪）没有 QQ 号可比对。
+      // test-send 等直连 OneBot 的发送又只 appendSelf 文本、不带 mid，store 兜底
+      // 也失效；用 OneBotClient 在发送前登记的短期文本指纹补这一道。
+      // 2026-12-11 修（A-4）：这里始终传 mid，onebot.recentOutboundMatch 见到 mid
+      // 就走严格模式 —— 短文本（<20 字）只有 mid 真正命中才认回显；否则群友在
+      // 30 秒内发同样的「确实/在/？」会被误吞。长文本仍可文本兜底，且有命中次数上限。
+      let recentOutbound = false;
+      if (!evSelfId && !storedSelfMid && event.post_type === 'message' && event.message_id != null) {
+        const chat = inboundChatKey(event);
+        const [kind, id2] = chat.split(':');
+        if (kind && id2 && typeof onebot.recentOutboundMatch === 'function') {
+          try {
+            recentOutbound = onebot.recentOutboundMatch(kind, id2, {
+              text: eventPlainText(event), mid: event.message_id, windowMs: 30000
+            }) === true;
+          } catch { /* 指纹查询失败不阻断正常消息 */ }
+        }
+      }
+      const dropReason = selfEchoDropReason({ event, selfId: evSelfId, storedSelfMid, recentOutbound });
+      if (dropReason) {
+        if (dropReason === 'message_sent-without-self') {
+          // 2026-12-05 修（D-6）：见 selfEchoDropCount 声明处的说明 —— 首条必报，
+          // 之后按「每 50 条」或「每 30 分钟」节流，避免长期缺 self_id 时静默丢弃。
+          selfEchoDropCount += 1;
+          const nowAt = Date.now();
+          if (!selfEchoWarned
+            || selfEchoDropCount % SELF_ECHO_WARN_EVERY === 0
+            || (nowAt - selfEchoLastWarnAt) >= SELF_ECHO_WARN_INTERVAL_MS) {
+            selfEchoWarned = true;
+            selfEchoLastWarnAt = nowAt;
+            logger.warn('app', `收到 message_sent 但事件与连接都没有 self_id，已忽略（累计丢弃 ${selfEchoDropCount} 条；避免把自己的回显当成群友消息）`);
+          }
+        } else if (dropReason !== 'sender-is-self' && dropReason !== 'message_sent-self') {
+          // 靠存档 mid / 文本指纹 / 私聊自己判出来的回显：留一条 debug，排障时
+          // 能看到"为什么这条没回"。正常自己发的消息（sender-is-self）不刷屏。
+          logger.debug('app', `已丢弃自身消息回显（${dropReason}）：message_id=${event.message_id ?? '-'}`);
+        }
+        return;
+      }
       // BUGHUNT-T2 BUG-1：重连补发的同 mid 事件直接丢弃，不入库、不触发插件钩子
       if (isDuplicateInbound(event)) return;
       // 2026-11-28 修（P3）：入库失败要撤销“已见过”标记，否则协议端重发同一条
       // 会被 5 分钟窗口吞掉，这条消息永久丢失（没入库、也没重试机会）。
       try {
         if (event.message_type === 'group' && event.group_id != null) return await ingestMessage('group', String(event.group_id), event);
-        if (event.message_type === 'private' && event.user_id != null) return await ingestMessage('private', String(event.user_id), event);
+        // user_id 可能为空串而真实发送者在 sender.user_id（私聊/临时会话常见）。
+        // 旧判据 `event.user_id != null` 会把空串放进去，得到非法会话 private:。
+        const privateId = firstNonEmptyId(event.user_id, event.sender?.user_id);
+        if (event.message_type === 'private' && privateId) return await ingestMessage('private', privateId, event);
       } catch (error) {
         forgetInbound(event);
         throw error;
@@ -1193,7 +1668,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
    * 慢启动/切号期间 get_login_info 可能为空或指向别的账号）。
    */
   function handleGroupBan(event) {
-    const evSelfId = String(event.self_id ?? '') || onebot.selfId;
+    const evSelfId = resolveSelfId(event.self_id, onebot.selfId);
     const userId = String(event.user_id ?? '');
     // ⚠️ 2026-11-23 修（P3）：user_id 缺失时不能 fail-open 当成“机器人被禁言”。
     // 某些协议端/通知类型不带 user_id；旧判断 `if (userId && userId !== evSelfId)`
@@ -1207,6 +1682,14 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const chatKey = `group:${String(event.group_id)}`;
     const duration = Number(event.duration) || 0;
     const isBan = event.sub_type === 'ban' && duration > 0;
+    // 2026-12-06（自愈/重复事件专项）：协议端重连会补发同一条 group_ban。
+    // noteMuted 是按「现在 + duration」算到期时刻的，同一通知重放一次就把禁言
+    // 时长往后滚一次（解禁前可能被无限延长）。带 time 的按事件时间精确去重
+    // （5 分钟覆盖重连窗口）；不带 time 的只能短窗口，避免误吞合法的再次禁言。
+    if (markNoticeSeen(recentBanEvents, banNoticeKey(event), event.time != null ? 5 * 60 * 1000 : 10000, 2048)) {
+      logger.debug('app', `群 ${event.group_id} 的重复禁言通知已忽略（${event.sub_type ?? '-'}）`);
+      return;
+    }
     try {
       if (isBan) {
         noteMuted(chatKey, duration);
@@ -1227,10 +1710,24 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     const chatKey = isGroup ? `group:${String(event.group_id)}` : `private:${String(event.user_id)}`;
     const mid = event.message_id;
     if (mid == null) return;
+    // 2026-12-06（自愈/重复事件专项）：撤回通知没有去重时，协议端重连补发一条
+    // group_recall 就会让 onRecall 插件（反撤回）把同一段原文再发一遍。撤回是
+    // 一次性事实 —— 同会话同 mid 只处理一次；存档标记仍然先做（幂等），这样
+    // 首次处理时消息恰好还没入库的极端乱序也能在重放时补上标记。
+    const duplicateRecall = markNoticeSeen(recentRecallEvents, recallNoticeKey(event, chatKey), 5 * 60 * 1000, 2048);
     const marked = store.markRecalled(chatKey, mid);
     if (marked) {
       log(`[撤回] ${chatKey} 消息 #${mid} 已被撤回，后续不再发给模型`);
       emit('chat-update', chatKey);
+    }
+    if (duplicateRecall) {
+      logger.debug('app', `重复的撤回通知已忽略：${chatKey} #${mid}`);
+      return;
+    }
+    // 自己撤自己的消息不触发 onRecall：反撤回插件会把原文再发回群，与撤回意图相反。
+    if (isSelfRecallEvent(event, resolveSelfId(event.self_id, onebot.selfId))) {
+      logger.debug('app', `自身撤回不触发 onRecall：${chatKey} #${mid}`);
+      return;
     }
     // onRecall 钩子：反撤回插件在这里把撤回的消息原文重发回群（2026-10-08 补的触发点）。
     // 无论 store 里有没有标记成功都要发 —— 插件的缓存与 store 是两套记录。
@@ -1268,6 +1765,11 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   server.headersTimeout = 20_000;
 
   function json(res, code, data) {
+    // 2026-12-04：所有 API 响应都带回当前配置世代号。此前只有 GET/POST /api/config
+    // 带，而"换控制台令牌""记群友备注""协议端自动填令牌"等内部 updateConfig 也会
+    // 推进世代 —— 前端还拿旧 rev 去保存，就会在只有一个标签页时误报"另一个标签页
+    // 已修改"。统一在 json() 里写，前端任何一次请求都能把 rev 对齐。
+    try { res.setHeader('X-Config-Rev', String(getConfigVersion())); } catch { /* 头已发送 */ }
     res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
     res.end(JSON.stringify(data));
   }
@@ -1595,7 +2097,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 协议端「一键接入」（连接页注入向导）
     protocolOnboard,
     // 启动组合（0.4.9.3）：console.routes 可追加/覆盖路由表；composition 供 /api/composition 查询
-    components,
+    // components 已在上方（/api/app/quit 依赖）注入一次，这里不再重复。
     composition,
     lifecycle
   });
@@ -1608,8 +2110,11 @@ export function createApp({ log = console.log, desktopPetHost = null, components
   function writeConsoleTokenFile(token) {
     try {
       fs.writeFileSync(path.join(DATA_DIR, 'console-token'), `${token}\n`, { encoding: 'utf8', mode: 0o600 });
+      return { ok: true };
     } catch (error) {
-      log(`[api] ⚠️ 控制台令牌落盘失败（不影响使用，可从设置页复制）：${error?.message ?? error}`);
+      const reason = String(error?.message ?? error);
+      log(`[api] ⚠️ 控制台令牌落盘失败（不影响本进程使用，可从设置页复制）：${reason}`);
+      return { ok: false, reason };
     }
   }
 
@@ -1665,25 +2170,25 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       // 放在统一鉴权之后 —— 不知道旧令牌的本机进程同样调不动它。
       if (pathname === '/api/console-token/regenerate' && method === 'POST') {
         const token = rotateConsoleToken();
-        writeConsoleTokenFile(token);
-        // 2026-11-26 修（P2）：轮换有**两个**持久化目标 —— config.json 与
-        // data/console-token，各自独立写、失败互不影响。旧实现无条件回 {token}，
-        // 但 updateConfig 在磁盘满/占用时只改内存并返回（不抛），于是内存和
-        // console-token 文件是新令牌、config.json 仍是旧令牌：当前进程能用，
-        // 重启后旧令牌复活 —— 用户以为已经吊销的凭据重新生效。
-        // 与 /api/config 同口径：把落盘结果如实回给界面。
+        // 轮换有两个独立持久化目标：config.json 与 data/console-token。
+        // 任一失败都必须如实回报，不能给出「已写入文件」的假承诺。
+        const tokenFile = writeConsoleTokenFile(token);
         const blocked = getConfigWriteBlock();
         const persist = getLastConfigPersist();
-        const saveFailed = !blocked && persist && persist.ok === false;
+        const configFailed = !blocked && !!persist && persist.ok === false;
+        const tokenFileFailed = tokenFile.ok !== true;
+        const saveFailed = configFailed || tokenFileFailed;
+        const failed = [
+          ...(blocked ? [`配置（启动读配置失败：${blocked.code}）`]
+            : configFailed ? [`配置（${persist.reason || '磁盘写入失败'}）`] : []),
+          ...(tokenFileFailed ? [`console-token 文件（${tokenFile.reason || '磁盘写入失败'}）`] : [])
+        ];
         return json(res, 200, {
           token,
           saved: !blocked && !saveFailed,
-          ...(blocked ? {
-            warning: `新令牌已在本进程生效，但没能写入配置（本次启动读取原配置失败：${blocked.code}）。`
-              + '重启后会退回旧令牌，请检查配置目录后重新生成一次。'
-          } : saveFailed ? {
-            warning: `新令牌已在本进程生效，但没能写入配置（${persist.reason || '磁盘写入失败'}）。`
-              + '重启后会退回旧令牌，请检查磁盘空间/权限或杀毒软件占用后重新生成一次。'
+          persisted: { config: !blocked && !configFailed, tokenFile: !tokenFileFailed },
+          ...(failed.length ? {
+            warning: `新令牌已在本进程生效，但没能写入${failed.join('、')}。重启后会退回旧令牌，请检查磁盘空间/权限或杀毒软件占用后重新生成一次。`
           } : {})
         });
       }
@@ -1819,6 +2324,18 @@ export function createApp({ log = console.log, desktopPetHost = null, components
           res.end('Forbidden');
           return;
         }
+        // 2026-12-06（P2）：@data 不能只验“共享 token”，还要验请求来自哪个面板。
+        // Electron 的主进程已用 frame URL 做同一绑定；这里是第二道防线，给
+        // 会带 Referer 的浏览器/面板客户端兜底（面板 iframe 目前是 no-referrer，
+        // 空 Referer 不能仅凭这一点拒绝，否则会打断现有面板）。
+        if (fromData) {
+          const refererId = panelIdFromUrl(req.headers.referer);
+          if (refererId && refererId !== panelId) {
+            res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+            res.end('Forbidden');
+            return;
+          }
+        }
         const idOk = /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(panelId);
         let root = null;
         if (idOk && rest.length) {
@@ -1848,24 +2365,35 @@ export function createApp({ log = console.log, desktopPetHost = null, components
           res.end('Not Found');
           return;
         }
-        try {
-          const data = fs.readFileSync(realFile);
-          const headers = { 'content-type': panelType, 'cache-control': 'no-cache' };
-          if (panelType.startsWith('text/html')) {
-            // CSP 由 panelCsp() 统一给出（见 src/skills/panel.js 的注释：
-            // script-src 'self' 禁内联脚本、frame-ancestors 'self' 允许被设置弹窗嵌）。
-            headers['content-security-policy'] = panelCsp();
-            headers['x-content-type-options'] = 'nosniff';
-            headers['referrer-policy'] = 'no-referrer';
-          }
-          res.writeHead(200, headers);
-          res.end(data);
-          return;
-        } catch {
+        // @data 是插件运行时数据，可能很大且经常变；只对静态面板文件做内存缓存，
+        // 避免一个插件写几十 MB 的 JSON 后被缓存 300 份。@data 仍直接读盘。
+        const file = readStaticFileCached(realFile, { cache: !fromData });
+        if (!file) {
           res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
           res.end('Not Found');
           return;
         }
+        const headers = {
+          'content-type': panelType,
+          'cache-control': 'no-cache',
+          'content-length': String(file.data.length)
+        };
+        if (file.etag) headers.etag = file.etag;
+        if (file.etag && ifNoneMatch(req, file.etag)) {
+          res.writeHead(304, { etag: file.etag, 'cache-control': 'no-cache' });
+          res.end();
+          return;
+        }
+        if (panelType.startsWith('text/html')) {
+          // CSP 由 panelCsp() 统一给出（见 src/skills/panel.js 的注释：
+          // script-src 'self' 禁内联脚本、frame-ancestors 'self' 允许被设置弹窗嵌）。
+          headers['content-security-policy'] = panelCsp();
+          headers['x-content-type-options'] = 'nosniff';
+          headers['referrer-policy'] = 'no-referrer';
+        }
+        res.writeHead(200, headers);
+        res.end(file.data);
+        return;
       }
 
       const fullPath = path.join(UI_DIR, ...clean);
@@ -1876,12 +2404,27 @@ export function createApp({ log = console.log, desktopPetHost = null, components
         res.end('Forbidden');
         return;
       }
-      try {
-        const data = fs.readFileSync(fullPath);
-        const ext = path.extname(fullPath);
-        const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2' };
-        const headers = { 'content-type': types[ext] ?? 'application/octet-stream', 'cache-control': 'no-cache' };
-        if (ext === '.html') {
+      const file = readStaticFileCached(fullPath);
+      if (!file) {
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      const ext = path.extname(fullPath);
+      const types = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.gif': 'image/gif', '.webp': 'image/webp', '.json': 'application/json; charset=utf-8', '.woff2': 'font/woff2' };
+      const headers = {
+        'content-type': types[ext] ?? 'application/octet-stream',
+        'cache-control': 'no-cache',
+        'content-length': String(file.data.length)
+      };
+      if (file.etag) headers.etag = file.etag;
+      // 浏览器刷新/切页会带 If-None-Match；命中就直接 304，不再读盘/发 body。
+      if (file.etag && ifNoneMatch(req, file.etag)) {
+        res.writeHead(304, { etag: file.etag, 'cache-control': 'no-cache' });
+        res.end();
+        return;
+      }
+      if (ext === '.html') {
           // CSP 用 HTTP 头再声明一次：header 里的 frame-ancestors 才生效
           // （meta 版本会被浏览器忽略该指令），同时给不解析 meta 的场景兜底。
           // ⚠️ 口径必须与 index.html 的 meta 版本**逐条一致** —— 双份 CSP 是
@@ -1915,14 +2458,9 @@ export function createApp({ log = console.log, desktopPetHost = null, components
           headers['x-content-type-options'] = 'nosniff';
           headers['referrer-policy'] = 'no-referrer';
         }
-        res.writeHead(200, headers);
-        res.end(data);
-        return;
-      } catch {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-        res.end('Not Found');
-        return;
-      }
+      res.writeHead(200, headers);
+      res.end(file.data);
+      return;
     }
 
     res.writeHead(404);
@@ -2024,11 +2562,13 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // （缓存缺失的新文件/外部删除的文件）。不 await —— 不挡任何启动步骤。
     sessions.reconcileInBackground();
 
-    // 用量档案预热：首次打开用量页的卡顿来自"冷 parse 全部会话文件"
-    //（2290 个 / 178MB 实测 1.3~1.9 秒）。启动后台先预热一次（collectUsageRows
-    // 内部分片让步，不阻塞事件循环），用户点开用量页时档案已就绪，
-    // 只剩窗口过滤（毫秒级）。不 await；失败静默（用量页会自己再算）。
-    collectUsageRows({ range: '7' }).catch(() => {});
+    // 用量预热：首次打开用量页的卡顿来自"冷 parse 全部会话文件 + 冷聚合"。
+    // 启动后台先 collect，再算一份 7 天统计写进结果缓存 —— 用户点开用量页时
+    // 直接命中 3 小时结果缓存，不再现场扫盘。两步都分片让步；不 await。
+    collectUsageRows({ range: '7' })
+      .then(() => buildUsageStats({ range: '7' }))
+      .then((s) => log(`[usage] 统计已后台预热（${Number(s?.totals?.runs) || 0} 次运行）`))
+      .catch((error) => log(`[usage] 后台预热失败（首次打开用量页时会现场重算）：${error?.message ?? error}`));
 
     const skillsReady = (async () => {
       try {
@@ -2109,6 +2649,9 @@ export function createApp({ log = console.log, desktopPetHost = null, components
       try {
         const r = await autoFillProtocol();
         if (r?.applied) log(`[onebot] ${why}：已自动读取协议端配置并重连（账号 ${r.uin || '未知'}）`);
+        // skipped：多开守卫主动放弃（探测到的是别的实例的协议端）。必须原样说出
+        // 原因 —— 否则会落到下面那条"与当前设置一致"，看着像一切正常。
+        else if (r?.skipped) log(`[onebot] ${why}：${r.reason}`);
         else if (r?.found) log(`[onebot] ${why}：探测到协议端配置，与当前设置一致`);
         else log(`[onebot] ${why}：${r?.reason || '未找到协议端配置'}`);
       } catch (error) {
@@ -2250,16 +2793,21 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     orchestrator.startReminderLoop();   // 提醒（闹钟）调度：到点往群里发提醒
     log(`控制台已就绪：http://127.0.0.1:${port}`);
 
-    // ── 用量档案后台预热（2026-09-22）────────────────────────────────────
-    // 首次打开用量页要先把全部会话文件解析一遍（实测 170MB ≈ 3.1 秒）——
-    // 启动后闲置时先付掉，用户点「今日」就不用等。延迟 8 秒避开启动高峰
-    // （插件加载 / 价格表 / 遥测都挤在头几秒），解析本身分片让步不阻塞事件循环。
-    const usageWarmTimer = setTimeout(() => {
-      warmUsageArchive()
-        .then((r) => { if (r) log(`[usage] 用量档案已后台预热（${r.files} 个会话，${r.ms}ms）`); })
-        .catch((error) => log(`[usage] 后台预热失败（首次打开用量页时会现场重算）：${error?.message ?? error}`));
-    }, 8000);
-    usageWarmTimer.unref?.();
+    // ── 数据目录维护：重复的损坏隔离副本（2026-12-05）────────────────────
+    // 历史上坏文件会被反复隔离成 `.corrupt-*`，但没人清理；实测一台机器 58 个
+    // 副本 / 215MB，其中大量是完全相同的重复份。这里只删“同原文件 + 同 sha256”
+    // 的旧副本（保留最新一份），不碰有效文件，也不碰内容不同的隔离文件。
+    // 延迟 12 秒：避开启动高峰；10 分钟内的文件不处理，避开正在写入的窗口。
+    if (dataJanitorTimer) clearTimeout(dataJanitorTimer);
+    dataJanitorTimer = setTimeout(() => {
+      dataJanitorTimer = null;
+      try {
+        dedupeCorruptBackups({ log });
+      } catch (error) {
+        log(`[data] 清理重复损坏备份失败（已忽略）：${error?.message ?? error}`);
+      }
+    }, 12_000);
+    dataJanitorTimer.unref?.();
 
     // ── 数据盘空间巡检（2026-10-16 外部审查 #9）──────────────────────────
     // 应用本体原来没有任何磁盘满处理：写不进去时只会看到一串次级错误，真正的
@@ -2403,6 +2951,8 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     try { cacheWarm?.stop?.(); } catch { /* ignore */ }
     if (obPortPollTimer) clearInterval(obPortPollTimer);
     if (diskPatrolTimer) clearInterval(diskPatrolTimer);
+    if (dataJanitorTimer) clearTimeout(dataJanitorTimer);
+    dataJanitorTimer = null;
     // 退出前停掉遥测与价格表轮询（2026-09-25 补）：headless 模式 stop() 后进程若
     // 继续存活，这两个定时器会照常发起网络请求。
     try { stopTelemetryLoop(); } catch { /* ignore */ }
@@ -2410,7 +2960,7 @@ export function createApp({ log = console.log, desktopPetHost = null, components
     // 索引缓存立刻落盘：正常运行中靠防抖（5s），退出前必须写一次，
     // 否则最后的会话变动丢失、下次启动要靠后台对账补（慢路径）
     sessions.flushIndexCache();
-    // 消息存档的延迟落盘也要立刻兑现（报告3 M5）：saveChat 现在按会话节流 300ms，
+    // 消息存档的延迟落盘也要立刻兑现（报告3 M5）：saveChat 现在按会话节流 1s，
     // 退出前不 flush 就会丢掉"刚看到消息就关程序"那最后几百毫秒的聊天记录。
     try { store.flushPendingSaves(); } catch { /* 退出路径上不再抛 */ }
     // 关闭所有 SSE 长连接，避免 server.close() 一直等它们

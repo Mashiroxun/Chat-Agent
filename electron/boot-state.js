@@ -133,7 +133,9 @@ export function readRenderConfig(dataDir) {
   const file = renderConfigPath(dataDir);
   try {
     if (!file) return {};
-    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    // 2026-12-13（W1）：兼容旧批处理写出的 UTF-8 BOM。JSON.parse 不认 BOM，
+    // 会把整份配置当空对象 → hwVideoDecode 丢失，切软解看起来没生效。
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
     return parsed && typeof parsed === 'object' ? parsed : {};
   } catch { return {}; }
 }

@@ -347,11 +347,33 @@ function closeModelModal(overlay) {
   }
   /* 平滑退场：遮罩淡出 + 面板下沉缩小，动画结束后再移除 DOM。
      与入场 popIn 对称，避免"砰"地消失。
-     （.closing 已在上面还焦点之前挂好，见那段注释。） */
+     （.closing 已在上面还焦点之前挂好，见那段注释。）
+     ⚠️ 2026-12-09 动画审查修复（第二轮 N1）：**必须只认 .model-modal 自己的动画**。
+        animationend 是**冒泡**事件。旧写法 `modal.addEventListener('animationend', finish,
+        { once: true })` 挂在弹窗主体上，弹窗内部任何有限时长子动画结束都会冒泡上来
+        触发 finish() → overlay.remove()，把 popOut / 遮罩 fadeOut 当场砍掉。
+        会冒泡的子动画包括：
+          · `.checkbox-row input:checked { checkPop 180ms }` —— 在弹窗里勾复选框
+          · `.member-table tr { itemIn 180ms }` —— 白名单 / 模型列表的行
+          · `.collapsible[open] > *:not(summary) { pageIn 180ms }` —— 折叠面板
+          · `.session-item.new-item / .chat-item.new-item { itemIn 260ms }`
+        典型触发：勾完复选框立刻按 Esc → checkPop 还没结束就冒泡 → 弹窗在 popOut
+        播到一半被移除，遮罩淡出一帧都没播。更普遍的是 member-table tr 的 itemIn 与
+        model-modal 的 popOut 同为 180ms，子元素事件先派发 → 遮罩淡出被完全跳过。
+        这就是"弹窗关闭有时有淡出、有时砰地消失"的随机性来源。
+        同时去掉 `{ once: true }`：冒泡上来的子动画事件若被 once 消耗掉，
+        真正的 popOut 结束时就没人监听了。改为命中后手动解绑。 */
   const modal = overlay.querySelector('.model-modal');
   let done = false;
   const finish = () => { if (!done) { done = true; overlay.remove(); } };
-  if (modal) modal.addEventListener('animationend', finish, { once: true });
+  if (modal) {
+    const onAnimEnd = (e) => {
+      if (e.target !== modal) return;              // 只认 .model-modal 自己的 popOut
+      modal.removeEventListener('animationend', onAnimEnd);
+      finish();
+    };
+    modal.addEventListener('animationend', onAnimEnd);
+  }
   setTimeout(finish, 400);   // 兜底：动画被 prefers-reduced-motion 压掉时也能关掉
 }
 
@@ -898,7 +920,9 @@ function openPersonaCreateModal(target = {}) {
     foot: `<button class="btn" id="persona-add-cancel">取消</button>
            <button class="btn btn-primary" id="persona-add-apply">${isEdit ? '保存修改' : '确认添加'}</button>`
   });
-  overlay.querySelector('#persona-add-cancel').addEventListener('click', () => closeModelModal(overlay));
+  // 2026-12-04（第二批 A5）：取消与 ×/Esc/遮罩走同一条脏数据守卫 —— 原实现直接
+  // closeModelModal 绕过守卫，同一份输入点「取消」静默丢弃、点 × 却被问"丢弃修改吗"。
+  overlay.querySelector('#persona-add-cancel').addEventListener('click', () => overlay.__requestClose());
   // ── 拖入 txt/md 自动读取 ──
   // 目标是「角色设定」textarea 本身（用户直觉就是往文本框里丢文件）。
   // dragover 必须 preventDefault 才允许 drop；高亮态挂在 textarea 上，离开/放下即撤。
@@ -1034,11 +1058,13 @@ function openModelConfigModal() {
         <div class="field"><label>接口地址（Base URL）</label>
           <div style="display:flex;gap:8px">
             <input type="text" id="mc-baseurl" readonly value="${esc(c.api?.baseUrl || '')}" style="flex:1" />
-            <button class="btn btn-small" id="mc-fetch-models" type="button" title="从当前提供商的端点自动拉取可用模型列表（使用已保存的 API Key；新输入未保存的 Key 不参与）">⟳ 拉取模型</button>
+            <!-- 2026-12-04（第二批 A7）：原 title 说"新输入的 Key 不参与"，现已改为
+                 本次请求优先用输入框里的明文 Key（不落盘），title 同步更新。 -->
+            <button class="btn btn-small" id="mc-fetch-models" type="button" title="从当前提供商端点拉取模型列表；若上方密钥框里填了新 Key，本次拉取会用它（无需先保存，但配置仍需点保存才会落盘）">⟳ 拉取模型</button>
           </div></div>
         <div class="field"><label>密钥（API Key）</label>
           <div style="display:flex;gap:8px">
-            <input type="password" id="mc-apikey" value="${esc((currentProvider?.hasKey || c.api?.apiKey) ? '******' : '')}" placeholder="输入新 Key 可替换；留空保持不变" autocomplete="new-password" style="flex:1" />
+            <input type="password" id="mc-apikey" data-secret="1" value="" placeholder="${(currentProvider?.hasKey || c.api?.hasKey) ? '已保存，留空不修改；输入新 Key 可替换' : '输入 API Key'}" autocomplete="new-password" style="flex:1" />
             <button class="btn btn-small" id="mc-apikey-toggle" type="button">显示</button>
             <button class="btn btn-small btn-danger" id="mc-apikey-clear" type="button" title="清除已保存的 API Key（留空保存并不会清除，必须点这个按钮）">清除</button>
           </div></div>
@@ -1157,6 +1183,17 @@ function openModelConfigModal() {
       if (await qaConfirm('还没有提供商，无法拉取模型。\n\n现在去「模型管理」添加提供商吗？')) scheduleOpenModelManage();
       return;
     }
+    // 2026-12-04（第二批 A7）：把弹窗里**当前输入**的 Key 一次性传给后端做拉取。
+    // 后端 src/routes/providers.js:156 早已支持 body.apiKey 显式明文（且有 SSRF 校验），
+    // 只是前端一直没传 —— 导致用户粘贴新 Key 后直接点拉取，却用旧 Key 请求，
+    // 得到"端点没有返回模型"的假失败，必须先保存→关弹窗→重开才能拉。
+    // 这里**不改后端、不改保存逻辑**：Key 仅在本次请求里使用，落盘仍需点「保存」。
+    const keyInput = overlay.querySelector('#mc-apikey');
+    const typedKey = cleanSecretValue(keyInput?.value);
+    // 与「测试连通性」(同文件 :1376) 同口径：点「显示」按钮读出的已存明文不算用户输入，
+    // 否则拿旧 Key 打新服务商会报"key 不对"，与本次修复要解决的假失败同类。
+    const revealedKey = cleanSecretValue(keyInput?.dataset?.revealedValue);
+    const explicitKey = (typedKey && typedKey !== revealedKey) ? typedKey : '';
     // 加载态统一走 qaBtnBusy：只加 spinner + .is-loading，不改文案
     // （旧写法把文字换成「拉取中…」再换回硬编码的「⟳ 拉取模型」，换字瞬间会横向跳）
     qaBtnBusy(btn, true);
@@ -1164,10 +1201,15 @@ function openModelConfigModal() {
       const r = await api('/api/providers/fetch-models', {
         timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
-        body: JSON.stringify({ baseUrl: provider.baseURL, providerId: provider.id })
+        body: JSON.stringify({
+          baseUrl: provider.baseURL,
+          providerId: provider.id,
+          ...(explicitKey ? { apiKey: explicitKey } : {})
+        })
       });
       if (!(r.models || []).length) {
-        qaAlert('端点没有返回任何模型。\n请检查 Base URL / API Key 是否正确（新 Key 要先保存才会用于拉取）。');
+        qaAlert('端点没有返回任何模型。\n请检查 Base URL / API Key 是否正确' +
+          (explicitKey ? '（本次用的是你刚输入、尚未保存的 Key）' : '（可先在上方输入新 Key 再拉取）') + '。');
         return;
       }
       openModelAddModal(provider.baseURL, '', r.models || [], provider.id);
@@ -1230,8 +1272,11 @@ function openModelConfigModal() {
     const hint = overlay.querySelector('#mc-vision-hint');
     if (!btn || btn.disabled) return;
     const pid = String(state.config?.api?.provider || c.api?.provider || '').trim();
-    btn.disabled = true;
-    btn.textContent = '检测中…';
+    // 2026-12-12（P2-8）：原来换成「检测中…」→ 按钮从「检测图片输入」6 字缩成 4 字，
+    // 弹窗里那一行横跳。改走 01-base.css:759 的加载态契约：原文案 + spinner。
+    // ⚠️ SSE 侧（02-sse-sessions.js 的 vision-scan 监听）必须同步改掉 —— 它原来也会
+    // 把文案换回「检测中…」，只改这里等于扫描一开始又跳一次。
+    qaBtnBusy(btn, true);
     if (hint) hint.textContent = '扫描中…（会真实请求每个模型，请稍候）';
     try {
       await api('/api/vision/scan', {
@@ -1239,8 +1284,7 @@ function openModelConfigModal() {
         body: JSON.stringify(pid ? { providerIds: [pid] } : {})
       });
     } catch (error) {
-      btn.disabled = false;
-      btn.textContent = '检测图片输入';
+      qaBtnBusy(btn, false);
       if (hint) hint.textContent = `失败：${error?.message ?? error}`;
     }
   });
@@ -1263,15 +1307,25 @@ function openModelConfigModal() {
     const pickedV = overlay.querySelector('#mc-picked').value;
     return pickedV ? String(pickedV).split('|||')[0] : (c.api?.provider || '');
   };
+  const mcKeyInput = overlay.querySelector('#mc-apikey');
+  mcKeyInput.addEventListener('input', () => {
+    const before = String(mcKeyInput.value || '');
+    const cleaned = cleanSecretValue(before);
+    if (cleaned === before) return;
+    const pos = mcKeyInput.selectionStart ?? cleaned.length;
+    mcKeyInput.value = cleaned;
+    try { mcKeyInput.setSelectionRange(Math.max(0, pos - 6), Math.max(0, pos - 6)); } catch { /* ignore */ }
+  });
   overlay.querySelector('#mc-apikey-toggle').addEventListener('click', async () => {
-    const input = overlay.querySelector('#mc-apikey');
+    const input = mcKeyInput;
     const btn = overlay.querySelector('#mc-apikey-toggle');
     const show = input.type === 'password';
     if (show) {
       // 用户已经粘贴了新 Key：只切明文，绝不回填服务端旧值。
       // 旧实现无条件 input.value = r.apiKey，直接把新 Key 静默吞掉。
-      const typed = String(input.value || '');
-      if (typed && typed !== '******') {
+      const typed = cleanSecretValue(input.value);
+      if (typed) {
+        input.value = typed;
         input.type = 'text';
         btn.textContent = '隐藏';
         return;
@@ -1286,7 +1340,7 @@ function openModelConfigModal() {
         //   真实的空状态被写成字面量「（无）」，之后所有请求 401，界面还提示"已保存"。
         //   改用 placeholder：看得见、但不会被读成用户输入。
         input.value = String(r.apiKey || '');
-        input.placeholder = r.apiKey ? '' : '（无）';
+        input.placeholder = r.apiKey ? '已保存，留空不修改' : '（无）';
         // 2026-11-12：记下"这个值是从服务端读出来的已存 Key" —— 测试/保存遇到
         //   与它相等的输入一律视为未修改，防止已存 Key 被当新 Key 提交到
         //   另一家提供商（见上方三连 bug 注释）。用户随后编辑过（值变了）则失效。
@@ -1300,10 +1354,17 @@ function openModelConfigModal() {
         btn.textContent = '隐藏';
       } catch (e) { qaAlert(`读取密钥失败：${e.message}`); }
     } else {
+      // 用户输入新 Key 后点「隐藏」时保留新值；显示的旧 Key 原样时清空回
+      // placeholder，避免再次输入把掩码前缀带进 value。
+      const real = input.dataset.revealedValue || '';
+      const current = input.value || '';
       input.type = 'password';
-      // 2026-10-23 修复：不再无条件写 '******'。用户输入新 Key 后点「隐藏」时，
-      // 旧代码把新值覆盖成掩码，而保存把 '******' 当"不修改" → 新 Key 静默丢失。
-      // 只切 type 即可（原值本就显示为圆点）；空串与新输入都保持原样。
+      if (real && current === real) {
+        input.value = '';
+        input.placeholder = '已保存，留空不修改';
+        delete input.dataset.revealedValue;
+        delete input.dataset.revealedPid;
+      }
       btn.textContent = '显示';
     }
   });
@@ -1358,11 +1419,11 @@ function openModelConfigModal() {
       const pickedProv = (state.providers || []).find((x) => x.id === pickedPid);
       const model = picked ? pickedModel : (c.api?.model || '');
       const keyInput = overlay.querySelector('#mc-apikey');
-      const raw = (keyInput.value || '').trim();
+      const raw = cleanSecretValue(keyInput.value);
       // 2026-11-12（三连 bug ③）：与「显示」读出的已存 Key 相等的输入视为未修改 ——
       //   否则显示过的明文会被当成用户输入显式提交，拿旧 Key 打新服务商必报 key 不对。
-      const revealed = (keyInput.dataset.revealedValue || '').trim();
-      const apiKey = (raw && raw !== '******' && raw !== revealed) ? raw : '';
+      const revealed = cleanSecretValue(keyInput.dataset.revealedValue);
+      const apiKey = (raw && raw !== revealed) ? raw : '';
       const r = await api('/api/providers/test-chat', {
         timeoutMs: 20000,   // 模型端点挂起时不能让按钮永久转圈（R13 P2）
         method: 'POST',
@@ -1381,7 +1442,8 @@ function openModelConfigModal() {
     qaBtnBusy(btn, false);
   });
 
-  overlay.querySelector('#mc-cancel').addEventListener('click', () => closeModelModal(overlay));
+  // 2026-12-04（第二批 A5）：同上，统一走脏数据守卫
+  overlay.querySelector('#mc-cancel').addEventListener('click', () => overlay.__requestClose());
   overlay.querySelector('#mc-save').addEventListener('click', async () => {
     const patch = {
       vision: overlay.querySelector('#mc-vision').checked,
@@ -1412,13 +1474,13 @@ function openModelConfigModal() {
     //    （「显示」走 /api/providers/key 读的是提供商那一份），「测试连通性」也
     //    还是用旧 Key。清除按钮早就走了 providers/set-key，只有保存这条漏了 ——
     //    两条路径必须对称。
-    const raw = (overlay.querySelector('#mc-apikey').value || '').trim();
+    const raw = cleanSecretValue(overlay.querySelector('#mc-apikey').value);
     // 2026-11-12（三连 bug ③）：与「显示」读出的已存 Key 相等的输入视为未修改，
     //   防止旧提供商的 Key 被写进新提供商（配置污染）。
-    const revealedRaw = (overlay.querySelector('#mc-apikey').dataset.revealedValue || '').trim();
+    const revealedRaw = cleanSecretValue(overlay.querySelector('#mc-apikey').dataset.revealedValue);
     // 2026-10-23：除掩码外，再把旧版残留的占位符「（无）」一起挡掉 ——
     //   即使某处（旧缓存 / 粘贴）把它塞进了 value，也不会被当成真 Key 落盘。
-    const newKey = (raw && raw !== '******' && raw !== '（无）' && raw !== revealedRaw) ? raw : '';
+    const newKey = (raw && raw !== '（无）' && raw !== revealedRaw) ? raw : '';
     // 目标提供商：本次新选的模型目录优先（可能换了家），否则用当前生效的那个
     const keyPid = picked ? String(picked).split('|||')[0] : (c.api?.provider || '');
     if (newKey && !keyPid) patch.apiKey = newKey;
@@ -1475,7 +1537,7 @@ async function refreshProvidersState() {
  *
  * @returns {Promise<boolean>} true = 已自动选定 / 已弹出选择器
  */
-async function autoPickMainModelIfNeeded() {
+async function autoPickMainModelIfNeeded({ allowPicker = true } = {}) {
   const cfg = state.config || {};
   if (String(cfg.api?.model || '').trim()) return false;
   // 兜底：state.providers 可能因 loadSettings 的慢路径尚未刷新（见 refreshProvidersState 注释）
@@ -1499,6 +1561,13 @@ async function autoPickMainModelIfNeeded() {
       if (hint) hint.textContent = `已自动选用模型：${pick.model}（随时可在「模型配置」里更换）`;
     } catch { /* 自动选失败就退回让用户手动选 */ }
     return true;
+  }
+  // 2026-12-04（C7）：关闭弹窗时的兜底**不得再开新弹窗** —— 用户刚点了「关闭」/Esc，
+  //   退场后立刻冒出「选择模型」就是"关了又来一层"。多模型时只提示去哪选，
+  //   选定动作交回用户（添加/拉取成功的路径仍走 allowPicker=true，就地弹选择器）。
+  if (!allowPicker) {
+    setHintText('#provider-hint', `模型目录里有 ${all.length} 个模型，还没选定主模型 —— 在「模型与密钥」里选一个即可。`);
+    return false;
   }
   openModelPicker();
   return true;
@@ -1935,7 +2004,8 @@ function openModelAddModal(baseUrl, apiKey, remoteModels, knownProviderId) {
   renderLeft();
   renderRight();
 
-  overlay.querySelector('#ma-cancel').addEventListener('click', () => closeModelModal(overlay));
+  // 2026-12-04（第二批 A5）：同上，统一走脏数据守卫
+  overlay.querySelector('#ma-cancel').addEventListener('click', () => overlay.__requestClose());
   overlay.querySelector('#ma-apply').addEventListener('click', async () => {
     // 2026-11-25（bug #7）：勾选来源改为 Set ∪ 当前 DOM（DOM 兼容直接置 .checked
     // 的老调用方/测试），不再只认当前可见的 DOM —— 否则重绘后跨厂商勾选全丢。
@@ -1962,9 +2032,30 @@ function openModelAddModal(baseUrl, apiKey, remoteModels, knownProviderId) {
       // 元素会在 catch 里二次抛错（未处理 rejection）。改写存活的 #provider-hint。
       setHintText('#provider-hint', `已加入 ${newModels.length} 个模型。`);
       await loadSettings();
+      // 2026-12-04（C4）：加入成功的反馈原来只写设置页的 #provider-hint —— 此时
+      //   「模型与密钥」弹窗还开着，那行字被遮在背后，弹窗里也仍显示旧模型，
+      //   用户会以为"加了没生效"并重复添加。有弹窗时就地回写它自己的字段，
+      //   并用 toast 把结果送到最上层；回填成功就不再弹第三层「选择模型」。
+      const hit = (state.providers || []).find((p) => Array.isArray(p.models) && p.models.includes(newModels[0]));
+      const mcPick = document.querySelector('#mc-model-pick');
+      const mcPicked = document.querySelector('#mc-picked');
+      let filled = false;
+      if (hit && mcPick && mcPicked) {
+        mcPick.value = (hit.modelNames || {})[newModels[0]] || newModels[0];
+        mcPicked.value = `${hit.id}|||${newModels[0]}`;
+        const mcBase = document.querySelector('#mc-baseurl');
+        if (mcBase) mcBase.value = hit.baseURL || '';
+        filled = true;
+      }
+      try {
+        window.qaToast?.(filled
+          ? `已加入 ${newModels.length} 个模型，并选用「${mcPick.value}」—— 点保存后生效`
+          : `已加入 ${newModels.length} 个模型`);
+      } catch { /* toast 不可用不影响主流程 */ }
       // 2026-10-18：补拉模型之后同样把"选主模型"这步收掉（单模型自动选定 /
       // 多模型弹选择器）—— "先建提供商、后拉模型"是新手最常见的路径。
-      await autoPickMainModelIfNeeded();
+      // 已就地回填时不重复弹选择器（C4）。
+      if (!filled) await autoPickMainModelIfNeeded();
     } catch (e) {
       setHintText('#provider-hint', `加入失败：${e.message}`);
       closeModelModal(overlay);
@@ -2057,13 +2148,15 @@ function openModelManageModal() {
       <div class="field"><label>API 协议</label>
         <div style="display:flex;gap:8px">
           <select id="mg-protocol" style="flex:1">${qaProtocolSelectHtml(p.apiProtocol || 'openai')}</select>
-          <button class="btn btn-small" id="mg-protocol-save" type="button" title="保存协议修改（改完立即对下一次对话生效）">保存</button>
+          <!-- 2026-12-04（第二批 A6）：下拉 change 已自动保存，这颗按钮只做"确认当前值"。
+               原名「保存」让人以为下拉改完还没存、必须再点一次；改名并写清幂等语义。 -->
+          <button class="btn btn-small" id="mg-protocol-save" type="button" title="确认当前协议值（下拉一改就已自动保存，此按钮可重复点，不会有任何副作用）">确认协议</button>
           <span id="mg-protocol-state" style="font-size:11px;align-self:center;white-space:nowrap"></span>
         </div>
         <div class="hint" style="margin-top:4px">默认 OpenAI (Chat Completions)。多数中转站无需改动；直连 Claude / Gemini 官方端点才需要换。拉取模型与连通性测试都会按此协议走。</div></div>
       <div class="field"><label>API Key</label>
         <div style="display:flex;gap:8px">
-          <input type="password" id="mg-apikey" value="${esc(p.hasKey ? '******' : '')}" readonly placeholder="${p.hasKey ? '' : '（未保存）'}" style="flex:1" />
+          <input type="password" id="mg-apikey" value="" readonly placeholder="${p.hasKey ? '已保存（点击显示查看）' : '（未保存）'}" style="flex:1" />
           <button class="btn btn-small" id="mg-apikey-toggle" type="button">显示</button>
           <button class="btn btn-small btn-danger" id="mg-apikey-clear" type="button" title="清除已保存的 API Key">清除密钥</button>
         </div></div>
@@ -2090,11 +2183,13 @@ function openModelManageModal() {
         const r = await api(`/api/providers/key?providerId=${encodeURIComponent(p.id)}`);
         if (show) {
           input.type = 'text';
-          input.value = String(r.apiKey || '（无）');
+          input.value = String(r.apiKey || '');
+          input.placeholder = r.apiKey ? '已保存（点击显示查看）' : '（无）';
           btn.textContent = '隐藏';
         } else {
           input.type = 'password';
-          input.value = p.hasKey ? '******' : '';
+          input.value = '';
+          input.placeholder = p.hasKey ? '已保存（点击显示查看）' : '（未保存）';
           btn.textContent = '显示';
         }
       } catch (e) {
@@ -2147,13 +2242,16 @@ function openModelManageModal() {
     const protocolSaveBtn = right.querySelector('#mg-protocol-save');
     const protocolSel = right.querySelector('#mg-protocol');
     let protocolBusy = false;
-    const paintTip = (text, color) => {
+    // 2026-12-04（第二批 A6）：保存状态改为**持久显示**直到下次修改 —— 原实现
+    // 2.6 秒后清空，用户关掉弹窗再回来无从确认"我那次修改到底存没存"。
+    // 只在"已是当前值"这种中性提示上保留短时显示（那是点确认按钮的即时回执）。
+    const paintTip = (text, color, persistent = false) => {
       const tip = right.querySelector('#mg-protocol-state');
       if (!tip) return;
       tip.textContent = text;
       tip.style.color = color;
       clearTimeout(right.__protocolTipTimer);
-      if (text) {
+      if (text && !persistent) {
         right.__protocolTipTimer = setTimeout(() => {
           const t = right.querySelector('#mg-protocol-state');
           if (t) t.textContent = '';
@@ -2181,15 +2279,15 @@ function openModelManageModal() {
           // 后端没按我们给的值存（归一化/回落）→ 重画，让界面显示事实
           renderLeft();
           renderRight();
-          paintTip(`已保存为 ${now}`, 'var(--muted)');
+          paintTip(`已保存为 ${now}`, 'var(--muted)', true);
         } else {
-          paintTip('已保存 ✓', 'var(--green)');
+          paintTip('已保存 ✓', 'var(--green)', true);
         }
         done = true;
         // state.config 里的 providers 也顺手对齐（后台，不挡这次交互）
         loadSettings();
       } catch (e) {
-        paintTip('保存失败', 'var(--red, #e5484d)');
+        paintTip('保存失败', 'var(--red, #e5484d)', true);
         qaAlert(`保存协议失败：${e.message}`);
       } finally {
         protocolBusy = false;
@@ -2258,11 +2356,15 @@ function openModelManageModal() {
     renderLeft();
     renderRight();
   }).catch(() => { /* 内部已兜底；这里只保证链上异常不会变成 unhandledRejection */ });
+  // 2026-12-04（C7）：关闭后的收尾统一挂到 __onClose —— 原来只绑在「关闭」按钮上，
+  //   ×/Esc/点遮罩三条路径（都汇合到 closeModelModal）会静默跳过，留下"目录里有模型
+  //   但主模型为空"的半成品；而「关闭」那条又会弹出第三层「选择模型」。
+  //   现在四条路径执行同一套兜底，且 allowPicker:false 保证不再新开弹窗。
+  overlay.__onClose = () => {
+    autoPickMainModelIfNeeded({ allowPicker: false }).catch(() => { /* 兜底失败不打扰用户 */ });
+  };
   overlay.querySelector('#mg-close').addEventListener('click', () => {
     closeModelModal(overlay);
-    // 关闭时兜底：目录里已有模型但还没选主模型（比如旧版本添加完没接着选）→
-    // 自动选定 / 弹选择器，别让用户停在这个半成品状态（2026-10-18）。
-    autoPickMainModelIfNeeded();
   });
 }
 
@@ -2294,8 +2396,8 @@ async function runFirstTimeGuide() {
     manualBtn.style.boxShadow = '0 0 0 3px var(--accent)';
     setTimeout(() => { manualBtn.style.boxShadow = ''; }, 2500);
   };
-  if (!baseUrl) { qaAlert('请先填写「接口地址（Base URL）」—— 服务商给你的网址，例如 https://api.deepseek.com/v1'); return; }
-  if (!apiKey) { qaAlert('请先填写「密钥（API Key）」—— 在服务商网站的密钥管理页创建，sk- 开头的那一串'); return; }
+  if (!baseUrl) { qaFieldError($('#fg-baseurl'), '请先填写「接口地址（Base URL）」—— 服务商给你的网址，例如 https://api.deepseek.com/v1'); return; }
+  if (!apiKey) { qaFieldError($('#fg-apikey'), '请先填写「密钥（API Key）」—— 在服务商网站的密钥管理页创建，sk- 开头的那一串'); return; }
   if (!btn) return;
   btn.disabled = true;
   btn.textContent = '正在连接…';
@@ -2361,13 +2463,13 @@ function openProviderAddModal(onDone) {
       <div class="field"><label>API 协议</label>
         <select id="pa-protocol" style="width:100%">${qaProtocolSelectHtml('openai')}</select>
         <div class="hint" style="margin-top:4px">默认 OpenAI (Chat Completions)，多数中转站对各家模型都提供该兼容协议。此项不总与模型相关联——直连 Claude / Gemini 官方端点时才需要选对应协议，选中会自动填官方地址。Mistral 官方 API 本身就是 OpenAI 兼容格式。</div></div>
-      <div class="field"><label>Base URL</label>
+      <div class="field"><label for="pa-baseurl">Base URL（必填）</label>
         <div style="display:flex;gap:8px">
-          <input type="text" id="pa-baseurl" placeholder="例如 https://api.deepseek.com/v1" style="flex:1" />
+          <input type="text" id="pa-baseurl" required aria-required="true" placeholder="例如 https://api.deepseek.com/v1" style="flex:1" />
           <button class="btn btn-small" id="pa-fetch" type="button" title="用本弹窗里填的 Base URL + API Key 从端点拉取可用模型列表，勾选后随「添加」一并保存（无需先建提供商）">⟳ 拉取模型</button>
         </div></div>
-      <div class="field"><label>API Key</label>
-        <input type="password" id="pa-apikey" placeholder="sk-..." autocomplete="new-password" style="width:100%" /></div>
+      <div class="field"><label for="pa-apikey">API Key（必填）</label>
+        <input type="password" id="pa-apikey" required aria-required="true" placeholder="sk-..." autocomplete="new-password" style="width:100%" /></div>
       <div class="field"><label>模型 id（可先留空；填好上方两项后点「⟳ 拉取模型」自动勾选）</label>
         <div id="pa-fetched-box"></div>
         <div id="pa-model-rows"></div>
@@ -2412,7 +2514,7 @@ function openProviderAddModal(onDone) {
     const baseUrl = overlay.querySelector('#pa-baseurl').value.trim();
     const apiKey = overlay.querySelector('#pa-apikey').value.trim();
     const apiProtocol = overlay.querySelector('#pa-protocol').value;
-    if (!baseUrl) { qaAlert('请先填写 Base URL，再拉取模型列表'); return; }
+    if (!baseUrl) { qaFieldError(overlay.querySelector('#pa-baseurl'), '请先填写 Base URL，例如 https://api.deepseek.com/v1，再拉取模型列表'); return; }
     if (!apiKey) { qaAlert('请先填写 API Key（拉取模型列表需要密钥鉴权）'); return; }
     // 只加 spinner，不改文案（换字会让同一行的输入框/按钮横向跳动）
     qaBtnBusy(btn, true);
@@ -2457,7 +2559,8 @@ function openProviderAddModal(onDone) {
   }
   renderRows();
   overlay.querySelector('#pa-add-row').addEventListener('click', () => { rows.push({ id: '', name: '' }); renderRows(); });
-  overlay.querySelector('#pa-cancel').addEventListener('click', () => closeModelModal(overlay));
+  // 2026-12-04（第二批 A5）：同上，统一走脏数据守卫
+  overlay.querySelector('#pa-cancel').addEventListener('click', () => overlay.__requestClose());
   overlay.querySelector('#pa-confirm').addEventListener('click', async (ev) => {
     // ── 防连点（2026-11-16 审查修复）──
     // 这条异步链是 POST /api/providers → refreshProvidersState → loadSettings →
@@ -2479,8 +2582,8 @@ function openProviderAddModal(onDone) {
       ...fetched.filter((m) => m.checked).map((m) => ({ id: m.id, name: m.name || m.id })),
       ...rows.map((r) => ({ id: r.id.trim(), name: (r.name || r.id).trim() })).filter((m) => m.id)
     ].filter((m) => !seen.has(m.id) && seen.add(m.id));
-    if (!baseUrl) { qaBtnBusy(btn, false); qaAlert('请填写 Base URL'); return; }
-    if (!apiKey) { qaBtnBusy(btn, false); qaAlert('请填写 API Key（提供商必须带密钥才能测试连通性）'); return; }
+    if (!baseUrl) { qaBtnBusy(btn, false); qaFieldError(overlay.querySelector('#pa-baseurl'), '请填写 Base URL，例如 https://api.deepseek.com/v1'); return; }
+    if (!apiKey) { qaBtnBusy(btn, false); qaFieldError(overlay.querySelector('#pa-apikey'), '请填写 API Key（提供商必须带密钥才能测试连通性）'); return; }
     // ⚠️ 这里曾经强制要求至少填一个模型 id，与上面标签写的「可先留空」自相矛盾，
     //    更致命的是它构成了死循环：「拉取模型列表」按钮只在**已存在的提供商**里，
     //    于是新用户没有模型 id 就建不了提供商 → 永远点不到拉取按钮。
@@ -2783,6 +2886,14 @@ async function saveConfig({ quiet = false } = {}) {
     }
     return n;
   };
+  // 密钥读取：空串/纯掩码 = 保持不变；去掉旧掩码前缀。正在输入中的框返回空，
+  // 避免 beforeunload / 其它字段保存把半截 Key 落盘（失焦的 change 才提交）。
+  const secretVal = (sel) => {
+    const node = el(sel);
+    if (!node) return '';
+    if (document.activeElement === node) return '';
+    return cleanSecretValue(node.value);
+  };
   const sec = state.settingsSection || 'api';
 
   const patch = {};
@@ -2886,12 +2997,20 @@ async function saveConfig({ quiet = false } = {}) {
   }
 
   if (sec === 'api' || sec === 'search') {
-    // 搜索 API Key：****** = 保持原 Key 不变；明文或新输入才更新
-    const enteredDsKey = val('#cfg-ds-searchkey', '').trim();
-    const enteredZhipuKey = val('#cfg-zhipu-key', '').trim();
-    const enteredBochaKey = val('#cfg-bocha-key', '').trim();
-    const enteredBaiduKey = val('#cfg-baidu-key', '').trim();
-    const enteredMetasoKey = val('#cfg-metaso-key', '').trim();
+    // 2026-12-06（P2）：cacheWarm 与设置表单同一保存链（原先控件另发一条 POST，
+    // 与整段保存并发同 rev，容易被误判为 409 / 开关回弹）。
+    patch.cacheWarm = {
+      ...(c.cacheWarm || {}),
+      enabled: chk('#cfg-cachewarm', c.cacheWarm?.enabled === true),
+      intervalMin: num('#cfg-cachewarm-interval', c.cacheWarm?.intervalMin ?? 10, { min: 1, max: 1440 }) || 10
+    };
+
+    // 搜索 API Key：空串/纯掩码 = 保持原 Key 不变；明文或新输入才更新
+    const enteredDsKey = secretVal('#cfg-ds-searchkey');
+    const enteredZhipuKey = secretVal('#cfg-zhipu-key');
+    const enteredBochaKey = secretVal('#cfg-bocha-key');
+    const enteredBaiduKey = secretVal('#cfg-baidu-key');
+    const enteredMetasoKey = secretVal('#cfg-metaso-key');
     patch.webSearch = {
       ...(c.webSearch || {}),
       enabled: chk('#cfg-websearch', c.webSearch?.enabled !== false),
@@ -2899,25 +3018,25 @@ async function saveConfig({ quiet = false } = {}) {
       searchUrl: val('#cfg-searchurl', c.webSearch?.searchUrl || 'https://cn.bing.com/search').trim() || 'https://cn.bing.com/search',
       deepseek: {
         ...(c.webSearch?.deepseek || {}),
-        ...(enteredDsKey && enteredDsKey !== '******' ? { apiKey: enteredDsKey } : {}),
+        ...(enteredDsKey ? { apiKey: enteredDsKey } : {}),
         model: val('#cfg-ds-searchmodel', c.webSearch?.deepseek?.model || 'deepseek-v4-flash').trim() || 'deepseek-v4-flash'
       },
       zhipu: {
         ...(c.webSearch?.zhipu || {}),
-        ...(enteredZhipuKey && enteredZhipuKey !== '******' ? { apiKey: enteredZhipuKey } : {}),
+        ...(enteredZhipuKey ? { apiKey: enteredZhipuKey } : {}),
         engine: val('#cfg-zhipu-engine', c.webSearch?.zhipu?.engine || 'search_std')
       },
       bocha: {
         ...(c.webSearch?.bocha || {}),
-        ...(enteredBochaKey && enteredBochaKey !== '******' ? { apiKey: enteredBochaKey } : {})
+        ...(enteredBochaKey ? { apiKey: enteredBochaKey } : {})
       },
       baidu: {
         ...(c.webSearch?.baidu || {}),
-        ...(enteredBaiduKey && enteredBaiduKey !== '******' ? { apiKey: enteredBaiduKey } : {})
+        ...(enteredBaiduKey ? { apiKey: enteredBaiduKey } : {})
       },
       metaso: {
         ...(c.webSearch?.metaso || {}),
-        ...(enteredMetasoKey && enteredMetasoKey !== '******' ? { apiKey: enteredMetasoKey } : {})
+        ...(enteredMetasoKey ? { apiKey: enteredMetasoKey } : {})
       },
       // 自定义搜索服务：列表由「添加/删除」按钮维护（POST /api/search-providers），
       // 但**当前选中那家的 Key 编辑框**在这里随表单提交 —— 用户改 Key 的主路径
@@ -2925,8 +3044,8 @@ async function saveConfig({ quiet = false } = {}) {
       providers: (c.webSearch?.providers || []).map((p) => {
         const sel = val('#cfg-searchprovider', '');
         if (sel !== `custom:${p.id}`) return p;
-        const entered = val('#cfg-custom-sp-key', '').trim();
-        if (entered && entered !== '******') return { ...p, apiKey: entered };
+        const entered = secretVal('#cfg-custom-sp-key');
+        if (entered) return { ...p, apiKey: entered };
         return p;
       }),
       // 自定义服务 Key 的「清除」不走表单（专用按钮直接 POST），这里不处理空串。
@@ -3046,19 +3165,17 @@ async function saveConfig({ quiet = false } = {}) {
   }
 
   if (sec === 'desktop' || sec === 'onebot' || sec === 'app') {
-    // ⚠️ 令牌是脱敏回传的（值是 ******，真实值只在后端）：
-    //    留空 / ****** = 保持原值不变；只有输入了新明文才更新。
-    //    曾经直接把输入框的值（脱敏后为空）写进 patch，
-    //    结果"保存一次别的设置，OneBot 令牌就被清空"。
-    const enteredWsToken = val('#cfg-obtoken', '').trim();
-    const enteredHttpToken = val('#cfg-obhttptoken', '').trim();
+    // 令牌输入框的 value 为空，只靠 placeholder 表示"已保存，留空不修改"；
+    // 纯掩码/空串保持原值，只有新明文才更新。
+    const enteredWsToken = secretVal('#cfg-obtoken');
+    const enteredHttpToken = secretVal('#cfg-obhttptoken');
     // 2026-10-23：protocol 块（原 snowluma）。dir / autoLaunch 随内置协议端删除，
     // 这里只剩端点与令牌 —— 协议端由用户自己装、自己启动。
     patch.protocol = {
       wsUrl: val('#cfg-wsurl', c.protocol?.wsUrl || '').trim(),
       httpUrl: val('#cfg-httpurl', c.protocol?.httpUrl || '').trim(),
-      ...(enteredWsToken && enteredWsToken !== '******' ? { accessToken: enteredWsToken } : {}),
-      ...(enteredHttpToken && enteredHttpToken !== '******' ? { httpAccessToken: enteredHttpToken } : {})
+      ...(enteredWsToken ? { accessToken: enteredWsToken } : {}),
+      ...(enteredHttpToken ? { httpAccessToken: enteredHttpToken } : {})
     };
   }
 
@@ -3103,19 +3220,25 @@ async function saveConfig({ quiet = false } = {}) {
   // 快照了端点，只落配置不重连等于"改了没用"。这里补一次 apply（与「连接」页的
   // 「保存并重连」同一条后端接口）；失败不影响保存本身，连接页的状态会如实反映。
   if (sec === 'onebot' && patch.protocol) {
-    try {
-      const wsTok = val('#cfg-obtoken', '').trim();
-      const httpTok = val('#cfg-obhttptoken', '').trim();
-      await api('/api/protocol/apply', {
-        method: 'POST',
-        body: JSON.stringify({
-          wsUrl: patch.protocol.wsUrl,
-          httpUrl: patch.protocol.httpUrl,
-          accessToken: wsTok,
-          httpAccessToken: httpTok
-        })
-      });
-    } catch { /* 保存已成功；重连失败由连接页兜住 */ }
+    // 只有地址变化才即时重连；令牌单独修改只落配置，等「连接」页点
+    // 「保存并重连」——与 06 的界面提示保持一致。也避免输入过程中的
+    // 半截令牌触发一次断线（令牌输入框已改为失焦才保存）。
+    const prevWs = String(c.protocol?.wsUrl || '').trim();
+    const prevHttp = String(c.protocol?.httpUrl || '').trim();
+    const urlChanged = patch.protocol.wsUrl !== prevWs || patch.protocol.httpUrl !== prevHttp;
+    if (urlChanged) {
+      try {
+        await api('/api/protocol/apply', {
+          method: 'POST',
+          body: JSON.stringify({
+            wsUrl: patch.protocol.wsUrl,
+            httpUrl: patch.protocol.httpUrl,
+            accessToken: patch.protocol.accessToken || '',
+            httpAccessToken: patch.protocol.httpAccessToken || ''
+          })
+        });
+      } catch { /* 保存已成功；重连失败由连接页兜住 */ }
+    }
   }
   // 2026-10-28：saved:false = 后端只改了内存没落盘（本次启动没读出原配置文件，
   // 为免用默认值覆盖用户已有配置而暂停写入）。不能静默报成功 —— 否则用户重启后

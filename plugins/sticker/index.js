@@ -611,7 +611,9 @@ export const providers = {
       const s = settings();
       if (s.enabled === false) return { enabled: false, count: 0, level: 0 };
       let count = null;
-      try { count = instance().entries.length; } catch { count = null; }
+      // 只统计可见表情：软删除的条目仍在 entries 里，但不应继续支撑“库存充足”
+      // 的策略档位，否则全删后还会教模型“尽量配图”。
+      try { count = instance().visible.length; } catch { count = null; }
       const level = typeof capacityLevel === 'function' ? capacityLevel(s.encourage, count) : s.encourage;
       return { enabled: true, count, level };
     } catch {
@@ -699,7 +701,8 @@ export function promptSections() {
   // 容量档（2026-10-21）：库里几张决定该不该鼓励发表情。
   // 读不到库存（manager 还没起）就按配置档走，绝不因为读失败把功能关掉。
   let count = null;
-  try { count = instance().entries.length; } catch { count = null; }
+  // 可见库存（排除软删除）才是模型真正能用的表情数量。
+  try { count = instance().visible.length; } catch { count = null; }
   // 热重载只刷新入口、不刷新被 import 的子模块（ESM 缓存），窗口期内 capacityLevel
   // 可能还是 undefined —— 这里退化成"按配置档走"，绝不让提示词构建抛错。
   //

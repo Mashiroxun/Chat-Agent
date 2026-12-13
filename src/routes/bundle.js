@@ -3,8 +3,9 @@
 // 本文件由 src/routes.js 拆分而来（2026-11-04，R164）。**handler 代码逐字节原样搬运**，
 // 只换了所在文件与函数外壳 —— 拆分的目的只是把 5248 行的单一函数按域切开，
 // 不改任何一条路由的行为。新增路由请按域放进对应文件，不要再往 routes.js 里堆。
-import { skillRuntimeContext } from './_shared.js';
+import { skillRuntimeContext, configPersistStatus } from './_shared.js';
 import { acquireForgeDraftLock } from '../forge-draft-lock.js';
+import { sanitizeDraftId } from '../harness/forge/forge-tools.js';
 import { logger } from '../logger.js';   // 2026-11-26 修（P3）：日志级别不能当正文参数传
 import fs from 'node:fs';
 import path from 'node:path';
@@ -279,8 +280,12 @@ export function bundleRoutes(deps, shared) {
         const results = [];
         let installed = 0;
         for (const it of items) {
-          const draftId = String(it?.draftId || '');
-          if (!draftId) continue;
+          // 锁键必须与 provider 实际操作的草稿 id 同口径：harness 内部还会再
+          // sanitizeDraftId 一次，若这里用原始字符串，`abc!` 与 `abc` 会拿到
+          // 两把不同的锁却写同一个目录（适配/升级并发时内容可能错位）。
+          const rawDraftId = String(it?.draftId || '').trim();
+          if (!rawDraftId) continue;
+          const draftId = sanitizeDraftId(rawDraftId);
           // 2026-11-28 修（审查 P2）：整包安装原来全程无锁，绕过了 forge 全域互斥
           // —— 草稿正在跑分钟级适配（LLM 循环持续写盘）时：①装进去的是"适配
           // 中途"的半成品，闸门结论对不上最终内容；②harness forge.install 末尾
@@ -310,19 +315,51 @@ export function bundleRoutes(deps, shared) {
             out = { ok: false, error: String(error?.message ?? error) };
           }
           lock.release();
+          let enabled = enable === true;
+          let enabledPersisted = true;
+          let enableWarning = '';
           if (out?.ok) {
             installed += 1;
             // 与 /api/forge/install 同口径：默认装成"关闭"，由用户决定何时启用。
             // 整包场景下用户已经在清单里挑过一遍，界面上给了"装完直接启用"开关。
-            try { setSkillEnabled(out.id, enable === true); } catch { /* 写配置失败不算安装失败 */ }
+            // 但 setSkillEnabled 只保证内存生效；配置落盘失败时必须如实回报，
+            // 否则“装后关闭”会在重启后被清单里的 enabledByDefault:true 覆盖。
+            try {
+              setSkillEnabled(out.id, enabled);
+              const persisted = configPersistStatus();
+              enabledPersisted = persisted.saved;
+              if (!persisted.saved) {
+                enableWarning = `扩展已安装，当前进程也已${enabled ? '启用' : '关闭'}它，`
+                  + `但该状态没能写入磁盘（${persisted.warning || '磁盘写入失败'}）。`
+                  + `重启后状态可能还原${enabled ? '' : '（若清单 enabledByDefault 为 true 则可能自动启用）'}；`
+                  + '请到扩展列表确认并手动调整。';
+              }
+            } catch (error) {
+              enabledPersisted = false;
+              enableWarning = `扩展已安装，但写入${enabled ? '启用' : '「装后默认关闭」'}配置失败：`
+                + String(error?.message ?? error)
+                + '。请立即到扩展列表手动调整；重启后状态可能还原。';
+            }
           }
-          results.push({ draftId, ok: !!out?.ok, id: out?.id, dir: out?.dir, error: out?.error });
+          results.push({
+            draftId, ok: !!out?.ok, id: out?.id, dir: out?.dir, error: out?.error,
+            ...(out?.ok ? { enabled, enabledPersisted } : {}),
+            ...(enableWarning ? { warning: enableWarning, needsAttention: true } : {})
+          });
         }
         if (installed) {
           try { await reloadSkills({ reason: 'bundle-install' }); } catch { /* 重扫失败不影响安装结果 */ }
         }
         logger.info('routes', `[bundle] 批量安装：${installed}/${results.length} 成功（${enable ? '已启用' : '装后关闭'}）`);
-        return json(res, 200, { ok: installed > 0, installed, total: results.length, results });
+        const resultWarnings = results.filter((r) => r.warning);
+        return json(res, 200, {
+          ok: installed > 0, installed, total: results.length, results,
+          ...(resultWarnings.length ? {
+            saved: false,
+            needsAttention: true,
+            warning: `有 ${resultWarnings.length} 个扩展的启用/关闭状态没能写入磁盘；重启后可能还原。`
+          } : {})
+        });
       }
     },
     {

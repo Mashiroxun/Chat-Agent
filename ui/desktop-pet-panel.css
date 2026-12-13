@@ -13,31 +13,60 @@
      全部活在当前变量上，两个主题都成立。 */
 
 /* ── 外壳 ──────────────────────────────────────────────────────────────
-   桌面伙伴页没有外层内容列，这张卡就是内容列本身（与「连接」页同宽同款）。
-   .snowluma-page-card 自带 940 居中 / 14px 圆角 / flex-column gap，这里只补间距微调。 */
-.dp-wrap { gap: 16px; }
+   桌面伙伴页复用 .snowluma-page-card 的 940 居中 / flex-column gap 作为内容列。
+   2026-12-08：去掉外层卡片的底/框/内边距，和「连接 / 自检」一样是扁平内容列 ——
+   以前标题和内容被卡片内边距再缩进 24px，切页时三页的左边缘会 0 / 10 / 24px 跳。 */
+.dp-wrap {
+  gap: 16px;
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+.dp-wrap h2 { font-weight: 600; }
+/* 页头副标题跟「连接」页一样与标题同一行（原来单独占一行，页头比另两页高） */
+.dp-wrap .sl-head-main { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.dp-wrap .sl-head-sub { margin-top: 0; }
+/* 和「连接 / 自检」页的标题顶端对齐：三页第一个标题都在 y≈58。
+   同时把 pane 顶部 8px 内边距移到页头上：桌宠页签是吸顶的，留 8px 内边距会让
+   滚动内容从吸顶条上方露出 8px；移到页头后页签直接贴在滚动区顶边。 */
+.dp-wrap .sl-head { padding-top: 10px; }
+#view-desktop-pet .usage-pane { padding-top: 0; }
 
 /* 页头右侧操作组 */
 .dp-head-tools { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
-/* ── 页内导航：分段选择器，滚动时吸顶 ────────────────────────────────── */
+/* ── 页内导航：与自检页 .doctor-subs 同一套标签条（2026-12-08 统一）────────
+   旧版是「分段选择器」：整条深色底 + 等宽按钮 + 实心蓝选中块，另两页都没有这种
+   控件，切页时像换了一个产品。现在改成同样的下划线页签：透明底、自然宽度、
+   选中项 layer-1 底 + 2px 强调色下划线，滚动时仍吸顶。 */
 .dp-nav {
   position: sticky; top: 0; z-index: 5;
-  display: flex; gap: 4px; padding: 4px;
-  border: 1px solid var(--line-str); border-radius: 10px;
-  background: var(--layer-3);
+  display: flex; gap: 4px; flex-wrap: wrap;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  /* 吸顶时要有实底，否则滚动内容会从透明页签后面透出来 */
+  background: var(--bg);
 }
 .dp-nav button {
-  flex: 1; min-width: 0; border: 0; border-radius: 7px;
-  background: transparent; color: var(--fg-dim);
-  font: inherit; font-size: 12.5px; line-height: 1.4; padding: 7px 10px;
-  cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  transition: background-color .15s, color .15s, transform .12s var(--ease-out-quart);
+  flex: 0 0 auto; min-width: 0;
+  border: 0; border-radius: 10px 10px 0 0;
+  background: transparent; color: var(--muted);
+  font: inherit; font-size: var(--fs-300); line-height: 1.4;
+  padding: 8px 14px; margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  cursor: pointer; white-space: nowrap;
+  transition: background-color .15s, color .15s, border-color .15s, transform .12s var(--ease-out-quart);
 }
-.dp-nav button:hover { color: var(--fg); background: var(--hover); }
+.dp-nav button:hover { color: var(--text); background: var(--layer-1); }
 /* 按压缩放：页内分区的切换没有页面转场可依靠，只有这一下手的反馈 */
 .dp-nav button:active { transform: scale(.97); }
-.dp-nav button.is-active { background: var(--accent-soft); color: var(--accent-hi); font-weight: 600; }
+.dp-nav button.is-active {
+  background: var(--layer-1); color: var(--accent); font-weight: 600;
+  border-bottom-color: var(--accent);
+}
 .dp-nav button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 /* ── 分区（sl-section 上补滚动锚点：吸顶导航会遮标题，留出净空） ────────── */
@@ -51,13 +80,16 @@
 .dp-status {
   display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 0 18px;
   min-height: 44px; padding: 9px 14px;
-  border: 1px solid var(--line); border-radius: 10px;
+  border: 1px solid var(--line); border-radius: var(--radius-card);
   background: var(--layer-2);
 }
 .dp-seg { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .dp-seg + .dp-seg { padding-left: 18px; border-left: 1px solid var(--line); }
 .dp-seg-k { font-size: 11.5px; color: var(--fg-mute); white-space: nowrap; }
 .dp-seg-v { font-size: 12.5px; font-weight: 600; color: var(--fg); white-space: nowrap; }
+/* 只有状态值真的变了才淡入；轮询不变时不播，避免整条每几秒闪一下 */
+.dp-seg-v.qa-val-fade,
+.dp-status-note.qa-val-fade { animation: qaTinyFadeIn var(--dur-150) var(--ease-out-quart); }
 .dp-seg:not(.is-on) .dp-seg-v { color: var(--fg-dim); font-weight: 500; }
 /* 当前角色：名字长度不可控，给个上限就截断（完整值挂 title），别把整条挤换行 */
 .dp-seg-grow .dp-seg-v { max-width: 380px; overflow: hidden; text-overflow: ellipsis; }
@@ -73,9 +105,9 @@
 
 /* 面板头里的小徽标（角色数 / 自动观察状态） */
 .dp-count-badge {
-  padding: 2px 9px; border-radius: 999px;
+  padding: 2px 9px; border-radius: var(--radius-pill);
   border: 1px solid var(--line-str); background: var(--layer-3);
-  color: var(--fg-dim); font-size: 11px; font-weight: 400; white-space: nowrap;
+  color: var(--fg-dim); font-size: var(--fs-100); font-weight: 400; white-space: nowrap;
 }
 .dp-count-badge.ok {
   color: var(--green);
@@ -84,13 +116,13 @@
 }
 
 /* 分区内的四级小标题（表情列表 / 最近一句…） */
-.dp-sub-title { margin: 2px 0 0; font-size: 12px; font-weight: 600; color: var(--fg-dim); letter-spacing: .3px; }
+.dp-sub-title { margin: 2px 0 0; font-size: var(--fs-200); font-weight: 600; color: var(--fg-dim); letter-spacing: .3px; }
 
 /* ── 表单 ────────────────────────────────────────────────────────────── */
 .dp-field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 18px; }
 .dp-field-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 /* label 包 input 的旧结构保留（JS 靠它渲染动作绑定下拉），控件样式与 .field 对齐 */
-.dp-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.dp-field { display: flex; flex-direction: column; gap: 6px; font-size: var(--fs-200); color: var(--muted); min-width: 0; }
 .dp-field > span { color: var(--fg); font-weight: 500; }
 .dp-field select, .dp-field input:not([type=checkbox]):not([type=range]), .dp-field textarea {
   box-sizing: border-box; width: 100%; min-width: 0;
@@ -138,11 +170,11 @@
 .dp-check input.sw, .dp-table input.sw { margin: 0; }
 
 /* ── 提示条 / 反馈条 ─────────────────────────────────────────────────── */
-.dp-muted { color: var(--fg-mute); font-size: 12px; }
+.dp-muted { color: var(--fg-mute); font-size: var(--fs-200); }
 .dp-inline-note {
   padding: 10px 12px; background: var(--field-bg);
   border: 1px solid var(--line); border-radius: 8px;
-  color: var(--fg-dim); font-size: 12px; line-height: 1.75;
+  color: var(--fg-dim); font-size: var(--fs-200); line-height: 1.75;
   overflow-wrap: anywhere;
 }
 .dp-inline-note.warn {
@@ -150,10 +182,14 @@
   border-color: color-mix(in srgb, var(--orange) 40%, var(--line));
   background: color-mix(in srgb, var(--orange) 10%, var(--field-bg));
 }
+/* 2026-12-08：空提示条不占位。角色库为空时 #dp-model-note 没有文字，却仍然
+   画出一整条 22px 高的凹槽（截图里「角色库 0 个」下面那条空框）。动画提示、
+   时间槽等同样的空 note 一并收掉。 */
+.dp-inline-note:empty { display: none; }
 .dp-alert {
   padding: 10px 12px; border-radius: 8px;
   background: var(--accent-soft); color: var(--accent-hi);
-  font-size: 12px; line-height: 1.7;
+  font-size: var(--fs-200); line-height: 1.7;
   overflow-wrap: anywhere;
 }
 .dp-alert.err { color: var(--red); background: color-mix(in srgb, var(--red) 12%, transparent); }
@@ -183,7 +219,7 @@
 }
 .dp-model-state {
   position: absolute; z-index: 2; top: 10px; left: 10px;
-  padding: 2px 9px; border-radius: 999px;
+  padding: 2px 9px; border-radius: var(--radius-pill);
   background: var(--layer-3); border: 1px solid var(--line-str);
   color: var(--fg-dim); font-size: 10.5px; white-space: nowrap;
 }
@@ -192,7 +228,7 @@
   border-color: color-mix(in srgb, var(--green) 40%, transparent);
   background: color-mix(in srgb, var(--green) 12%, var(--layer-3));
 }
-.dp-model-placeholder { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--fg-mute); font-size: 12px; }
+.dp-model-placeholder { display: flex; flex-direction: column; align-items: center; gap: 4px; color: var(--fg-mute); font-size: var(--fs-200); }
 .dp-model-placeholder svg { width: 62px; height: 72px; margin-bottom: 6px; stroke: var(--fg-mute); stroke-width: 2; stroke-linecap: round; opacity: .8; }
 .dp-model-placeholder small { font-size: 10.5px; }
 .dp-model-visual.has-preview .dp-model-placeholder { visibility: hidden; }
@@ -206,7 +242,7 @@
 .dp-model-info p { margin: 0; font-size: 11.5px; color: var(--fg-dim); }
 .dp-model-info p span { margin: 0 4px; color: var(--fg-mute); }
 .dp-model-footer { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 9px; }
-.dp-model-footer .dp-model-meta { font-size: 11px; color: var(--fg-mute); white-space: nowrap; }
+.dp-model-footer .dp-model-meta { font-size: var(--fs-100); color: var(--fg-mute); white-space: nowrap; }
 .dp-model-footer .btn { flex-shrink: 0; }
 /* 添加角色卡：与角色卡等高（grid 默认拉伸），虚线框 + 悬停染强调色 */
 .dp-model-add {
@@ -218,7 +254,7 @@
 }
 .dp-model-add > span { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--layer-2); color: var(--fg-dim); font-size: 22px; font-weight: 300; }
 .dp-model-add strong { font-size: 12.5px; font-weight: 600; }
-.dp-model-add small { font-size: 11px; color: var(--fg-mute); }
+.dp-model-add small { font-size: var(--fs-100); color: var(--fg-mute); }
 /* ⚠️ `:not(:disabled)` 必须带：本块自己没有回滚 hover 的 color/border/background，
    而 .dp-model-add:disabled 只写 opacity + cursor —— 不加这个 :not() 的话，
    鼠标扫过「添加角色」的禁用态会整卡变成强调色，和 not-allowed 光标自相矛盾。 */
@@ -226,30 +262,30 @@
 .dp-model-add:active:not(:disabled) { transform: scale(.99); }
 .dp-model-add:disabled { cursor: not-allowed; opacity: .45; }
 .dp-model-add:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-.dp-library-empty { grid-column: 1 / -1; padding: 28px 14px; border: 1px dashed var(--line-str); border-radius: 12px; text-align: center; color: var(--fg-dim); font-size: 12px; line-height: 1.8; }
+.dp-library-empty { grid-column: 1 / -1; padding: 28px 14px; border: 1px dashed var(--line-str); border-radius: 12px; text-align: center; color: var(--fg-dim); font-size: var(--fs-200); line-height: 1.8; }
 .dp-library-empty p { margin: 6px 0 14px; }
 
 /* 表情按钮一排（自动换行） */
 .dp-chip-row { display: flex; flex-wrap: wrap; gap: 8px; }
 
 /* ── 动作表 ──────────────────────────────────────────────────────────── */
-.dp-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; }
-.dp-table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+.dp-table-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius-card); }
+.dp-table { width: 100%; border-collapse: collapse; font-size: var(--fs-200); text-align: left; }
 .dp-table th { color: var(--fg-mute); background: var(--field-bg); font-weight: 500; white-space: nowrap; }
 .dp-table th, .dp-table td { border-bottom: 1px solid var(--line); padding: 9px 12px; }
 .dp-table tr:last-child td { border-bottom: 0; }
 .dp-table td:first-child { min-width: 140px; overflow-wrap: anywhere; }
 .dp-table input[type=number] {
   width: 72px; height: 28px; padding: 0 8px;
-  background: var(--inset-bg); border: 1px solid var(--border); border-radius: 6px;
-  color: var(--text); font: inherit; font-size: 12px;
+  background: var(--inset-bg); border: 1px solid var(--border); border-radius: var(--radius-control);
+  color: var(--text); font: inherit; font-size: var(--fs-200);
 }
-.dp-empty { color: var(--fg-mute); text-align: center; padding: 20px 14px; font-size: 12px; line-height: 1.8; }
+.dp-empty { color: var(--fg-mute); text-align: center; padding: 20px 14px; font-size: var(--fs-200); line-height: 1.8; }
 
 /* ── 统计瓦片 / 回复 / 历史 / 场景 / 成就 ─────────────────────────────── */
 .dp-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-.dp-stat { padding: 11px 13px; border-radius: 10px; background: var(--field-bg); border: 1px solid var(--line); min-width: 0; }
-.dp-stat span { font-size: 11px; color: var(--fg-mute); }
+.dp-stat { padding: 11px 13px; border-radius: var(--radius-card); background: var(--field-bg); border: 1px solid var(--line); min-width: 0; }
+.dp-stat span { font-size: var(--fs-100); color: var(--fg-mute); }
 .dp-stat strong { display: block; margin-top: 4px; font-size: 19px; font-weight: 600; color: var(--fg); font-variant-numeric: tabular-nums; }
 
 .dp-reply {
@@ -259,40 +295,40 @@
   white-space: pre-wrap; overflow-wrap: anywhere;
 }
 
-.dp-details > summary { cursor: pointer; font-size: 12px; color: var(--fg-dim); padding: 4px 0; user-select: none; }
+.dp-details > summary { cursor: pointer; font-size: var(--fs-200); color: var(--fg-dim); padding: 4px 0; user-select: none; }
 .dp-details > summary:hover { color: var(--fg); }
 .dp-history { max-height: 260px; overflow-y: auto; margin-top: 8px; scrollbar-width: thin; scrollbar-color: var(--line-str) transparent; }
-.dp-history-item { border-top: 1px solid var(--line); padding: 10px 0; font-size: 12px; line-height: 1.7; }
+.dp-history-item { border-top: 1px solid var(--line); padding: 10px 0; font-size: var(--fs-200); line-height: 1.7; }
 .dp-history-item p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.dp-history-meta { color: var(--fg-mute); font-size: 11px; }
+.dp-history-meta { color: var(--fg-mute); font-size: var(--fs-100); }
 .dp-history::-webkit-scrollbar { width: 5px; }
 .dp-history::-webkit-scrollbar-track { background: transparent; }
 .dp-history::-webkit-scrollbar-thumb { background: var(--line-str); border-radius: 99px; }
 
 .dp-scene { display: grid; gap: 10px; }
-.dp-scene-row { display: grid; grid-template-columns: 76px minmax(0, 1fr) 112px; align-items: center; gap: 12px; font-size: 12px; color: var(--fg); }
+.dp-scene-row { display: grid; grid-template-columns: 76px minmax(0, 1fr) 112px; align-items: center; gap: 12px; font-size: var(--fs-200); color: var(--fg); }
 .dp-scene-row > span:last-child { color: var(--fg-mute); font-size: 11.5px; text-align: right; white-space: nowrap; }
 .dp-progress { height: 6px; background: var(--line-str); border-radius: 99px; overflow: hidden; }
 .dp-progress > i { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
 
 .dp-achievements { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
-.dp-achievement { border: 1px solid var(--line); border-radius: 10px; padding: 13px 14px; background: var(--field-bg); min-width: 0; }
+.dp-achievement { border: 1px solid var(--line); border-radius: var(--radius-card); padding: 13px 14px; background: var(--field-bg); min-width: 0; }
 .dp-achievement.unlocked { border-color: color-mix(in srgb, var(--green) 40%, var(--line)); }
 .dp-achievement strong { font-size: 12.5px; color: var(--fg); }
-.dp-achievement p { min-height: 32px; margin: 6px 0 10px; color: var(--fg-dim); font-size: 11px; line-height: 1.6; }
-.dp-achievement .dp-muted { display: block; margin-top: 7px; font-size: 11px; }
+.dp-achievement p { min-height: 32px; margin: 6px 0 10px; color: var(--fg-dim); font-size: var(--fs-100); line-height: 1.6; }
+.dp-achievement .dp-muted { display: block; margin-top: 7px; font-size: var(--fs-100); }
 
 /* ── 未保存提醒条：吸底 ───────────────────────────────────────────────── */
 .dp-savebar {
   position: sticky; bottom: 0; z-index: 6;
   padding: 10px 14px;
-  border: 1px solid var(--line-str); border-radius: 10px;
+  border: 1px solid var(--line-str); border-radius: var(--radius-card);
   background: var(--layer-3);
   display: flex; align-items: center; justify-content: space-between; gap: 12px;
   box-shadow: var(--lift-lg);
 }
 .dp-savebar[hidden], .dp-wrap [hidden] { display: none !important; }
-.dp-savebar span { font-size: 12px; color: var(--orange); }
+.dp-savebar span { font-size: var(--fs-200); color: var(--orange); }
 .dp-savebar-tools { display: flex; gap: 8px; }
 
 /* 焦点环：页内控件统一走强调色 */

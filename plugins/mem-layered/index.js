@@ -192,6 +192,7 @@ function instance() {
     messagesDir,
     settings,
     gist,
+    cards,
     // 每写成一个小时块就把碎片喂给语义卡（抽卡在 lib/cards.js 里做写入即去噪）
     onBlock: (chatKey, block) => cards.ingest(chatKey, block?.snippets || [])
   });
@@ -739,6 +740,7 @@ export const providers = {
     try {
       const { consolidator: c } = instance();
       const r = c.consolidateChat(chatKey, { force: true });
+      if (r?.skipped) return { ok: false, skipped: true, error: r.error || '源消息不可读，未重建' };
       return { ok: true, mode: 'force-consolidate', ...r };
     } catch (error) {
       return { ok: false, error: String(error?.message ?? error) };

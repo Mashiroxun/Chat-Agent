@@ -137,9 +137,12 @@ test('S3-3：costOfRows 对非有限/负 token 安全兜底', () => {
 // ── U3（错误处理）：部分失败与禁言终态 ──────────────────────────────────
 test('U3-1：fireReminder 检查 sendTextBatch 的部分失败，阻止 markFired', () => {
   const o = fs.readFileSync('src/orchestrator.js', 'utf8');
-  const seg = o.slice(o.indexOf('await this.sender.sendTextBatch(r.chatKey'), o.indexOf('await this.sender.sendTextBatch(r.chatKey') + 1400);
-  assert.match(seg, /result\?\.failed/, '须检查 failed');
-  assert.match(seg, /throw new Error/, '有失败须抛出以阻止 markFired');
+  const at = o.indexOf('await this.sender.sendTextBatch(r.chatKey');
+  // 2026-12-05：判定段加了"重试收敛"说明注释，窗口从 1400 放宽到 3200；断言改成新写法
+  //（行为由 tests/reminder-retry-20261205.test.mjs 的用例覆盖）
+  const seg = o.slice(at, at + 3200);
+  assert.match(seg, /Array\.isArray\(result\?\.failed\) && result\.failed\.length/, '须检查 failed');
+  assert.match(seg, /throw partial;/, '有失败须抛出以阻止 markFired');
 });
 
 test('U3-2：send_to 保留 muteRejection 终态信号', () => {

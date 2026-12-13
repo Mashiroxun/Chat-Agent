@@ -6,7 +6,7 @@
  * 纯静态检查可直接在同一进程调用（它读 getConfig().trustedPlugins，缺省为空
  * 即可，不依赖特定 DATA_DIR）。
  */
-import { test } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -16,6 +16,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const LOADER_URL = pathToFileURL(path.join(APP, 'src', 'plugin-loader.js')).href;
+
+// 2026-12-05：进程内 import 业务模块前先隔离数据目录。config.js 的 DATA_DIR 在模块
+// 求值时固化，不隔离的话夹具日志（工具 id 冲突 / 提示词超预算等）会写进源码树默认的
+// data/logs/ —— 开发模式下那就是真实日志。经 `npm test` 运行时 tests/_setup.mjs 已经
+// 统一设好，这里兜住"单独跑这一个文件"的情况。
+const isoDataDir = process.env.QQ_AGENT_DATA_DIR
+  ? ''
+  : fs.mkdtempSync(path.join(os.tmpdir(), 'qa-secfix-data-'));
+if (isoDataDir) process.env.QQ_AGENT_DATA_DIR = isoDataDir;
+after(() => { if (isoDataDir) { try { fs.rmSync(isoDataDir, { recursive: true, force: true }); } catch { /* ignore */ } } });
 
 function mkPlugin(files) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-trust-'));

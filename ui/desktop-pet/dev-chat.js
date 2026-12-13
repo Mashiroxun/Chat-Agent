@@ -236,20 +236,27 @@ async function send() {
   const input = $('input');
   const text = input.value.trim();
   if (!text) return;
+  // 2026-12-13（U2）：记下发送时的工单与草稿。等待期间用户可能切工单/继续输入，
+  // 迟到回执不能清掉另一个工单的草稿，也不能把新写的 second 抹掉。
+  const sentFor = state.selected;
+  const draftAtSend = input.value;
   state.busy = true;
   $('send').disabled = true;
   setStatus('发送中…', 'busy');
   try {
-    const result = state.selected
-      ? await api.send({ id: state.selected, text })
+    const result = sentFor
+      ? await api.send({ id: sentFor, text })
       : await api.newSession(text);
     if (!result || result.ok === false) {
       errorStatus(result?.error || '发送失败');
       return;
     }
-    input.value = '';
-    state.draft = false;   // 已发出消息，退出草稿态
-    if (result.id && result.id !== state.selected) {
+    const sameSession = state.selected === sentFor;
+    if (sameSession && input.value === draftAtSend) {
+      input.value = '';
+      state.draft = false;   // 已发出消息，退出草稿态
+    }
+    if (sameSession && result.id && result.id !== state.selected) {
       state.selected = result.id;
       state.sessionSig = '';
       state.signature = '';

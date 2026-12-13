@@ -64,13 +64,33 @@
   --accent: #3d8bfd;
   --accent-hi: #7fb0ff;
   --accent-soft: rgba(61, 139, 253, .16);
-  --pcl-sel: #2a80e3;      /* PCL MyListItem 选中色（左蓝条 + 蓝字） */
+  --pcl-sel: #2a80e3;      /* PCL MyListItem 选中色（只做 3px 蓝条 / 非文字指示） */
+  /* 2026-12-10 a11y：强调色拆成「填充 / 文字 / 选中条」三种角色。
+     --accent 继续做填充与描边；文字必须走 --accent-text / --sel-text，
+     因为同一个蓝色压在白底和深底上不可能同时达到 4.5:1。 */
+  /* 2026-12-10：按用户偏好，全站蓝色统一回顶部栏原来的亮蓝。
+     以下角色 token 保留结构，但值全部回指原色：
+       --accent-fill / --accent-text / --accent-soft-fg → --accent
+       --sel-text / --sel-text-on-white → --pcl-sel
+     这样 11 号修复层的选择器不用拆，视觉等同于原版。 */
+  --accent-fill: var(--accent);
+  --danger-fill: #b3261e;       /* 红/绿语义色不属于蓝色基调，保留可读实心底 */
+  --success-fill: #177a43;
+  --accent-soft-fg: var(--accent);
+  --danger-soft-fg: #ff9b9b;
+  --warning-soft-fg: #ffc45c;
+  --success-soft-fg: #7ff0b0;
+  --muted-soft-fg: #b6bcc6;
+  --accent-text: var(--accent);
+  --sel-text: var(--pcl-sel);
+  --sel-text-on-white: var(--pcl-sel);
+  --line-control: rgba(255, 255, 255, .35); /* 控件默认边界（对 field 3.22:1） */
   --hint-fg: #8db9ff;      /* PCL MyHint(Theme=Blue) 字色 */
   --btn-hl: #68b0ff;       /* PCL MyButton Highlight：边框色 = 文字色 */
   --btn-hl-sub: #7f7f7f;
   --btn-normal: #e7f3ff;   /* PCL MyButton 默认色型 */
   --topbar-h: 46px;
-  --r: 10px;
+  --r: var(--radius-card, 10px);
 
   /* ── 旧令牌别名（保持全站引用有效）── */
   --layer-0: var(--page-bg);
@@ -141,10 +161,23 @@
   --field-bg: #f5f7fa;
   --bubble-me: #dbe9ff;
   --bubble-bot: #f2f4f7;
+  /* 2026-12-10：亮色主题蓝色也回原版 #3d8bfd；不再走深蓝。 */
   --accent: #3d8bfd;
   --accent-hi: #2f6fd0;
   --accent-soft: rgba(61, 139, 253, .14);
   --pcl-sel: #2a80e3;
+  --accent-fill: var(--accent);
+  --danger-fill: #b3261e;
+  --success-fill: #177a43;
+  --accent-soft-fg: var(--accent);
+  --danger-soft-fg: #8f2118;
+  --warning-soft-fg: #6b3f00;
+  --success-soft-fg: #0f5a30;
+  --muted-soft-fg: #4f5660;
+  --accent-text: var(--accent);
+  --sel-text: var(--pcl-sel);
+  --sel-text-on-white: var(--pcl-sel);
+  --line-control: rgba(0, 0, 0, .45); /* 控件默认边界（对 field 3.31:1） */
   --hint-fg: #2f6fd0;
   --btn-hl: #2f6fd0;
   --btn-hl-sub: #7f7f7f;
@@ -244,6 +277,14 @@
   --dur-base: 180ms;
   --dur-slow: 260ms;
   --dur-slower: 360ms;
+  /* 2026-12-09 动画审查（第二轮 N2）：整屏遮罩专用的淡入淡出档位。
+     弹窗遮罩（.model-modal-overlay / .modal-overlay）是 position:fixed; inset:50px 0 0 0，
+     覆盖约 1.2MP。opacity 动画在**软件渲染**（render-gpu-off.flag 存在 →
+     disableHardwareAcceleration）下不能走 GPU 合成，每帧都要在 CPU 上混合整个视口，
+     而弹窗是用户高频开关的东西。110ms 相比 --dur-base 的 180ms 省掉约 40% 的整屏
+     混合帧；面板自身的 popIn / popOut 面积小（760×500 ≈ 0.38MP），仍用原档位。
+     刻意不与 --dur-base 共用：那个 token 有 80 处引用，改它会波及全站。 */
+  --dur-overlay: 110ms;
 
   /* ── R89：PCL2 CE 对齐的「专用时长档」────────────────────────────
      出处（pcl2-ce-src，全部有行号可复现）：
@@ -261,6 +302,31 @@
   --dur-leave: 200ms;
   --dur-cancel: 700ms;
   --stagger: 25ms;
+  /* 2026-12-10：补齐现有组件实际使用的中间档，避免继续写裸 ms */
+  --dur-140: 140ms;
+  --dur-150: 150ms;
+  --dur-160: 160ms;
+  --dur-170: 170ms;
+  --dur-220: 220ms;
+  --dur-280: 280ms;
+  --dur-300: 300ms;
+
+  /* ── 字号 token（2026-12-10）────────────────────────────────────
+     只收编当前跨页复用的 6 档；9.5/10.5/11.5/12.5/13/15/16.5/18/19/21/22/25/30/34
+     属于个别展示位/图标字，暂列白名单，不强行归并（合并会改变既有版式）。 */
+  --fs-100: 11px;
+  --fs-200: 12px;
+  --fs-300: 14px;
+  --fs-400: 16px;
+  --fs-500: 20px;
+  --fs-600: 26px;
+
+  /* ── 圆角 token（2026-12-10）────────────────────────────────────
+     控件 6 / 卡片 10 / 胶囊 999；旧 --radius（9/10 两套值）只作别名保留。
+     7/8/9/12px 是个别一次性形状，保留为白名单，不做机械归并。 */
+  --radius-control: 6px;
+  --radius-card: 10px;
+  --radius-pill: 999px;
 
   /* 位移尺度：统一控制"动多远"，避免各处乱写 px */
   --shift-sm: 4px;
@@ -397,9 +463,26 @@ body,
      于是 spinner 只转 1 毫秒就停在一个固定角度 —— 用户看到的是一个"卡住的缺口圆环"，
      会误判成界面卡死 / 加载失败。慢速旋转（2s 一圈）对前庭的刺激远小于常规转速，
      又是"还在跑"的唯一信号，故这里显式夺回控制权。
-     ⚠️ 必须 !important —— 通配符那条也是 !important，靠源顺序 + 特异性的组合才能赢。 */
+     ⚠️ 必须 !important —— 通配符那条也是 !important，靠源顺序 + 特异性的组合才能赢。
+     2026-12-10 补齐：原先只列了 .btn-spin / .loading-spinner，其余加载态
+     （.mk-spin / .qa-block-loading::before / .bp-act.is-loading::after /
+     .empty-hint.is-loading::before）和自动回复运行指示 .auto-icon.is-spin svg
+     同样会被冻结成静止圆环、被误判为卡死，一并纳入。
+     2026-12-12 补齐：`.launch.is-starting::after`（10-motion-polish.css:392 的
+     qaLaunchRun 启动中扫光）也漏了 —— 它和上面这些同属"功能性进度指示"，不是装饰性
+     循环：10-motion-polish.css:385 自己的注释写的是"最多可等 5 分钟，**不能只靠
+     变暗**"，而 reduce 下只剩 06-stage.css:2521 的 opacity:.72 变暗 + 标题变灰。
+     2px 高的渐变条横移，前庭刺激远小于旋转圆环，纳入白名单。
+     刻意**不含**装饰性循环动画（呼吸点 / 频闪 / 骨架扫描 / 彩蛋主题抖动），
+     那些按 WCAG 应在 reduce 下静止。 */
   .btn-spin,
-  .loading-spinner {
+  .loading-spinner,
+  .mk-spin,
+  .qa-block-loading::before,
+  .bp-act.is-loading::after,
+  .empty-hint.is-loading::before,
+  .auto-icon.is-spin svg,
+  .launch.is-starting::after {
     animation-duration: 2s !important;
     animation-iteration-count: infinite !important;
   }
@@ -457,9 +540,9 @@ textarea { border: none; }
      深色弧片（用户看到"黑色糊在角上"）。若系统不给圆角（如 Win10），窗口就是方正
      矩形 —— 也好过黑角。 */
   --win-radius: 0px;
-  --radius-sm: 6px;
-  --radius: 10px;
-  --radius-lg: 10px;
+  --radius-sm: var(--radius-control, 6px);
+  --radius: var(--radius-card, 10px);
+  --radius-lg: var(--radius-card, 10px);
   --glass-1: var(--layer-1);
   --glass-2: var(--layer-2);
   --glass-3: var(--layer-3);
@@ -467,11 +550,62 @@ textarea { border: none; }
   --topbar-2: #2f7fe8;
 }
 
+/* ── 自定义强调色：蓝色系派生色跟随 --accent（2026-12-04）──
+   只有 html[data-accent-custom] 存在（用户在设置页选了非默认强调色）时才生效；
+   默认主题仍走上面的硬编码值 —— 保证默认外观零变化。
+
+   为什么需要：原先 applyUiCustom 只设 --accent（323 处），而 --accent-hi(55) /
+   --accent-soft(26) / --pcl-sel(18) / --hint-fg / --btn-hl / --btn-normal 共
+   103 处仍是固定蓝（实测 var() 引用 110 处，含本次改用变量的主导航激活态）。用户选
+   「草绿」后按钮变绿、选中态与浅色变体仍蓝，界面出现
+   两套主色；设置页文案承诺的「选中态的那一抹颜色」也没兑现（--pcl-sel 不跟随）。
+
+   为什么用 color-mix 而不是 JS 算色：浏览器按当前 --accent 实时计算，主题切换
+   自动走对应分支，JS 只需切一个属性、不必监听主题变化重新派生。
+
+   ⚠️ --topbar-1/2 **故意不派生**（保持 PCL 亮蓝）。顶栏文字是白色
+   （06-stage.css 的 .win-btn / #tabs 等），实测跟随强调色后 8 个预设里 6 个
+   白字对比度掉到 1.62–2.62:1（琥珀 #ffb454 最差），远低于 UI 组件 3:1 下限；
+   压暗派生虽能救回对比度，却会把顶栏从亮蓝改成暗蓝、破坏品牌观感。
+   顶栏注释也写明「三套主题共用同一组」——它是窗口框架色，不在设置页承诺的
+   「按钮、链接、选中态」范围内。 */
+:root[data-accent-custom] {
+  --accent-hi: color-mix(in srgb, var(--accent) 68%, white);
+  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
+  --pcl-sel: color-mix(in srgb, var(--accent) 70%, black);
+  --hint-fg: color-mix(in srgb, var(--accent) 60%, white);
+  --btn-hl: color-mix(in srgb, var(--accent) 74%, white);
+  --btn-normal: color-mix(in srgb, var(--accent) 12%, white);
+}
+/* 亮色主题：派生方向相反（要更深才够对比）。
+   --btn-normal 保持中性灰不派生；--pcl-sel 与暗色同用 70% 混黑（见下方校准）。 */
+[data-theme='light'][data-accent-custom] {
+  --accent-hi: color-mix(in srgb, var(--accent) 70%, black);
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --hint-fg: color-mix(in srgb, var(--accent) 70%, black);
+  --btn-hl: color-mix(in srgb, var(--accent) 70%, black);
+}
+
 /* R46：窗口改回不透明后，画布（整个窗口矩形）用 --frame-bg 兜底 —— 别让画布
    露出 BrowserWindow 的硬编码 backgroundColor。html 的背景会传播给画布，
    且随主题/个性化底色联动。（页面自绘圆角壳已随 --win-radius: 0 归零，
    圆角改由 Win11 DWM 的 roundedCorners 提供，见 electron/main.js R46 注释。） */
 html { background: var(--frame-bg); }
+
+/* ── 键盘可达性：全站焦点环兜底（2026-12-04 从 04-usage.css 迁来）──
+   ⚠️ 这条必须留在基础层。原来它躺在 04-usage.css（用量页业务文件）里：功能上全站
+   生效，但语义错层 —— 一旦 04-usage.css 被拆分或改为按需加载，全站键盘焦点环会
+   **静默消失**，而最先受影响的是键盘用户（鼠标用户完全无感，最难被发现）。
+
+   ⚠️ 不要在这里写 border-radius。曾经写过 `border-radius: 6px`，于是本来就是
+   10px 圆角的窗口按钮 / 顶栏页签被聚焦时"变方"（outline 跟随元素自身
+   border-radius 绘制，不需要也不应该由焦点环强制指定）。
+   本规则只负责「形状无关」的三件事：颜色、粗细、偏移。
+   各组件的 `.<xxx>:focus-visible` 特异性 (0,2,0) 高于本条 (0,1,0)，照常覆盖。 */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
 
 body {
   background: transparent;
@@ -583,7 +717,7 @@ html[data-wp='on'] #app-bg { display: none; }
   height: 100%;
   color: var(--text);
   font-family: 'Microsoft YaHei', 'PingFang SC', 'Noto Sans SC', system-ui, sans-serif;
-  font-size: 14px;
+  font-size: var(--fs-300);
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto 1fr;
@@ -608,12 +742,12 @@ html[data-wp='on'] #app-bg { display: none; }
   padding: 28px 30px;
   background: var(--layer-1);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   box-shadow: var(--lift-lg), var(--paper-edge);
   display: flex; flex-direction: column; gap: 12px;
 }
-.loading-title { font-size: 16px; font-weight: 600; }
-.loading-sub { color: var(--muted); font-size: 14px; }
+.loading-title { font-size: var(--fs-400); font-weight: 600; }
+.loading-sub { color: var(--muted); font-size: var(--fs-300); }
 .loading-spinner {
   width: 22px; height: 22px;
   border: 3px solid var(--border);
@@ -631,7 +765,19 @@ html[data-wp='on'] #app-bg { display: none; }
        .btn 本身是 inline-flex + gap:6px + justify-content:center，不塌陷）。
      · `.btn-spin` 默认 display:none，所以静止态不占位、不产生多余 gap。
    ⚠️ 这里**不要**给 `.btn` 加 min-width 之类的补丁：每个按钮文案宽度不同，
-      `.btn.is-loading { display:inline-flex }` 也不需要 —— .btn 本来就是 inline-flex。 */
+      `.btn.is-loading { display:inline-flex }` 也不需要 —— .btn 本来就是 inline-flex。
+   ⚠️ 2026-12-12 更正：上面"零位移"的说法**不准确**，别照着它推结论。
+      `.btn-spin` 从 display:none 变成 inline-block 后是一个**新的 flex item**，
+      13px 宽 + 一次 6px 的 gap = 按钮整体**变宽 19px**，justify-content:center
+      又让文案右移 9.5px。所以 qaBtnBusy 也有位移，只是：
+        · 恒定 19px，不随文案长度变化；
+        · 换文案那种是 0~40px 不等、且换回来时还要再跳一次（两个方向）。
+      真正零位移做不到 —— 要么给每个 .btn 预留 19px（静止态就宽一截，且违反上面
+      "不要加 min-width"那条），要么把 spinner 绝对定位进左内边距（.btn-small 的
+      padding-left 只有 11px、.btn-mini 只有 9px，13px 的圈会压住文案首字）。
+      这两种都是改整站按钮观感的决定，不该由某一条加载态规则顺手做掉。
+      结论：契约仍然成立（"别换文案"是对的），只是它换来的是"位移更小更稳"，
+      不是"没有位移"。 */
 .btn-spin {
   display: none;
   /* 13px + 2px 描边：比 11px 更清楚，又不会把 .btn-small（28px 高）的基线顶歪 */
@@ -659,13 +805,13 @@ html[data-wp='on'] #app-bg { display: none; }
   max-height: 180px;
   overflow-y: auto;
   font-family: var(--mono);
-  font-size: 11px;
+  font-size: var(--fs-100);
   line-height: 1.6;
   color: var(--muted);
   white-space: pre-wrap;
   word-break: break-all;
   background: var(--inset-bg);
-  border-radius: 10px;
+  border-radius: var(--radius-card);
   padding: 10px 12px;
   box-shadow: var(--inset-edge);
 }

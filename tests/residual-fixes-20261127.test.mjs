@@ -52,7 +52,10 @@ test('G6 #7 random-image/downloader：镜像/代理/发图冷却用 elapsed', ()
   assert.match(s, /expiredSince\(at, PXIMG_BAD_TTL_MS\)/);
   assert.match(s, /!expiredSince\(downAt, PROXY_DOWN_COOLDOWN_MS\)/);
   assert.match(s, /withinWindow\(this\.lastSendAt, ms\)/);
-  assert.match(s, /withinWindow\(this\.inFlightSince, ms\)/);
+  // 2026-12-06：并发占位改为按 chatKey 分桶（默认 cooldownMs=0 时也必须生效），
+  // 判据仍用 withinWindow，避免未来时间戳把某个会话永久锁死。
+  assert.match(s, /this\.inFlight\.has\(key\)/);
+  assert.match(s, /withinWindow\(at, INFLIGHT_TTL_MS, now\)/);
   assert.doesNotMatch(s, /downUntil > Date\.now\(\)/);
 });
 

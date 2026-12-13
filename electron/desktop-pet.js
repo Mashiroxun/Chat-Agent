@@ -7,6 +7,7 @@ import * as electronApi from 'electron';
 // 应用启动即崩，而 node --check 查不出来）。按 main.js 的口径从命名空间取。
 const webUtils = electronApi.webUtils ?? electronApi.default?.webUtils ?? null;
 import { petSize, restorePetBounds, dragPetBounds, layoutPetSpeechWindow, layoutDetachedPetSpeech } from './desktop-pet-geometry.js';
+import { partitionPickedFiles } from './chat-attachments.js';
 
 const directory = path.dirname(fileURLToPath(import.meta.url));
 
@@ -156,18 +157,28 @@ function applyPetOpacity(win, value) {
   function attachChildRecovery(win, { label, setReady, onGiveUp = null }) {
     let reloads = 0;
     let healthyTimer = null;
+    let reloadTimer = null;
+    const clearTimers = () => {
+      if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+      if (reloadTimer) { clearTimeout(reloadTimer); reloadTimer = null; }
+    };
     win.webContents.on('did-finish-load', () => {
       if (healthyTimer) clearTimeout(healthyTimer);
       healthyTimer = setTimeout(() => { healthyTimer = null; reloads = 0; }, 60_000);
       healthyTimer.unref?.();
     });
+    win.on('closed', clearTimers);
     win.webContents.on('render-process-gone', (_event, details) => {
-      if (healthyTimer) { clearTimeout(healthyTimer); healthyTimer = null; }
+      clearTimers();
       setReady(false);
       if (!closed && !win.isDestroyed() && reloads < 1) {
         reloads += 1;
         report(`${label}渲染进程停止（${details.reason}），800ms 后自动重载一次…`);
-        setTimeout(() => { try { if (!win.isDestroyed()) win.webContents.reload(); } catch { /* 窗口可能已关 */ } }, 800).unref?.();
+        reloadTimer = setTimeout(() => {
+          reloadTimer = null;
+          try { if (!win.isDestroyed()) win.webContents.reload(); } catch { /* 窗口可能已关 */ }
+        }, 800);
+        reloadTimer.unref?.();
         return;
       }
       report(`${label}渲染进程反复停止（${details.reason}），已销毁该窗口`);
@@ -473,7 +484,11 @@ function applyPetOpacity(win, value) {
     const cursor = screen.getCursorScreenPoint();
     const bounds = petWindow.getBounds();
     drag = { offset: { x: cursor.x - bounds.x, y: cursor.y - bounds.y }, size: { width: bounds.width, height: bounds.height }, scene: { ...publicLayout().scene }, lastTick: Date.now() };
-    dragTimer = setInterval(() => { if (drag && Date.now() - drag.lastTick > 80) tickDrag(); }, 32);
+    dragTimer = setInterval(() => {
+      // 32ms 的拖动轮询与窗口销毁/显示器拔插存在竞态：回调里 getBounds/setBounds
+      // 抛错会冒到 uncaughtException。拖动是高频路径，必须自己收住。
+      try { if (drag && Date.now() - drag.lastTick > 80) tickDrag(); } catch { /* 窗口已销毁 */ }
+    }, 32);
   }
   async function importModel() {
     // 2026-11-24 修（工作流第 1 轮 P3）：pickModel 对非 .model3.json 后缀会 throw，
@@ -541,10 +556,12 @@ function applyPetOpacity(win, value) {
     send('qqa-pet:visibility', visible);
   }
   function displaysChanged() {
-    if (!alive() || drag) return;
-    baseBounds = restorePetBounds(baseBounds, petSize(settings().scale), screen.getAllDisplays(), screen.getPrimaryDisplay().id);
-    applyWindowGeometry(true);
-    persistPosition();
+    try {
+      if (!alive() || drag) return;
+      baseBounds = restorePetBounds(baseBounds, petSize(settings().scale), screen.getAllDisplays(), screen.getPrimaryDisplay().id);
+      applyWindowGeometry(true);
+      persistPosition();
+    } catch { /* display 事件与窗口销毁/热插拔竞态 */ }
   }
   function reconcileService() {
     if (closed) return;
@@ -598,6 +615,7 @@ function applyPetOpacity(win, value) {
       if (started && !closed) return Promise.resolve(host);
       if (!Number.isInteger(Number(port)) || Number(port) < 1 || Number(port) > 65535) throw new Error('桌宠服务端口无效');
       const run = (async () => {
+      try {
       lastStartOpts = { port, consoleToken };
       // 2026-11-28 修（审查 P2）：started/closed 原来在窗口创建**之前**提交 ——
       // session.fromPartition / new BrowserWindow 阶段抛错时 started=true 残留：
@@ -606,10 +624,22 @@ function applyPetOpacity(win, value) {
       // 状态提交挪到窗口链路全部就绪之后（见函数尾）—— 中段失败时 started 保持
       // false，允许重试；loadURL 失败路径本就有 host.close() 收尾 + 重抛。
       closed = false;
+      // 上一次 start 若在中段失败（见下方整体 try/catch），可能留下定时器。
+      // 重试前先清掉，避免同一个 host 里叠出两套 cursor/service 轮询。
+      if (cursorTimer) { clearInterval(cursorTimer); cursorTimer = null; }
+      if (serviceTimer) { clearInterval(serviceTimer); serviceTimer = null; }
       origin = `http://127.0.0.1:${Number(port)}`;
       petSession = session.fromPartition('qqa-desktop-pet');
       petSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
       petSession.setPermissionCheckHandler(() => false);
+      // 2026-12-06（P3）：主窗口的 defaultSession 已强制 direct，桌宠用的是独立
+      // partition；这里同样必须直连，否则某些系统代理/PAC 会把 127.0.0.1 的
+      // /api/desktop-pet/model/* 请求转走，而该请求带着进程私有的 x-console-token。
+      try {
+        await petSession.setProxy({ mode: 'direct' });
+      } catch (error) {
+        report(`桌宠网络直连设置失败（继续以系统代理运行）：${error?.message || error}`);
+      }
       petSession.webRequest.onBeforeSendHeaders({ urls: [`${origin}/api/desktop-pet/model/*`] }, (details, callback) => {
         let permitted = false;
         try { const url = new URL(details.url); permitted = url.origin === origin && url.pathname.startsWith('/api/desktop-pet/model/'); } catch { /* reject token injection */ }
@@ -647,6 +677,7 @@ function applyPetOpacity(win, value) {
       // 稳定加载 60 秒后才恢复重载预算；第一次崩自动重载一次，再崩就整组收掉。
       let rendererReloads = 0;
       let rendererHealthyTimer = null;
+      let rendererReloadTimer = null;
       petWindow.webContents.on('did-finish-load', () => {
         if (rendererHealthyTimer) clearTimeout(rendererHealthyTimer);
         rendererHealthyTimer = setTimeout(() => { rendererHealthyTimer = null; rendererReloads = 0; }, 60_000);
@@ -654,11 +685,20 @@ function applyPetOpacity(win, value) {
       });
       petWindow.webContents.on('render-process-gone', (_event, details) => {
         if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
+        if (rendererReloadTimer) { clearTimeout(rendererReloadTimer); rendererReloadTimer = null; }
         rendererReady = false; endDrag(); clearSpeechSize(); cancelPreviews('桌宠渲染进程已停止');
         if (!closed && alive() && rendererReloads < 1) {
           rendererReloads += 1;
           report(`桌宠渲染进程停止（${details.reason}），正在自动重载一次…`);
-          setTimeout(() => { try { if (alive()) petWindow.webContents.reload(); } catch { /* 窗口可能已关 */ } }, 800).unref?.();
+          // 捕获崩溃窗口：800ms 内用户点了「重新打开桌宠」时，模块级 petWindow
+          // 已指向新窗口；旧定时器绝不能 reload 新窗口（会打断正在加载的页面）。
+          const crashedWindow = petWindow;
+          rendererReloadTimer = setTimeout(() => {
+            rendererReloadTimer = null;
+            if (closed || petWindow !== crashedWindow || crashedWindow.isDestroyed()) return;
+            try { crashedWindow.webContents.reload(); } catch { /* 窗口可能已关 */ }
+          }, 800);
+          rendererReloadTimer.unref?.();
         } else {
           report(`桌宠渲染进程反复停止（${details.reason}），已关闭桌宠窗口，请从设置里重新打开`);
           try { host.close(); } catch { /* ignore */ }
@@ -680,7 +720,16 @@ function applyPetOpacity(win, value) {
         event.preventDefault();
         void update({ visible: false });
       });
-      petWindow.on('closed', () => { if (!closed) host.close(); petWindow = null; rendererReady = false; speechSize = { width: 0, height: 0 }; baseBounds = null; windowLayout = null; });
+      petWindow.on('closed', () => {
+        if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
+        if (rendererReloadTimer) { clearTimeout(rendererReloadTimer); rendererReloadTimer = null; }
+        if (!closed) host.close();
+        petWindow = null;
+        rendererReady = false;
+        speechSize = { width: 0, height: 0 };
+        baseBounds = null;
+        windowLayout = null;
+      });
       handle('qqa-pet:state', () => state || service()?.getState?.() || {});
       handle('qqa-pet:observe', () => service()?.observeNow?.({ manual: true }));
       handle('qqa-pet:speech', (value) => { presentSpeech(value?.text); return { ok: true }; });
@@ -775,10 +824,13 @@ function applyPetOpacity(win, value) {
           }))
           .filter((f) => f.path)
           .slice(0, 8);
-        // 只放行用户亲自选过的文件（见 pickedChatFiles 的注释）
-        const files = incoming.filter((f) => isPickedFile(f.path));
-        if (incoming.length && !files.length) {
-          return { ok: false, error: '这个文件没有经过选择流程，请重新用「+」选一次' };
+        // 只放行用户亲自选过的文件（见 pickedChatFiles 的注释）。
+        // 混有 1 个过期文件时不能把过期那个静默丢掉 —— 渲染层会清空全部附件，
+        // 用户以为都发出去了。任何被拒项都整批退回，让他重新选。
+        const { files, rejected } = partitionPickedFiles(incoming, isPickedFile);
+        if (rejected.length) {
+          const names = rejected.map((f) => f.name || path.basename(f.path)).join('、');
+          return { ok: false, error: `这些文件的选择已过期，请重新用「+」选一次：${names}` };
         }
         if (!text.trim() && !files.length) return { ok: false, error: '说点什么吧，或者带个文件' };
         chatBusy = true;
@@ -891,16 +943,20 @@ function applyPetOpacity(win, value) {
       //   合并后：静止时开销 ≈ 0，移动时 10Hz，峰值减半。
       let lastGaze = { x: Number.NaN, y: Number.NaN };
       cursorTimer = setInterval(() => {
-        if (!alive() || !petWindow.isVisible() || settings().gazeTracking === false) return;
-        const position = screen.getCursorScreenPoint();
-        const bounds = petWindow.getBounds();
-        const x = position.x - bounds.x;
-        const y = position.y - bounds.y;
-        // 相对坐标同时覆盖两种情况：光标没动、以及窗口没动 → 不需要重发。
-        // 拖窗口时 bounds 变化会让相对坐标变，那时照常发送（不会漏）。
-        if (x === lastGaze.x && y === lastGaze.y) return;
-        lastGaze = { x, y };
-        send('qqa-pet:cursor', { x, y });
+        // 100ms 轮询同样有"alive 检查后窗口刚好销毁"的竞态：getBounds 会抛
+        // Object has been destroyed。收住它，否则一次关闭就弹致命框。
+        try {
+          if (!alive() || !petWindow.isVisible() || settings().gazeTracking === false) return;
+          const position = screen.getCursorScreenPoint();
+          const bounds = petWindow.getBounds();
+          const x = position.x - bounds.x;
+          const y = position.y - bounds.y;
+          // 相对坐标同时覆盖两种情况：光标没动、以及窗口没动 → 不需要重发。
+          // 拖窗口时 bounds 变化会让相对坐标变，那时照常发送（不会漏）。
+          if (x === lastGaze.x && y === lastGaze.y) return;
+          lastGaze = { x, y };
+          send('qqa-pet:cursor', { x, y });
+        } catch { /* 窗口/显示器销毁竞态 */ }
       }, 100);
       screen.on('display-removed', displaysChanged);
       screen.on('display-metrics-changed', displaysChanged);
@@ -928,7 +984,13 @@ function applyPetOpacity(win, value) {
         setReady: (v) => { speechReady = v; },
         onGiveUp: () => {
           clearSpeechSize();
-          if (!closed && alive()) void dialog.showMessageBox(petWindow, { type: 'warning', title: 'QQ Agent 桌宠', message: '桌宠回复气泡反复崩溃，已停止显示回复气泡，重启应用后可恢复。', buttons: ['好'] }).catch(() => {});
+          if (!closed && alive()) {
+            // 同步 throw（父窗口刚好销毁）也必须收住：这条回调在 render-process-gone
+            // 事件里，异常会直接冒到 uncaughtException 弹致命框。
+            try {
+              void dialog.showMessageBox(petWindow, { type: 'warning', title: 'QQ Agent 桌宠', message: '桌宠回复气泡反复崩溃，已停止显示回复气泡，重启应用后可恢复。', buttons: ['好'] }).catch(() => {});
+            } catch { /* 父窗口销毁竞态 */ }
+          }
         },
       });
       speechWindow.webContents.on('preload-error', (_event, _preloadPath, error) => report(`桌宠气泡 preload 加载失败：${error?.message || error}`));
@@ -951,6 +1013,15 @@ function applyPetOpacity(win, value) {
       started = true;
       closed = false;
       return host;
+      } catch (error) {
+        // 2026-12-06（P2）：旧实现只给 loadURL 包了 try/catch。中段失败
+        // （new BrowserWindow / speechWindow / applyState）时 cursorTimer、
+        // serviceTimer、screen 监听和 ipcMain.handle 已经注册，却没有统一回收：
+        // 下一次 start()/reopen() 会因重复 handle 抛错，桌宠本会话再也起不来。
+        // 任何失败都走 host.close() 清干净，让"重新打开桌宠"可以真正重试。
+        try { host.close(); } catch { /* 清理失败不覆盖原始错误 */ }
+        throw error;
+      }
       })();
       // 守卫收尾：无论成败都清掉在途标记（失败要允许重试；成功时 started 已置位，
       // 首行 `started && !closed` 守卫接管）。
@@ -1018,16 +1089,29 @@ function applyPetOpacity(win, value) {
         // #12312/#42031）—— 多屏热插拔后可能把另一块屏的缩略图交给模型。
         // 改成先用多种 display_id 形态匹配，索引只作最后兜底且必须是单屏。
         const normId = (v) => String(v ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
+        // 2026-12-11 修（D3A-1）：原第三级对 normId 结果做 endsWith('display'+num) 是死分支 ——
+        // normId 把冒号擦掉了，"display1:1" → "display11"，endsWith('display1') 恒 false。
+        // 改为从**原始** display_id 里提取冒号前的 display(\d+) 段再与 num 比较。
+        const displayNumOf = (v) => {
+          const m = /(?:^|[^a-z0-9])display(\d+)/i.exec(String(v ?? ''));
+          return m ? m[1] : '';
+        };
         let source = sources.find((item) => String(item.display_id) === String(display.id)
           || normId(item.display_id) === normId(display.id));
         if (!source) {
-          // display_id 常见形态 "display1:1"，display.id 是 "\\.\DISPLAY1" —— 抽末尾序号再比
+          // display_id 常见形态 "display1:1"，display.id 是 "\\.\DISPLAY1" —— 取冒号前的
+          // display(\d+) 段（不是擦掉冒号后的 normId）与 display.id 末尾序号比较。
           const num = String(display.id).match(/(\d+)\s*$/)?.[1];
-          if (num) source = sources.find((item) => normId(item.display_id).endsWith(`display${num}`)
+          if (num) source = sources.find((item) => displayNumOf(item.display_id) === num
             || String(item.display_id).includes(`:${num}`));
         }
-        if (!source && sources.length === 1) source = sources[0];
-        if (!source || source.thumbnail.isEmpty()) throw new Error('无法读取所选屏幕，请检查系统屏幕录制权限');
+        if (!source && sources.length === 1) source = sources[0];   // 单 source 无歧义，安全兜底
+        // 2026-12-11（D3A-1）：即使 sources.length === screen.getAllDisplays().length 也**不按
+        // 索引 / bounds 猜** —— Electron 不保证 getSources 与 getAllDisplays 顺序一致（issue
+        // #12312/#42031/#41755），source 缩略图也无法与 display.bounds 可靠对应，猜错会把
+        // 另一块屏交给模型。匹配不到就明确报"编号对应失败"，不再误导用户去查录制权限。
+        if (!source) throw new Error('显示器编号对应失败，请重新选择屏幕（若使用多显示器，请确认屏幕未断开）');
+        if (source.thumbnail.isEmpty()) throw new Error('无法读取所选屏幕，请检查系统屏幕录制权限');
         const image = source.thumbnail;
         const bitmap = image.resize({ width: 16, height: 9, quality: 'good' }).toBitmap({ scaleFactor: 1 });
         const fingerprint = [];
@@ -1056,8 +1140,10 @@ function applyPetOpacity(win, value) {
       closed = true;
       cancelPreviews('桌宠窗口已关闭');
       const previousService = boundService;
-      if (previousService) previousService.bindHost?.(null);
-      endDrag();
+      // 插件/屏幕 API 在退出竞态里可能抛；close 是最后一道清理，任何一步失败
+      // 都不能阻断后面的定时器/IPC/窗口回收。
+      try { if (previousService) previousService.bindHost?.(null); } catch { /* ignore */ }
+      try { endDrag(); } catch { /* ignore */ }
       speechSize = { width: 0, height: 0 };
       clearInterval(cursorTimer);
       clearInterval(serviceTimer);
@@ -1070,23 +1156,23 @@ function applyPetOpacity(win, value) {
       for (const channel of ipcHandlers.splice(0)) ipcMain.removeHandler(channel);
       screen.removeListener('display-removed', displaysChanged);
       screen.removeListener('display-metrics-changed', displaysChanged);
-      if (petSession) petSession.webRequest.onBeforeSendHeaders(null);
+      try { if (petSession) petSession.webRequest.onBeforeSendHeaders(null); } catch { /* session 已销毁 */ }
       clearUsageTimers();
-      if (devAlive()) devWindow.destroy();
+      try { if (devAlive()) devWindow.destroy(); } catch { /* 已销毁 */ }
       devWindow = null;
       devReady = false;
-      if (chatAlive()) chatWindow.destroy();
+      try { if (chatAlive()) chatWindow.destroy(); } catch { /* 已销毁 */ }
       chatWindow = null;
       chatReady = false;
       chatBusy = false;
-      if (usageAlive()) usageWindow.destroy();
+      try { if (usageAlive()) usageWindow.destroy(); } catch { /* 已销毁 */ }
       usageWindow = null;
       usageReady = false;
       usageData = null;
-      if (speechAlive()) speechWindow.destroy();
+      try { if (speechAlive()) speechWindow.destroy(); } catch { /* 已销毁 */ }
       speechWindow = null;
       speechReady = false;
-      if (alive()) petWindow.destroy();
+      try { if (alive()) petWindow.destroy(); } catch { /* 已销毁 */ }
       petWindow = null;
       rendererReady = false;
       pendingCommands.length = 0;

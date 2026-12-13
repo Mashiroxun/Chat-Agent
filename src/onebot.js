@@ -2,6 +2,7 @@
 // （原版经 @snowluma/sdk 收事件；这里直接实现标准 OneBot v11，去掉 SDK 补丁依赖。）
 import WebSocket from 'ws';
 import { sanitizeUserText, escapeCqText } from './util.js';
+import { withinWindow } from './elapsed.js';
 import { skillManager } from './skills/manager.js';
 import { logger } from './logger.js';
 
@@ -9,6 +10,9 @@ const RECONNECT_MIN_MS = 3000;
 const RECONNECT_MAX_MS = 30000;
 // 连上 WS 但 get_login_info 失败（SnowLuma 还在启动/账号还没挂好）时的补拉间隔。
 const SELF_INFO_RETRY_MS = 15000;
+// 纯文本回显兜底：短文本必须有 mid 命中才认，长文本最多被文本命中这么多次。
+const OUTBOUND_TEXT_STRICT_MIN = 20;
+const OUTBOUND_TEXT_MAX_MATCHES = 3;
 
 /**
  * 正文 @ 规范化：把 `@昵称` 补成 `@昵称(QQ:xxx)`。
@@ -57,6 +61,12 @@ const SEND_TIMEOUT_MS = 90000;    // 发送类：协议端要接收 body + 解�
 // image/video/record 段，那才是需要长窗口的。
 // `send_(group|private)` 同时覆盖了 `send_group_msg` 与 `send_group_forward_msg`。
 const SLOW_ACTION = /^(send_(group|private|forward)|upload_|_send)/i;
+
+/** 请求超时/连接中断/响应不可解析时，协议端可能已经收完并发出去了。 */
+function sendMayHaveBeenDelivered(error) {
+  return /超时|timeout|timed out|ECONNRESET|EPIPE|socket hang up|响应不是合法 JSON|响应缺少 status\/retcode/i
+    .test(String(error?.message ?? error));
+}
 
 /**
  * 把 fetch 的 `cause` 链挖成人话。
@@ -117,6 +127,93 @@ export class OneBotClient {
     // 而 send_message / get_group_info 等全走 HTTP —— HTTP 401此前完全静默，
     // 表现为「群友说机器人不说话了」，日志里一条记录都没有。
     this.authErrorListeners = new Set();
+    // 最近直接经 OneBot 发出的文本（2026-12-06 自激触发专项）。
+    // 用途：self_id 缺失/为 0 且 get_login_info 尚未就绪时，消息路径没有任何
+    // 可靠身份可比对；`/api/chats/:key/test-send` 这类路由又只 appendSelf 文本、
+    // 不带 mid，store.findByMid 兜底也失效。这里按「会话 + 文本 + 时间窗」留一份
+    // 短期指纹，app.js 在身份不可用时据此丢弃自己的回显。发送前登记、失败确定性
+    // 失败时撤销；有界（每会话 20 条 / 全局 500 会话 / 30 秒窗口）。
+    this.recentOutbound = new Map();
+    this.recentOutboundLastPrune = 0;
+  }
+
+  #outboundKey(kind, id) {
+    return `${kind}:${id}`;
+  }
+
+  /** 发送前登记一条出站文本；返回可撤销的记录。 */
+  #rememberOutbound(kind, id, text) {
+    const now = Date.now();
+    const key = this.#outboundKey(kind, id);
+    let list = this.recentOutbound.get(key);
+    if (!list) {
+      list = [];
+      this.recentOutbound.set(key, list);
+    }
+    const rec = { text: String(text ?? ''), mid: null, at: now };
+    list.push(rec);
+    if (list.length > 20) list.splice(0, list.length - 20);
+    // 每分钟清一次过期条目：不必每次发送都遍历 500 个会话，但也不能让
+    // 已过 30 秒窗口的文本永久留在内存里（内容本身是聊天正文）。
+    if (now - (this.recentOutboundLastPrune || 0) > 60_000) {
+      this.recentOutboundLastPrune = now;
+      for (const [k, v] of this.recentOutbound) {
+        const live = (Array.isArray(v) ? v : []).filter((x) => withinWindow(x?.at, 30000, now));
+        if (live.length) this.recentOutbound.set(k, live);
+        else this.recentOutbound.delete(k);
+      }
+    }
+    if (this.recentOutbound.size > 500) {
+      // 极端流量下仍超限：按插入序丢最旧的会话，保证有界
+      while (this.recentOutbound.size > 500) {
+        const oldest = this.recentOutbound.keys().next().value;
+        if (oldest === undefined) break;
+        this.recentOutbound.delete(oldest);
+      }
+    }
+    return rec;
+  }
+
+  #forgetOutbound(rec) {
+    if (!rec) return;
+    for (const [k, list] of this.recentOutbound) {
+      const i = list.indexOf(rec);
+      if (i >= 0) {
+        list.splice(i, 1);
+        if (!list.length) this.recentOutbound.delete(k);
+        return;
+      }
+    }
+  }
+
+  /**
+   * 这条入站文本/消息 id 是否与最近直接发出的消息匹配。
+   * app.js 只在 self_id 不可靠时调用 —— 身份可用时按 QQ 号判定更准，不做文本匹配。
+   */
+  recentOutboundMatch(kind, id, { text = '', mid = null, windowMs = 30000, strictText = false } = {}) {
+    const list = this.recentOutbound.get(this.#outboundKey(kind, id));
+    if (!Array.isArray(list) || !list.length) return false;
+    const now = Date.now();
+    const wantMid = mid == null ? '' : String(mid);
+    const wantText = String(text ?? '');
+    // app.js 的入站判定总是传 mid：此时按严格口径 —— 短文本（<20 字）必须 mid
+    // 命中才算回显，避免群友 30 秒内发同样的「确实/在/？」被误吞。
+    // 不带 mid 参数的旧调用方（例如 test-send 指纹单测）保留历史文本兜底行为。
+    const strict = strictText === true || wantMid !== '';
+    const textFallbackAllowed = !strict || wantText.length >= OUTBOUND_TEXT_STRICT_MIN;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const rec = list[i];
+      if (!withinWindow(rec?.at, windowMs, now)) continue;
+      // 可靠路径（mid 命中）不受短文本约束，也不消耗文本命中额度。
+      if (wantMid && rec.mid != null && String(rec.mid) === wantMid) return true;
+      if (textFallbackAllowed && wantText && rec.text === wantText) {
+        const used = Number(rec.textMatches) || 0;
+        if (used >= OUTBOUND_TEXT_MAX_MATCHES) continue;
+        rec.textMatches = used + 1;
+        return true;
+      }
+    }
+    return false;
   }
 
   /** 注册 HTTP 鉴权失败回调（app.js 用它触发令牌轮换）。返回取消订阅函数。 */
@@ -433,7 +530,27 @@ export class OneBotClient {
         : '';
       throw new Error(`OneBot ${action} HTTP ${res.status}${hint}`);
     }
-    const body = await res.json().catch(() => ({}));
+    let body;
+    try {
+      body = await res.json();
+    } catch {
+      // 2026-12-04（P2）：HTTP 200 + 非 JSON（反向代理登录页 / 截断响应 / HTML）
+      // 旧实现把 body 变成 {}，随后"字段缺失视为成功"直接 resolve(undefined)，
+      // 发送队列会记一条其实没发出去的 appendSelf。解析失败必须是失败。
+      throw new Error(`OneBot ${action} 响应不是合法 JSON（HTTP ${res.status}）`);
+    }
+    // 2026-12-13（O1）：`{status:null,retcode:null,data:null}` 旧判据会放行 ——
+    // status/retcode 都"存在"（只是值为 null），随后两条兼容判据又把 null 当成功，
+    // 发送队列记一条根本没发出去的 appendSelf。现在 null 视为缺失；retcode 必须是
+    // 数字或纯数字字符串，避免对象/数组被 Number() 成 NaN 后又被 null 分支放行。
+    const validCode = typeof body?.retcode === 'number'
+      || (typeof body?.retcode === 'string' && /^-?\d+$/.test(body.retcode.trim()));
+    if (!body || typeof body !== 'object'
+        || (body.status == null && body.retcode == null)
+        || (body.retcode != null && !validCode)) {
+      // 合法 JSON 但连 OneBot 信封都没有：同样不能当成功。
+      throw new Error(`OneBot ${action} 响应缺少 status/retcode（HTTP ${res.status}）`);
+    }
     // 2026-11-28 修（P3）：旧判据是 `status !== 'ok' && retcode !== 0` —— 两个字段
     //   只要有一个"看起来成功"就放行，于是 {status:'ok', retcode:120} 会被当成
     //   发送成功（上层会 appendSelf 一条其实没发出去的消息）。改为两边都不能互相
@@ -512,8 +629,21 @@ export class OneBotClient {
 
   async sendText(kind, id, text, { replyToMessageId = null, atUserId = null } = {}) {
     const segments = OneBotClient.#replyAtSegments({ replyToMessageId, atUserId });
-    segments.push({ type: 'text', data: { text: escapeCqText(String(text ?? '')) } });
-    return this.sendSegments(kind, id, segments);
+    const plain = String(text ?? '');
+    segments.push({ type: 'text', data: { text: escapeCqText(plain) } });
+    // 发送前登记：协议端的 WS 回显可能先于 HTTP 响应到达；等成功后再记就晚了。
+    // app.js 只在 self_id 不可靠时用这份指纹兜底（见 recentOutboundMatch）。
+    const rec = this.#rememberOutbound(kind, id, plain);
+    try {
+      const data = await this.sendSegments(kind, id, segments);
+      if (rec && data?.message_id != null) rec.mid = String(data.message_id);
+      return data;
+    } catch (error) {
+      // 确定性失败（未连接/参数被拒）不会有回显，撤销登记，避免误吞之后
+      // 用户恰好发来同样一句话；超时/连接中断则保留，防重试重复发送。
+      if (!sendMayHaveBeenDelivered(error)) this.#forgetOutbound(rec);
+      throw error;
+    }
   }
 
   async sendSticker(kind, id, imageUrl, { replyToMessageId = null, atUserId = null } = {}) {
@@ -548,11 +678,10 @@ export class OneBotClient {
   async sendPoke(kind, id, targetUserId) {
     // 2026-11-28 修（P2）：超时可能已经送达，不能再换一个 action 补一次
     // （group_poke 成功 + send_poke 重发 = 对方被拍两下）。只有确定性失败
-    // （不支持该 action / 参数被拒）才回退。
-    const maybeDelivered = (error) => /超时|timeout|timed out|ECONNRESET|EPIPE|socket hang up/i
-      .test(String(error?.message ?? error));
+    // （不支持该 action / 参数被拒）才回退。2026-12-06：HTTP 200 非 JSON /
+    // 缺 status 同样可能是动作已执行但响应坏了，一并按"不确定"处理。
     const fallback = (first, args) => {
-      if (maybeDelivered(first)) throw first;
+      if (sendMayHaveBeenDelivered(first)) throw first;
       return this.call('send_poke', args);
     };
     if (kind === 'private') {
@@ -578,8 +707,12 @@ export class OneBotClient {
     const mid = normalizeMessageId(messageId);
     if (mid === null) throw new Error(`message_id 不合法：${messageId}`);
     const payload = { message_id: mid, emoji_id: String(emojiId), set: !!set };
-    return this.call('set_msg_emoji_like', payload).catch(() =>
-      this.call('set_group_reaction', { message_id: mid, code: String(emojiId), is_set: !!set }));
+    return this.call('set_msg_emoji_like', payload).catch((error) => {
+      // 超时/连接中断/响应不可解析 = 动作可能已生效，不能再换一种口径补点一次。
+      // 与 sendPoke 同一取舍（2026-12-06）。
+      if (sendMayHaveBeenDelivered(error)) throw error;
+      return this.call('set_group_reaction', { message_id: mid, code: String(emojiId), is_set: !!set });
+    });
   }
 
   /**

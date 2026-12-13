@@ -198,18 +198,30 @@ export function createDesktopPetService(deps) {
   // 落盘节流锚点必须在这里声明：上方恢复路径（:209）就会调 persist()，声明放
   // 到 persist 定义处会因 TDZ 在启动时炸掉（2026-11-19 修）。
   let lastPersistAt = 0;
+  // 2026-12-13（D4）：启动读取失败（EBUSY/EPERM）≠ 文件损坏。旧实现把它当
+  // 损坏，复制一份"损坏备份"后 persist 空状态，把 activeSeconds=999 清零。
+  // 读不了时保持空内存状态但禁止本次落盘，原文件原样保留。
+  let stateReadFailed = false;
   if (fs.existsSync(stateFile)) {
-    let restored;
-    try { restored = restoreState(JSON.parse(fs.readFileSync(stateFile, 'utf8'))); }
-    catch { restored = { state: emptyState(), repaired: true }; }
-    // Back up exact bytes before replacing damaged data. Copy failures must
-    // stop here, so a later save cannot overwrite the only original copy.
-    if (restored.repaired) {
-      fs.copyFileSync(stateFile, `${stateFile}.corrupt-${Date.now()}-${crypto.randomUUID()}`, fs.constants.COPYFILE_EXCL);
-      persistenceError = '桌宠数据包含无效字段，已恢复可用数据并保留原始备份';
+    let raw = null, readError = null;
+    try { raw = fs.readFileSync(stateFile, 'utf8'); }
+    catch (error) { readError = error; }
+    if (readError && readError?.code !== 'ENOENT') {
+      stateReadFailed = true;
+      persistenceError = `桌宠状态读取失败，已保留原文件：${String(readError?.message ?? readError).slice(0, 300)}`;
+    } else if (raw != null) {
+      let restored;
+      try { restored = restoreState(JSON.parse(raw)); }
+      catch { restored = { state: emptyState(), repaired: true }; }
+      // Back up exact bytes before replacing damaged data. Copy failures must
+      // stop here, so a later save cannot overwrite the only original copy.
+      if (restored.repaired) {
+        fs.copyFileSync(stateFile, `${stateFile}.corrupt-${Date.now()}-${crypto.randomUUID()}`, fs.constants.COPYFILE_EXCL);
+        persistenceError = '桌宠数据包含无效字段，已恢复可用数据并保留原始备份';
+      }
+      state = restored.state;
+      if (restored.repaired) persist();
     }
-    state = restored.state;
-    if (restored.repaired) persist();
   }
   let host = null, active = false, timer = null, flight = null, emitter = () => {}, lastTick = now(), lastAuto = 0, lastFingerprint = null, lastClick = 0, failures = 0;
   let lastLoadedModelId = state.models.some((m) => m.id === state.lastLoadedModelId) ? state.lastLoadedModelId : '';
@@ -231,6 +243,9 @@ export function createDesktopPetService(deps) {
   //      （activeSeconds 是秒级统计，60s 窗口内的损失可忽略；用户操作/回复完成
   //      仍走 persist() 立即写，语义不变）。
   function writeStateFile() {
+    // 2026-12-13（D4）：启动时读失败过，磁盘上仍是用户的原文件；本次运行
+    // 不允许用空状态覆盖它。保持原文件，等下次启动重新读取。
+    if (stateReadFailed) return false;
     const tmp = `${stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
     try {
       fs.mkdirSync(root, { recursive: true });

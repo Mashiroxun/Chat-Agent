@@ -124,6 +124,40 @@ function importsSave() {
     }
   } catch (e) { log(`动态壁纸登记表写入失败：${e?.message ?? e}`); }
 }
+
+// 重新录制的原子回滚（2026-12-06）：redo 只把旧缓存目录改名到 wallpaper-redo/，
+// 不删除登记表条目。扫描时旧 hash 的 cachePath 不存在 → 自动退回静态；新导入
+// 成功才覆盖登记表并删除备份，失败/超时则把备份目录改名回原 hash。这样
+// 「redo 已删缓存、start 又失败」不会再永久丢掉旧动态壁纸。
+const REDO_ROOT = path.join(DATA_DIR, 'wallpaper-redo');
+const redoBackups = new Map();   // key -> { hash, path, at }
+function redoBackupPath(hash) { return path.join(REDO_ROOT, hash); }
+function redoRestore(key) {
+  const b = redoBackups.get(key);
+  if (!b) return false;
+  const target = path.join(DATA_DIR, 'wallpaper-dynamic', b.hash);
+  try {
+    if (fs.existsSync(b.path)) {
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.rmSync(target, { recursive: true, force: true });
+      fs.renameSync(b.path, target);
+      cache = { at: 0, result: null };
+      log(`重新录制失败，已恢复旧动态壁纸缓存：${key}`);
+    }
+    redoBackups.delete(key);
+    return true;
+  } catch (e) {
+    // 保留备份和账目：下次导入开始/再次 redo 时还能再试，不能把唯一副本删了。
+    log(`重新录制失败，恢复旧动态壁纸缓存也失败（备份保留在 ${b.path}）：${e?.message ?? e}`);
+    return false;
+  }
+}
+function redoDrop(key) {
+  const b = redoBackups.get(key);
+  if (!b) return;
+  try { fs.rmSync(b.path, { recursive: true, force: true }); } catch { /* 备份删不掉不影响新缓存 */ }
+  redoBackups.delete(key);
+}
 async function dynHashOf(id) {
   const reg = importsLoad()[id];
   if (!reg?.hash) return '';
@@ -192,24 +226,28 @@ function canonicalize(cfg) {
 
 function stateSave(cfg) {
   const c = canonicalize(cfg);
+  let ok = true;
   try {
     const file = path.join(DATA_DIR, 'wallpaper-state.json');
     if (!c) {
       fs.rmSync(file, { force: true });
       // 2026-11-19 修（第五轮 P3）：状态镜像与墓碑改走 atomic-write（同 importsSave）
       if (!atomicWriteText(OFF_TOMBSTONE, JSON.stringify({ at: new Date().toISOString() }))) {
+        ok = false;
         log('壁纸关闭墓碑写入失败：磁盘写入未成功（详见日志）');
       }
     } else {
       if (!atomicWriteText(file, JSON.stringify(c, null, 2))) {
+        ok = false;
         log('壁纸状态镜像写入失败：磁盘写入未成功（详见日志）');
       }
       fs.rmSync(OFF_TOMBSTONE, { force: true });
     }
   } catch (e) {
+    ok = false;
     log(`壁纸状态写入失败（不影响控制台本地使用）：${e?.message ?? e}`);
   }
-  return c;
+  return { ok, cfg: c };
 }
 
 const VIDEO_EXT = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv']);
@@ -415,32 +453,52 @@ export const providers = {
   // 当前壁纸状态读写（/api/wallpaper/state 路由 + wallpaper-chat 技能共用）
   'wallpaper.state.get': () => ({ ok: true, cfg: stateLoad(), offAt: stateOffAt() }),
   'wallpaper.state.set': async ({ cfg } = {}) => {
+    // 2026-12-04（NEW-08）：区分"显式关闭"（cfg === null）与"非法输入"。
+    //   原来任何 canonicalize 失败都走 stateSave(null) —— 空 body（bodyOf 给 {}）
+    //   或非法 id 会直接删掉壁纸状态文件并写"已关闭"墓碑，把非法请求当成
+    //   用户主动关壁纸。现在非法输入直接拒绝，不触碰持久状态。
+    if (cfg !== null && !canonicalize(cfg)) {
+      return { ok: false, error: '壁纸配置无效（缺少或非法的 id）；关闭壁纸请显式传 null' };
+    }
     const saved = stateSave(cfg);
-    return { ok: true, cfg: saved };
+    if (!saved.ok) return { ok: false, error: '壁纸状态写入失败（磁盘不可写）' };
+    return { ok: true, cfg: saved.cfg };
   },
   // 动态壁纸导入（场景 → WE 渲染窗录制；视频 → 截段 + 无缝循环）
   'wallpaper.import.start': async ({ id } = {}) => {
     const key = String(id || '').trim();
     if (!ID_RE.test(key)) return { ok: false, error: '非法的壁纸 id' };
-    const lib = await loadDynLib();
-    const result = await ensureScan();
+    // 重新录制失败的各条早退路径都要恢复旧缓存（没有 pending 时是空操作）。
+    const fail = (error) => { redoRestore(key); return { ok: false, error }; };
+    let lib;
+    try { lib = await loadDynLib(); }
+    catch (e) { redoRestore(key); throw e; }
+    let result;
+    try { result = await ensureScan(); }
+    catch (e) { redoRestore(key); throw e; }
     const entry = result.fileMap instanceof Map ? result.fileMap.get(key) : null;
-    if (!entry) return { ok: false, error: '壁纸不存在或已卸载' };
+    if (!entry) return fail('壁纸不存在或已卸载');
     // 只有场景和视频值得/能动态化；图片与 web 型直接拒绝
     const t = String(result.items.find((it) => it.id === key)?.type || '').toLowerCase();
     if (t === 'web' || (t !== 'scene' && entry.origMediaAbs && IMAGE_EXT.has(path.extname(entry.origMediaAbs).toLowerCase()))) {
-      return { ok: false, error: '这个壁纸是图片/网页类型，没有可动的内容' };
+      return fail('这个壁纸是图片/网页类型，没有可动的内容');
     }
     const source = t === 'scene' ? (fs.existsSync(entry.scenePkg) ? entry.scenePkg : entry.dir) : entry.origMediaAbs;
-    if (!source || !fs.existsSync(source)) return { ok: false, error: '找不到可导入的源文件' };
+    if (!source || !fs.existsSync(source)) return fail('找不到可导入的源文件');
     const weDir = await resolveWeDir();
     const weExe = weDir ? path.join(weDir, 'wallpaper64.exe') : '';
-    const r = lib.startImport(
-      { kind: t === 'scene' ? 'scene' : 'video', mediaAbs: source, scenePkg: source },
-      weExe,
-      DATA_DIR
-    );
-    if (!r.ok) return r;
+    let r;
+    try {
+      r = lib.startImport(
+        { kind: t === 'scene' ? 'scene' : 'video', mediaAbs: source, scenePkg: source },
+        weExe,
+        DATA_DIR
+      );
+    } catch (e) {
+      redoRestore(key);
+      throw e;
+    }
+    if (!r.ok) return fail(r.error);
     // 任务结束后落登记表 + 扫描缓存失效（新列表里它就是动态的了）
     // 2026-11-19 修（第六轮 P3）：async 回调包 catch —— 这是全仓唯一一处
     // setInterval(async …)。当前函数体实际抛不出来（jobOf 纯查表、importsSave
@@ -456,6 +514,8 @@ export const providers = {
         // 2026-11-29：时钟回拨时裸减法为负、超时永不触发，interval 会空转到时间追平。
         // withinWindow 对未来时间戳返回 false（视为已超时），正常时间下与减法等价。
         const expired = !withinWindow(watchStartedAt, 30 * 60 * 1000);
+        // 先恢复 redo 的旧缓存，再走原来的清定时器分支（保持幂等）。
+        if (!job || expired) redoRestore(key);
         if (!job || expired) { clearInterval(watch); return; }
         if (!job.done) return;
         clearInterval(watch);
@@ -463,6 +523,11 @@ export const providers = {
           importsLoad()[key] = { hash: job.hash, at: Date.now() };
           importsSave();
           cache = { at: 0, result: null };
+          redoDrop(key);
+        } else {
+          // 导入失败：把 redo 改名走的旧缓存和登记恢复回来，不能让一次失败
+          // 永久丢掉用户原来能用的动态壁纸。
+          redoRestore(key);
         }
       })().catch(() => { /* 异常不冒泡成 unhandledRejection */ });
     }, 500);
@@ -478,34 +543,53 @@ export const providers = {
       done: j.done, error: j.error, fromCache: !!j.fromCache
     };
   },
-  // 重新录制：删掉该壁纸的导入登记与缓存循环（比如录制时窗口被动过、
-  // 成品是坏的那些），让下一次导入真正重录而不是秒回缓存命中 ——
-  // 这是"只能转一次"现象的解药（坏成品被内容哈希缓存永久命中）。
+  // 重新录制：把该壁纸的旧缓存移进回滚备份，让下一次导入真正重录而不是
+  // 秒回缓存命中 —— 这是"只能转一次"现象的解药（坏成品被内容哈希缓存永久
+  // 命中）。旧登记暂时保留，失败/超时会由 import.start 的监听器恢复。
   'wallpaper.import.redo': async ({ id } = {}) => {
     const key = String(id || '').trim();
     if (!ID_RE.test(key)) return { ok: false, error: '非法的壁纸 id' };
     const lib = await loadDynLib();
+    if (redoBackups.has(key)) {
+      return { ok: false, error: '上一次重新录制还没有结束，等它完成再试' };
+    }
     const reg = importsLoad()[key];
-    let removed = false;
     // 双保险：importsLoad 已按 DYN_HASH_RE 过滤，这里再校验一次 —— 内存中被
     // 动态写入的条目不经过读取入口（防 hash 逃出 dynRoot 的 rmSync）。
-    if (reg?.hash && DYN_HASH_RE.test(String(reg.hash))) {
-      try {
-        fs.rmSync(path.join(lib.dynRoot(DATA_DIR), reg.hash), { recursive: true, force: true });
-        removed = true;
-      } catch (e) {
-        // Windows 上被占用（这张壁纸正在当视频播）删不掉 —— 前端会先切回
-        // 静态图释放句柄再重试，这里如实报错。
-        return { ok: false, error: `缓存文件被占用（这张壁纸可能正在播放，前端会先切静态再试）：${e?.message ?? e}` };
-      }
+    if (!reg?.hash || !DYN_HASH_RE.test(String(reg.hash))) {
+      cache = { at: 0, result: null };
+      return { ok: true, removed: false };
     }
-    if (reg) {
-      delete importsReg[key];
-      importsSave();
+    const hash = String(reg.hash);
+    const oldDir = path.join(lib.dynRoot(DATA_DIR), hash);
+    const backupDir = redoBackupPath(hash);
+    // 上一次进程在 redo 中途退出：备份目录还在、正式目录已不在。保留它作为
+    // 本次 pending 回滚源，不要重新删一遍（否则唯一副本没了）。
+    if (!fs.existsSync(oldDir) && fs.existsSync(backupDir)) {
+      redoBackups.set(key, { hash, path: backupDir, at: Date.now() });
+      cache = { at: 0, result: null };
+      log(`重新录制：${key} 继续使用上次残留的旧缓存备份`);
+      return { ok: true, removed: false };
     }
+    if (!fs.existsSync(oldDir)) {
+      cache = { at: 0, result: null };
+      return { ok: true, removed: false };
+    }
+    try {
+      fs.mkdirSync(REDO_ROOT, { recursive: true });
+      // 同一 hash 的历史备份只可能是上次崩溃留下的；正式目录还在时以正式目录为准。
+      fs.rmSync(backupDir, { recursive: true, force: true });
+      // 只改名不删除：新导入失败/超时由 import.start 的监听器改名回来。
+      fs.renameSync(oldDir, backupDir);
+    } catch (e) {
+      // Windows 上被占用（这张壁纸正在当视频播）改不动 —— 前端会先切回
+      // 静态图释放句柄再重试，这里如实报错。
+      return { ok: false, error: `缓存文件被占用（这张壁纸可能正在播放，前端会先切静态再试）：${e?.message ?? e}` };
+    }
+    redoBackups.set(key, { hash, path: backupDir, at: Date.now() });
     cache = { at: 0, result: null };   // 列表立即回到"未动态化"
-    log(`重新录制：${key} 的缓存已清除（removed=${removed}）`);
-    return { ok: true, removed };
+    log(`重新录制：${key} 的旧缓存已移入回滚备份（hash=${hash}）`);
+    return { ok: true, removed: true };
   }
 };
 

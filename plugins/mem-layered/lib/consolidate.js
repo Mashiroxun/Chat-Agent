@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  safeName, dayKeyOf, hourKeyOf, timeOfDayOf, tokenize, clamp, num
+  safeName, ensureDir, quarantineFile, dayKeyOf, hourKeyOf, timeOfDayOf, tokenize, clamp, num
 } from './util.js';
 
 /** 空占位（图片/表情/语音…）没有可检索内容，不入块。 */
@@ -48,19 +48,48 @@ function statMessages(messagesDir, chatKey) {
  *    而水位线又只会往前走 —— 早期消息于是**永远进不了记忆库**，而且不报错。
  *    这是只有"消息数超过 consolidateBatchMax 的会话"才会暴露的静默丢失。
  */
-export function loadMessages(messagesDir, chatKey, { batchMax = 20000, fromId = 0, tail = false } = {}) {
+/**
+ * 读消息文件的结果：ok=false 时区分 missing / parseError / IO。
+ * 巩固、墓碑复活都要据此决定“这是暂时读不到，还是内容真的不在了”。
+ */
+function readMessages(messagesDir, chatKey, { batchMax = 20000, fromId = 0, tail = false } = {}) {
+  let text;
   try {
-    let text = fs.readFileSync(messagesFile(messagesDir, chatKey), 'utf8');
-    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
-    const j = JSON.parse(text);
-    const all = Array.isArray(j.messages) ? j.messages : [];
-    const cap = Math.max(100, Number(batchMax) || 20000);
-    if (tail) return all.length > cap ? all.slice(-cap) : all;
-    const pool = Number(fromId) > 0 ? all.filter((m) => Number(m.id) > Number(fromId)) : all;
-    return pool.length > cap ? pool.slice(0, cap) : pool;
-  } catch {
-    return [];
+    text = fs.readFileSync(messagesFile(messagesDir, chatKey), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { ok: false, missing: true, messages: [], error: '消息文件不存在' };
+    }
+    return { ok: false, messages: [], error: String(error?.message ?? error), code: String(error?.code || '') };
   }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch (error) {
+    return { ok: false, messages: [], error: String(error?.message ?? error), parseError: true };
+  }
+  if (!Array.isArray(j?.messages)) {
+    return { ok: false, messages: [], error: 'messages 字段不是数组', shapeError: true };
+  }
+  const all = j.messages;
+  const cap = Math.max(100, Number(batchMax) || 20000);
+  if (tail) {
+    return { ok: true, messages: all.length > cap ? all.slice(-cap) : all };
+  }
+  const pool = Number(fromId) > 0 ? all.filter((m) => Number(m.id) > Number(fromId)) : all;
+  return { ok: true, messages: pool.length > cap ? pool.slice(0, cap) : pool };
+}
+
+/** 兼容旧调用方：读取失败仍返回空数组；需要区分错误请用 loadMessagesStrict。 */
+export function loadMessages(messagesDir, chatKey, opts = {}) {
+  const r = readMessages(messagesDir, chatKey, opts);
+  return r.ok ? r.messages : [];
+}
+
+/** 严格版：巩固 / 墓碑复活用。区分 ENOENT、解析失败与瞬时 IO 错误。 */
+export function loadMessagesStrict(messagesDir, chatKey, opts = {}) {
+  return readMessages(messagesDir, chatKey, opts);
 }
 
 function isWorthKeeping(msg) {
@@ -193,12 +222,14 @@ export class Consolidator {
    * @param {() => object} deps.settings
    * @param {import('./gist.js').GistStore} [deps.gist] 梗概墓碑（淘汰时留线索、检索时按需重建）
    */
-  constructor({ store, messagesDir, settings, onBlock = null, gist = null }) {
+  constructor({ store, messagesDir, settings, onBlock = null, gist = null, cards = null }) {
     this.store = store;
     this.messagesDir = path.resolve(messagesDir);
     this.settings = settings;
     /** 梗概墓碑。可选 —— 没有它一切照旧，只是淘汰后不留线索。 */
     this.gist = gist;
+    /** 语义卡。force 重建时要能 snapshot/purge/restore，避免回滚后旧卡残留。 */
+    this.cards = cards;
     /**
      * 每写成一个小时块就回调一次（index.js 用它喂语义卡）。
      * ⚠️ 回调抛错绝不能影响巩固 —— 抽卡只是附带产物。
@@ -212,24 +243,149 @@ export class Consolidator {
    * @param {{force?: boolean}} opts force=true 时清掉该会话的块与索引全量重建
    */
   consolidateChat(chatKey, { force = false } = {}) {
+    if (force) return this.#forceRebuild(chatKey);
+    return this.#consolidateOnce(chatKey);
+  }
+
+  /**
+   * force 全量重建：先验证源可读、备份旧块/权重/派生数据，再按批循环到 backlog 清空。
+   * 失败时恢复旧块、state、cards、gist，绝不留“删了一半”的半套数据。
+   */
+  #forceRebuild(chatKey) {
+    const t0 = Date.now();
+    const empty = (error) => ({
+      chatKey, added: 0, blocks: 0, rolledUp: 0, forgotten: 0, prunedTokens: 0,
+      skippedRead: false, skipped: !!error, error: error || '', durationMs: Date.now() - t0
+    });
+    // 源文件缺失/暂时读不到/解析失败：保留旧库，绝不先删。
+    const probe = loadMessagesStrict(this.messagesDir, chatKey, { batchMax: 100 });
+    if (!probe.ok) {
+      const reason = probe.missing ? '消息文件不存在' : (probe.error || '读取失败');
+      console.warn(`[mem-layered] force 重建跳过 ${chatKey}：${reason}；保留现有记忆`);
+      return empty(`源消息不可读（${reason}），已保留现有记忆`);
+    }
+    // 任何关键派生存储处于只读（IO 错误）时不做破坏性重建。
+    if (this.store.stateReadOnly || this.cards?.readOnly || this.gist?.readOnly) {
+      return empty('state/cards/gist 处于只读模式，已保留现有记忆');
+    }
+
+    const key = String(chatKey);
+    const state = this.store.chatState(key);
+    const oldState = JSON.parse(JSON.stringify(state));
+    const oldBlocks = JSON.parse(JSON.stringify(state.blocks || {}));
+    const blockDir = this.store.chatBlockDir(key);
+    const backupRoot = path.join(this.store.root, '.rebuild-backup');
+    const backupDir = path.join(backupRoot, `${safeName(key)}-${Date.now()}`);
+    let backedUp = false;
+    let cardsSnapshot = null;
+    let gistSnapshot = null;
+    let changed = false;
+    try {
+      if (fs.existsSync(blockDir)) {
+        ensureDir(backupRoot);
+        fs.cpSync(blockDir, backupDir, { recursive: true });
+        backedUp = true;
+      }
+      cardsSnapshot = this.cards?.snapshotChat ? this.cards.snapshotChat(key) : null;
+      gistSnapshot = this.gist?.snapshotChat ? this.gist.snapshotChat(key) : null;
+
+      changed = true;
+      for (const id of this.store.listBlockIds(key)) {
+        this.store.unindexBlock(key, id, { flush: false });
+        if (!this.store.deleteBlock(key, id)) {
+          throw new Error(`块文件删除失败（${id}）`);
+        }
+      }
+      state.blocks = {};
+      state.lastIndexedId = 0;
+      state.lastTs = 0;
+      state.lastConsolidatedAt = 0;
+      state.fileSize = 0;
+      state.fileMtimeMs = 0;
+      state.backlog = true;
+      state.granularity = 'hour';
+      this.store.stateDirty = true;
+      // 派生产物：重建前先清该会话的卡/墓碑；成功时由本次重建重新抽卡/造墓碑，
+      // 失败时从 snapshot 恢复。避免回滚后旧内容继续从 cards/gist 漏出来。
+      if (this.cards?.purgeChat) this.cards.purgeChat(key);
+      if (this.gist?.purgeChat) this.gist.purgeChat(key);
+
+      let added = 0;
+      let blocks = 0;
+      let rolledUp = 0;
+      let forgotten = 0;
+      let prunedTokens = 0;
+      let rounds = 0;
+      for (;;) {
+        const r = this.#consolidateOnce(key, { strictRead: true });
+        added += Number(r?.added) || 0;
+        blocks += Number(r?.blocks) || 0;
+        rolledUp += Number(r?.rolledUp) || 0;
+        forgotten += Number(r?.forgotten) || 0;
+        prunedTokens += Number(r?.prunedTokens) || 0;
+        rounds += 1;
+        if (!this.store.chatState(key).backlog) break;
+        if (rounds > 10000) throw new Error('force 重建批次数超过上限，已中止');
+      }
+
+      // 把旧块的记忆强度还回去（只对重建后仍存在的块 id）；links 只保留活块。
+      const data = this.store.index(key);
+      for (const [id, saved] of Object.entries(oldBlocks)) {
+        const meta = data.blocks[id];
+        if (!meta || !saved) continue;
+        const patch = {};
+        for (const f of ['score', 'hits', 'lastHitAt', 'S', 'passiveHits', 'links', 'lastReplayAt']) {
+          if (saved[f] !== undefined && saved[f] !== null) patch[f] = saved[f];
+        }
+        if (patch.links && typeof patch.links === 'object') {
+          const links = {};
+          for (const [nid, cnt] of Object.entries(patch.links)) {
+            if (data.blocks[nid]) links[nid] = cnt;
+          }
+          patch.links = links;
+        }
+        this.store.restoreBlockMeta(key, id, patch);
+      }
+      this.store.flushIndex(key, { force: true });
+      this.store.saveState({ force: true });
+      if (backedUp) fs.rmSync(backupDir, { recursive: true, force: true });
+      try { fs.rmdirSync(backupRoot); } catch { /* 非空或不存在 */ }
+      return { chatKey, added, blocks, rolledUp, forgotten, prunedTokens, skippedRead: false, durationMs: Date.now() - t0 };
+    } catch (error) {
+      if (changed) {
+        // 先恢复块文件，再恢复 state / 索引 / 派生数据；任何一步失败都只告警，不吞原错误。
+        this.store.invalidate(key);
+        try { fs.rmSync(blockDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        if (backedUp) {
+          try { fs.cpSync(backupDir, blockDir, { recursive: true }); }
+          catch (restoreError) { console.warn(`[mem-layered] force 恢复块失败：${restoreError?.message ?? restoreError}`); }
+        }
+        this.store.restoreChatState(key, oldState);
+        try { this.cards?.restoreChat?.(key, cardsSnapshot || []); } catch { /* ignore */ }
+        try { this.gist?.restoreChat?.(key, gistSnapshot || []); } catch { /* ignore */ }
+        try {
+          this.store.index(key);
+          this.store.flushIndex(key, { force: true });
+          this.store.saveState({ force: true });
+        } catch (restoreError) {
+          console.warn(`[mem-layered] force 恢复索引失败：${restoreError?.message ?? restoreError}`);
+        }
+      }
+      if (backedUp) {
+        try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      throw error;
+    }
+  }
+
+  #consolidateOnce(chatKey, { strictRead = false } = {}) {
     const t0 = Date.now();
     const s = this.settings();
     const batchMax = num(s.consolidateBatchMax, 20000, 100, 500000);
     const maxSnippets = num(s.maxSnippetsPerBlock, 120, 20, 5000);
 
-    if (force) {
-      for (const id of this.store.listBlockIds(chatKey)) {
-        this.store.unindexBlock(chatKey, id, { flush: false });
-        this.store.deleteBlock(chatKey, id);
-      }
-      const st = this.store.chatState(chatKey);
-      st.blocks = {};
-      st.backlog = false;
-      this.store.stateDirty = true;
-    }
-
     const state = this.store.chatState(chatKey);
-    let start = force ? 0 : Math.max(0, Number(state.lastIndexedId) || 0);
+    let start = Math.max(0, Number(state.lastIndexedId) || 0);
     const stat = statMessages(this.messagesDir, chatKey);
 
     // 文件没动过就不读了 —— 定时器每 10 分钟把一个几 MB 的 JSON 读进来再 parse
@@ -238,7 +394,7 @@ export class Consolidator {
     //    后面还有历史没扫完。只看"文件没变"会把回填卡死在第一批 ——
     //    这正是历史回填上线后立刻踩到的坑（只巩固了第一批就再也不动了）。
     // 注意只跳过"读消息"这一步；下面的汇总/淘汰是时间驱动的，照跑。
-    const unchanged = !force && !state.backlog && stat
+    const unchanged = !state.backlog && stat
       && Number(state.fileSize) === stat.size
       && Number(state.fileMtimeMs) === stat.mtimeMs;
 
@@ -254,21 +410,36 @@ export class Consolidator {
     const rollupCutoff = afterDays > 0 ? Date.now() - afterDays * 86400000 : 0;
 
     if (!unchanged) {
-      let batch = loadMessages(this.messagesDir, chatKey, { batchMax, fromId: start });
+      const loaded = loadMessagesStrict(this.messagesDir, chatKey, { batchMax, fromId: start });
+      let batch = loaded.ok ? loaded.messages : [];
+      let readFailed = !loaded.ok && !loaded.missing;
+      if (!loaded.ok && strictRead) {
+        throw new Error(`消息文件读取失败（${chatKey}）：${loaded.error || (loaded.missing ? '不存在' : '未知错误')}`);
+      }
+      if (readFailed) {
+        console.warn(`[mem-layered] ${chatKey} 消息读取失败（回合保留旧水位）：${loaded.error || '未知错误'}`);
+      }
 
       // ⚠️ 2026-11-18 修（P1）：水位比现有最大 id 还大 = id 被重排过
       //   （「收紧本地 id」densify 会重排成 1..n；导入也会按 ts 重排）。
       //   此时 `filter(id > fromId)` 恒为空，之后新消息拿到的 id 也小于水位 ——
       //   这一整段**永远进不了记忆库**，而日志里只是 `added: 0`，看起来像没新消息。
       //   检测到就把水位归零重扫一次（块按 snippetKey 合并，重扫是幂等的）。
-      if (!batch.length && !force && start > 0) {
-        const tailMsgs = loadMessages(this.messagesDir, chatKey, { batchMax: 200, tail: true });
+      if (!batch.length && !readFailed && start > 0) {
+        const tailRead = loadMessagesStrict(this.messagesDir, chatKey, { batchMax: 200, tail: true });
+        const tailMsgs = tailRead.ok ? tailRead.messages : [];
+        if (!tailRead.ok && !tailRead.missing) readFailed = true;
         const maxId = tailMsgs.reduce((mx, m) => Math.max(mx, Number(m.id) || 0), 0);
-        if (maxId > 0 && maxId < start) {
+        if (!readFailed && maxId > 0 && maxId < start) {
           console.warn(`[mem-layered] ${chatKey} 的消息 id 被重排过（水位 ${start} > 现有最大 ${maxId}），本轮从 0 重扫`);
           state.lastIndexedId = 0;
           start = 0;
-          batch = loadMessages(this.messagesDir, chatKey, { batchMax, fromId: 0 });
+          const again = loadMessagesStrict(this.messagesDir, chatKey, { batchMax, fromId: 0 });
+          if (!again.ok && strictRead) {
+            throw new Error(`消息文件读取失败（${chatKey}）：${again.error || '未知错误'}`);
+          }
+          batch = again.ok ? again.messages : [];
+          readFailed = !again.ok && !again.missing;
         }
       }
 
@@ -287,7 +458,17 @@ export class Consolidator {
           // ⚠️ 增量必须与已有块**合并**，不能整块覆盖：同一自然小时内分两次巩固，
           //   后者只带着新消息就把块重写，此前已巩固的碎片会从索引里永久消失
           //   （内置版踩过这个坑，见其 consolidator 的 H3 注释）。
-          const existing = this.store.readBlock(chatKey, blockId);
+          const rdHour = this.store.readBlockStrict(chatKey, blockId);
+          if (!rdHour.ok) {
+            // 解析失败是坏块（永久），隔离后按“不存在”继续；IO 错误是瞬时占用，
+            // 仍必须抛出 —— 否则会用只含新消息的块覆盖旧块，历史碎片永久丢失。
+            if (!rdHour.parseError) {
+              throw new Error(`小时块读取失败（${blockId}）：${rdHour.error}`);   // 读失败≠不存在：不写、不推进水位
+            }
+            const bak = quarantineFile(this.store.blockPath(chatKey, blockId), 'corrupt');
+            console.warn(`[mem-layered] 小时块损坏（${blockId}），${bak ? `已隔离到 ${bak}` : '隔离失败，将用新块覆盖'}`);
+          }
+          const existing = rdHour.ok ? rdHour.value : null;
           const merged = new Map();
           for (const sn of existing?.snippets || []) merged.set(snippetKey(sn), sn);
           // 只有这一轮**新加进来**的碎片才算新 —— 否则每巩固一次就把整块的碎片
@@ -351,8 +532,9 @@ export class Consolidator {
         state.lastTs = Number(last.ts) || state.lastTs || 0;
       }
       // 这一批正好顶到上限 → 后面还有历史，下一轮接着扫（见上面 unchanged 的注释）
-      state.backlog = batch.length >= batchMax;
-      if (stat) {
+      state.backlog = readFailed || batch.length >= batchMax;
+      // 读取/解析失败时绝不推进 fileSize/fileMtimeMs —— 否则下一轮 unchanged 会永久跳过。
+      if (stat && !readFailed) {
         state.fileSize = stat.size;
         state.fileMtimeMs = stat.mtimeMs;
       }
@@ -500,7 +682,14 @@ export class Consolidator {
       //    就会用它们**整块覆盖**已存在的日块 —— 该日此前汇总的碎片从索引与块文件
       //    里静默消失（无墓碑、无日志，连 forgetSweep 都没参与）。
       //    真实群消息乱序概率低（实测 0/156），但静默丢失 + 修复只要几行，必须堵。
-      const existingDay = this.store.readBlock(chatKey, dayId);
+      const rdDay = this.store.readBlockStrict(chatKey, dayId);
+      if (!rdDay.ok && !rdDay.parseError) throw new Error(`日块读取失败（${dayId}）：${rdDay.error}`);
+      if (!rdDay.ok) {
+        // 与小时块同口径：坏 JSON 隔离后按不存在继续；瞬态 IO 仍抛出。
+        const bak = quarantineFile(this.store.blockPath(chatKey, dayId), 'corrupt');
+        console.warn(`[mem-layered] 日块损坏（${dayId}），${bak ? `已隔离到 ${bak}` : '隔离失败，将用新块覆盖'}`);
+      }
+      const existingDay = rdDay.ok ? rdDay.value : null;
       if (existingDay) {
         const dayMeta = index.blocks[dayId];
         if (dayMeta) {
@@ -606,11 +795,14 @@ export class Consolidator {
     const maxId = Number(gist.maxId) || 0;
     // 按墓碑记下的 id 区间只取那一段（墓碑是"去哪儿找"的线索，不是内容）
     const useRange = minId > 0 && maxId >= minId;
-    const pool = loadMessages(this.messagesDir, key, {
+    const read = loadMessagesStrict(this.messagesDir, key, {
       batchMax: useRange ? Math.max(100, maxId - minId + 16) : num(s.consolidateBatchMax, 20000, 100, 500000),
       fromId: useRange ? minId - 1 : 0
     });
-
+    // 读取/解析失败 ≠ 原文真的没了：不累计 reviveFails，下一次命中还能重试。
+    // 只有“成功读到文件、但目标区间确实一条都没有”才允许判死。
+    if (!read.ok) return null;
+    const pool = read.messages;
     const dayKey = String(gist.dayKey || '').slice(0, 10);
     const hourKey = String(gist.hourKey || '');
     const msgs = pool.filter((m) => {

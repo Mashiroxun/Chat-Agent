@@ -11,7 +11,7 @@
 //   3. **有淘汰**。卡片带 lastHitAt；长期没被任何一次注入命中的卡会被 sweep()
 //      清掉。内置版只在超过 400 张时按 lastTs 截断，噪声卡只要够新就永远在。
 import path from 'node:path';
-import { ensureDir, readJson, writeJson, dayKeyOf, num, normText, tokenize } from './util.js';
+import { ensureDir, readJsonStrict, quarantineFile, writeJson, dayKeyOf, num, normText, tokenize } from './util.js';
 
 /** 抽卡用的两套锚点。故意收得紧：宁可少抽，不要噪声。 */
 const PLAN_RE = /(明天|后天|下周|周末|约好|说好|定了|要去|要来|一起吃|聚餐|考试|比赛|生日|开黑|上线|发布会|截止|报名)/;
@@ -34,12 +34,32 @@ export class Cards {
     this.file = path.join(this.root, 'cards.json');
     this.settings = settings;
     ensureDir(this.root);
-    const raw = readJson(this.file, null);
+    const read = readJsonStrict(this.file);
+    this.readOnly = false;
+    this.readError = '';
+    let raw = null;
+    if (read.ok) {
+      raw = read.value;
+    } else if (read.parseError) {
+      quarantineFile(this.file, 'corrupt');
+      console.warn('[mem-layered] cards.json 解析失败，已隔离坏档，使用空卡片库启动');
+    } else if (!read.missing) {
+      this.readOnly = true;
+      this.readError = read.error || 'cards.json 读取失败';
+      console.warn(`[mem-layered] ${this.readError}；cards.json 只读，拒绝覆盖`);
+    }
     this.cards = Array.isArray(raw?.cards) ? raw.cards : [];
     this.saveTimer = null;   // 节流落盘定时器（见 #saveSoon）
   }
 
   #save() {
+    if (this.readOnly) {
+      if (!this.readWarned) {
+        this.readWarned = true;
+        console.warn(`[mem-layered] cards.json 只读（${this.readError}），拒绝写回`);
+      }
+      return false;
+    }
     // ⚠️ 这里必须用 num() 而不是 clamp()：clamp(undefined, 20, 2000) 返回 **20**，
     //    于是"没配置 maxCards"被理解成"最多 20 张卡"，卡片库悄悄被截到 20 张。
     const max = num(this.settings().maxCards, 500, 20, 5000);
@@ -48,6 +68,7 @@ export class Cards {
       this.cards = this.cards.slice(0, max);
     }
     writeJson(this.file, { version: 1, cards: this.cards });
+    return true;
   }
 
   /**
@@ -67,6 +88,32 @@ export class Cards {
   flush() {
     if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     try { this.#save(); } catch { /* ignore */ }
+  }
+
+  /** force 重建前快照某会话的卡，失败时恢复；不传 chatKey 不做事。 */
+  snapshotChat(chatKey) {
+    const key = String(chatKey || '');
+    return this.cards
+      .filter((c) => String(c?.chatKey || '') === key)
+      .map((c) => ({ ...c }));
+  }
+
+  /** 清掉某会话的卡（force/回滚）。返回删除数量；读失败导致只读时不写盘。 */
+  purgeChat(chatKey) {
+    const key = String(chatKey || '');
+    const before = this.cards.length;
+    this.cards = this.cards.filter((c) => String(c?.chatKey || '') !== key);
+    const removed = before - this.cards.length;
+    if (removed) this.#save();
+    return removed;
+  }
+
+  /** force 失败时把快照写回，并清掉失败重建期间新抽出的卡。 */
+  restoreChat(chatKey, entries = []) {
+    const key = String(chatKey || '');
+    this.cards = this.cards.filter((c) => String(c?.chatKey || '') !== key);
+    this.cards.push(...(Array.isArray(entries) ? entries : []).map((c) => ({ ...c })));
+    this.#save();
   }
 
   /**

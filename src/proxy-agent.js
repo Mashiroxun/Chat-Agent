@@ -28,6 +28,17 @@ let cachedSrc = '';       // 它对应的代理地址（字符串相等才复用
 let warnedScheme = '';    // scheme 警告去重（同地址只警告一次）
 let warnedInvalid = '';   // 构造失败警告去重
 
+/** 日志只记录 host:port，绝不把 user:pass 写进日志。 */
+function proxyLabel(raw) {
+  try {
+    const u = new URL(String(raw ?? ''));
+    if (!u.hostname) return '[无效代理地址]';
+    return `${u.hostname}${u.port ? `:${u.port}` : ''}`;
+  } catch {
+    return '[无效代理地址]';
+  }
+}
+
 /**
  * 返回当前配置代理对应的 dispatcher；未配置代理 / 地址无效时返回 undefined
  * （fetch 不带 dispatcher = 直连，天然回落）。
@@ -52,7 +63,7 @@ export function dispatcherFor() {
   if (!/^https?:\/\//i.test(proxy)) {
     if (warnedScheme !== proxy) {
       warnedScheme = proxy;
-      logger.warn('proxy', `代理地址需以 http:// 开头（当前：${proxy}）。socks5 暂不支持，LLM 请求按直连发出`);
+      logger.warn('proxy', `代理地址需以 http:// 开头（当前：${proxyLabel(proxy)}）。socks5 暂不支持，LLM 请求按直连发出`);
     }
     // 2026-11-25 修（剩余 P3）：从有效代理切到无效 scheme 时，旧 ProxyAgent 的
     //   keep-alive 连接池此前无人释放，长期停留在无效配置期间持续占句柄/内存。
@@ -70,12 +81,12 @@ export function dispatcherFor() {
     try { cached?.close?.(); } catch { /* 关不掉也不影响新代理生效 */ }
     cached = next;
     cachedSrc = proxy;
-    logger.info('proxy', `LLM 请求将走代理 ${proxy}`);
+    logger.info('proxy', `LLM 请求将走代理 ${proxyLabel(proxy)}`);
     return cached;
   } catch (error) {
     if (warnedInvalid !== proxy) {
       warnedInvalid = proxy;
-      logger.warn('proxy', `代理地址无效（${proxy}）：${error?.message || error}，LLM 请求按直连发出`);
+      logger.warn('proxy', `代理地址无效（${proxyLabel(proxy)}）：${error?.message || error}，LLM 请求按直连发出`);
     }
     // 2026-11-25 修（剩余 P3）：新 agent 构造失败时旧 agent 仍在（见 :61 注释），
     //   但本次已回落直连，旧连接池就不该继续占着。同「代理被清空」口径一并释放。

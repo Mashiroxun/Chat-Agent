@@ -50,6 +50,11 @@ const marketState = {
    这里缓存一份 /api/forge 的草稿列表，按安装口令匹配，让中间态变成可点的入口。 */
 let forgeDrafts = [];
 let forgeDraftsLoaded = false;
+// 草稿缓存代次：
+//   · 请求代次防止晚到的旧 /api/forge 覆盖刚安装写入的本地 pending；
+//   · revision 记录本地 pending 的创建时刻，新请求只保留“请求发出后新建”的条目。
+let forgeDraftsSeq = 0;
+let forgeDraftsRevision = 0;
 
 /* 安装中的条目（2026-11-19 修，第三轮 P2）：防重入原来全靠 btn.disabled，而
    btn 是列表内临时节点 —— verify(20s)+install(120s) 在途时，一次搜索/换分类
@@ -58,6 +63,9 @@ let forgeDraftsLoaded = false;
    记账，渲染时按它保留 disabled 态。 */
 const mkInstalling = new Set();
 const mkInstallKey = (kind, id) => `${kind}:${id}`;
+// 市场页补拉 /api/skills 的代次：两个市场页/技能页并发时只认最新响应，
+// 避免旧响应把刚装好的条目重新标成「安装」。
+let marketSkillsSeq = 0;
 
 function marketDraftCode(item) {
   return String(item?.installCode || '').trim().toUpperCase();
@@ -73,9 +81,26 @@ function marketDraftFor(item) {
 /** 拉一次暂存区草稿列表。失败静默 —— 取不到只是少一个「待确认」入口，不影响浏览。 */
 async function refreshForgeDrafts(force = false) {
   if (forgeDraftsLoaded && !force) return forgeDrafts;
+  const seq = ++forgeDraftsSeq;
+  const revisionAtStart = forgeDraftsRevision;
   try {
     const d = await api('/api/forge', { timeoutMs: 8000 });
-    forgeDrafts = Array.isArray(d?.drafts) ? d.drafts : [];
+    // 旧请求晚到：绝不能拿它覆盖安装流程刚写进 forgeDrafts 的本地 pending。
+    if (seq !== forgeDraftsSeq) return forgeDrafts;
+    const remote = Array.isArray(d?.drafts) ? d.drafts : [];
+    const merged = remote.slice();
+    const seen = new Set(merged.map((item) => String(item?.draftId || '')));
+    // 只保留“本次请求发出之后”才写入的本地 pending；请求发出前就有的条目
+    // 以服务端为准，避免用户在锻造台删掉的草稿被永久留在市场缓存里。
+    for (const local of forgeDrafts) {
+      if (!local?.__localPending) continue;
+      if (Number(local.__localRevision || 0) <= revisionAtStart) continue;
+      const key = String(local.draftId || '');
+      if (seen.has(key)) continue;
+      merged.push(local);
+      seen.add(key);
+    }
+    forgeDrafts = merged;
     forgeDraftsLoaded = true;
   } catch { /* 锻造台没启用 / 超时：保持上一份缓存 */ }
   return forgeDrafts;
@@ -190,6 +215,24 @@ function marketIsInstalled(item) {
   return marketInstalledKind(item) !== null;
 }
 
+/**
+ * "本机装了什么"的指纹（2026-12-05）：只取卡片关心的两件事 —— 每个 id 装没装、
+ * 装在哪一类（与 marketInstalledKind 同一把尺子）。版本号 / 开关状态 / 工具可用性
+ * 变了不改指纹：它们不改变卡片，也就不该触发重画。
+ * @returns {string}
+ */
+function marketInstalledFingerprint() {
+  let all = [];
+  try {
+    all = (typeof state !== 'undefined' && Array.isArray(state.skills)) ? state.skills : [];
+  } catch { all = []; }
+  return all
+    .filter((m) => m && m.id != null)
+    .map((m) => `${m.id}|${m.kind === 'plugin' ? 'plugin' : 'skill'}`)
+    .sort()
+    .join('\n');
+}
+
 /* ══════════════════════════════════════════════════════════════
    筛选 / 排序（纯函数，便于测试）
    ══════════════════════════════════════════════════════════════ */
@@ -243,7 +286,7 @@ function renderMarketShell(kind) {
   const counts = marketCatCounts(st);
   const catEntries = Object.entries(st.categories || {});
 
-  box.innerHTML = `
+  const html = `
     <div class="mk-head">
       <div class="mk-title">
         <h2>${meta.label}市场</h2>
@@ -299,22 +342,41 @@ function renderMarketShell(kind) {
       <div class="mk-list" id="mk-list-${kind}"></div>
     </div>`;
 
+  // 2026-12-07：同一份市场数据只铺一次。切子页 / 刷新回包时若 shell 内容
+  // 一字未变，不重建标题、按钮、搜索和筛选，避免首屏卡片被整批替换后
+  // 入场动画重新播一遍（肉眼就是闪一下）。
+  if (box.__mkShellHtml === html) {
+    renderMarketList(kind);
+    return;
+  }
+  box.__mkShellHtml = html;
+  box.innerHTML = html;
+
   renderMarketList(kind);
   bindMarketShell(kind);
 }
 
-/** 只重画列表区（筛选/搜索/排序变化时用，不重建工具栏，避免输入框失焦）。 */
-function renderMarketList(kind) {
+/**
+ * 只重画列表区（筛选/搜索/排序变化时用，不重建工具栏，避免输入框失焦）。
+ * opts.keepScrollTop：调用方明确要求保住滚动位置（安装 / 卸载 / 草稿同步）
+ * 时传入原 scrollTop。分批渲染会让首批内容高度骤降，浏览器会把位置夹回顶部；
+ * 本函数会先同步补足到原视口附近，再写回 scrollTop。
+ */
+function renderMarketList(kind, opts) {
   const meta = MARKET_KINDS[kind];
   const box = document.querySelector(`#mk-list-${kind}`);
   if (!box) return;
+  const requestedTop = Number(opts && opts.keepScrollTop);
+  const keepTop = Number.isFinite(requestedTop) && requestedTop > 0 ? requestedTop : 0;
   const st = marketState[kind];
 
   if (st.loading && !st.all.length) {
+    box.__mkHtml = '';
     box.innerHTML = '<div class="mk-empty"><span class="mk-spin"></span>正在加载市场…</div>';
     return;
   }
   if (st.error && !st.all.length) {
+    box.__mkHtml = '';
     box.innerHTML = `<div class="mk-empty mk-err">市场连接失败：${esc(st.error)}<br><button class="btn" type="button" data-mk-refresh="${kind}">重试</button></div>`;
     return;
   }
@@ -325,13 +387,15 @@ function renderMarketList(kind) {
     ? `<div class="mk-empty mk-err">刷新失败：${esc(st.error)}（下面是上次成功加载的结果）<br><button class="btn" type="button" data-mk-refresh="${kind}">重试</button></div>`
     : '';
   if (!list.length) {
+    box.__mkHtml = '';
     box.innerHTML = staleBar + (st.all.length
       ? '<div class="mk-empty">没有匹配的条目，换个关键词或分类试试。</div>'
       : '<div class="mk-empty">市场里还没有上架的条目。</div>');
     return;
   }
 
-  box.innerHTML = staleBar + list.map((x) => {
+  // 单卡 HTML：抽成函数以便分批构建（2026-12-12 首进市场卡顿修复）。
+  const cardHtml = (x) => {
     const approved = x.status === 'approved';
     // R102：拿到"装在哪一类"，才能让「管理」钮跳到对的管理页
     const installedKind = approved ? marketInstalledKind(x) : null;
@@ -371,7 +435,81 @@ function renderMarketList(kind) {
                 : '<button class="mk-btn" type="button" disabled title="该条目尚未通过审核">不可用</button>'}
         </div>
       </article>`;
-  }).join('');
+  };
+
+  const fullHtml = staleBar + list.map(cardHtml).join('');
+  // 同一份筛选结果只重写一次 DOM；第二次相同数据直接复用现有卡片，
+  // 不打断首屏入场动画，也保住 hover / 焦点。
+  if (box.__mkHtml === fullHtml) return;
+  box.__mkHtml = fullHtml;
+
+  // 2026-12-12 首进市场卡顿修复：402 条卡片一次性 innerHTML 会让切页"小卡一下"。
+  // 先同步铺前 40 张（首屏可见范围），其余用 requestIdleCallback 分批补，
+  // 每批之间让出主线程，切页动画不被大 DOM 构建阻塞。
+  const FIRST_BATCH = 40;
+  const BATCH = 60;
+  // 任何重画都让旧的补渲染任务作废（token 不匹配即停止）。
+  // 每次重画都递增 token；旧的 pump 发现自己那轮的 token 已过期就停手，
+  // 不会往新列表里塞入旧筛选结果的卡片。
+  const token = (box.__mkBatchToken || 0) + 1;
+  box.__mkBatchToken = token;
+
+  if (list.length <= FIRST_BATCH) {
+    box.innerHTML = fullHtml;
+    if (keepTop) { try { box.scrollTop = keepTop; } catch (e) { /* ignore */ } }
+  } else {
+    // 先铺首批 + 一个"加载中"占位；占位在后继批次里被替换。
+    box.innerHTML = staleBar + list.slice(0, FIRST_BATCH).map(cardHtml).join('')
+      + '<div class="mk-more" aria-live="polite">正在显示更多…</div>';
+    let idx = FIRST_BATCH;
+    const appendRange = (start, end) => {
+      if (start >= end) return;
+      const frag = document.createDocumentFragment();
+      const temp = document.createElement('div');
+      temp.innerHTML = list.slice(start, end).map(cardHtml).join('');
+      while (temp.firstChild) frag.appendChild(temp.firstChild);
+      const more = box.querySelector('.mk-more');
+      if (more) box.insertBefore(frag, more); else box.appendChild(frag);
+    };
+    // 2026-12-13 修：安装 / 卸载 / 草稿同步后重画时要保住滚动位置。分批渲染
+    // 先只铺 40 张，内容高度瞬间骤降，浏览器会把 scrollTop 夹到顶部；之后再补
+    // 卡也回不到原位置（实测 5000 → 860 → 2118）。调用方明确传 keepScrollTop
+    // 时，先同步补到原视口附近再写回，正常首进 / 筛选仍走分批。
+    if (keepTop && box.clientHeight > 0) {
+      let guard = 0;
+      while (idx < list.length
+        && box.scrollHeight < keepTop + box.clientHeight + 120
+        && guard < 100) {
+        const end = Math.min(idx + BATCH, list.length);
+        appendRange(idx, end);
+        idx = end;
+        guard += 1;
+      }
+      try { box.scrollTop = keepTop; } catch (e) { /* ignore */ }
+    }
+    const schedule = typeof requestIdleCallback === 'function'
+      ? (fn) => requestIdleCallback(fn, { timeout: 120 })
+      : (fn) => setTimeout(fn, 0);
+    const pump = () => {
+      // token 变了 = 期间又重画过（筛选/搜索/切页），停止补渲染，避免往新列表里塞旧卡。
+      if (box.__mkBatchToken !== token || !box.isConnected) return;
+      const box2 = document.querySelector(`#mk-list-${kind}`);
+      if (!box2 || box2 !== box) return;
+      const end = Math.min(idx + BATCH, list.length);
+      appendRange(idx, end);
+      idx = end;
+      if (idx < list.length) schedule(pump);
+      else {
+        const more = box.querySelector('.mk-more');
+        if (more) more.remove();
+      }
+    };
+    if (idx < list.length) schedule(pump);
+    else {
+      const more = box.querySelector('.mk-more');
+      if (more) more.remove();
+    }
+  }
 
   // 列表区（含"重试"按钮）的委托 —— 每次重画后重挂，因为 innerHTML 被整体替换
   bindMarketList(kind);
@@ -524,7 +662,7 @@ function syncMarketDrafts(kind) {
       // 重画会清 scrollTop（内容高度瞬间为 0）—— 用户正翻到一半时别弹回顶部
       const listEl = document.querySelector('#mk-list-' + kind);
       const keepTop = listEl ? listEl.scrollTop : 0;
-      renderMarketList(kind);
+      renderMarketList(kind, { keepScrollTop: keepTop });
       if (listEl) listEl.scrollTop = keepTop;
     } catch { /* 重画失败不影响已显示内容 */ }
   }).catch(() => {});
@@ -608,6 +746,13 @@ async function installFromMarket(kind, id, btn) {
   mkInstalling.add(lockKey);
 
   const name = item.name || id;
+  // ⚠️ 2026-12-12（P2-8 复核）：这颗按钮是 `.mk-btn`，**不能**改走 qaBtnBusy。
+  //   01-base.css 的加载态契约是按 `.btn` 写的（`.btn.is-loading .btn-spin { display:
+  //   inline-block }` / `.btn.is-loading .btn-label`），`.mk-btn` 一条都不匹配 ——
+  //   qaBtnBusy 会把按钮重构成 span.btn-spin + span.btn-label，而 spinner 在
+  //   `.mk-btn` 下仍是 display:none、文案也不压暗，结果是「安装中…」三个字没了、
+  //   只剩一颗灰掉的「安装」，比换文案更糟。要改得先给 `.mk-btn` 补一套同款 CSS
+  //   （含没有 flex gap 时的间距与基线对齐），那属于改整类按钮观感，不顺手做。
   const old = btn.textContent;
   btn.disabled = true;
   btn.textContent = '安装中…';
@@ -654,8 +799,10 @@ async function installFromMarket(kind, id, btn) {
       if (r.draftId) {
         btn.dataset.mkDraft = r.draftId;
         delete btn.dataset.mkInstall;
-        // 记进缓存：这样重画列表（筛选/搜索）也不会把「待确认」态弄丢
-        forgeDrafts = [{ draftId: r.draftId, originCode: code, originName: name, source: 'market' },
+        // 记进缓存：这样重画列表（筛选/搜索）也不会把「待确认」态弄丢。
+        // __localPending/__localRevision 让晚到的旧 /api/forge 响应知道这是
+        // 安装请求之后新建的本地条目，必须保留。
+        forgeDrafts = [{ draftId: r.draftId, originCode: code, originName: name, source: 'market', __localPending: true, __localRevision: ++forgeDraftsRevision },
           ...forgeDrafts.filter((d) => d.draftId !== r.draftId)];
       }
       // 2026-11-25 修（P2）：verify(20s)+install(120s) 在途时若列表被搜索/换分类
@@ -666,7 +813,7 @@ async function installFromMarket(kind, id, btn) {
         try {
           const listEl = document.querySelector('#mk-list-' + kind);
           const keepTop = listEl ? listEl.scrollTop : 0;
-          renderMarketList(kind);
+          renderMarketList(kind, { keepScrollTop: keepTop });
           if (listEl) listEl.scrollTop = keepTop;
         } catch { /* 重画失败不影响已显示内容 */ }
       }
@@ -708,7 +855,7 @@ async function installFromMarket(kind, id, btn) {
     // 那时内容整个变了，回到顶部才是对的（renderMarketList 内部不处理，区分在调用处）。
     const listEl = document.querySelector('#mk-list-' + kind);
     const keepTop = listEl ? listEl.scrollTop : 0;
-    renderMarketList(kind);
+    renderMarketList(kind, { keepScrollTop: keepTop });
     if (listEl) listEl.scrollTop = keepTop;
   } catch (e) {
     failed = true;
@@ -725,7 +872,7 @@ async function installFromMarket(kind, id, btn) {
       try {
         const listEl = document.querySelector('#mk-list-' + kind);
         const keepTop = listEl ? listEl.scrollTop : 0;
-        renderMarketList(kind);
+        renderMarketList(kind, { keepScrollTop: keepTop });
         if (listEl) listEl.scrollTop = keepTop;
       } catch { /* 重画失败不影响已显示内容 */ }
     }
@@ -775,17 +922,29 @@ function marketToast(text, tone) {
        既污染控制台又多绕一圈。另外 state.plugins 全工程没有任何一处赋值，
        真正的判据只有 state.skills（marketInstalledKind 读的就是它），
        所以 guard 也统一按 state.skills 判，不再按 seg 分流。 */
-    // 返回 true 表示"这次真的把 state.skills 填上了" —— 调用方据此决定要不要
-    // 重画列表。2026-10-22：此前无论有没有变化都会 .then(renderMarketShell)，
-    // 于是每次进市场页都要多付一次全量重建（几百张卡）。
-    if (Array.isArray(state.skills) && state.skills.length) return false;
+    // 返回 true 表示"这次真的动了卡片关心的东西" —— 调用方据此决定要不要重画列表。
+    // 2026-10-22：此前无论有没有变化都会 .then(renderMarketShell)，于是每次进市场页
+    // 都要多付一次全量重建（几百张卡）。
+    //
+    // 2026-12-05 修：原来 state.skills 非空就**直接返回、一个请求都不发**。可它会在
+    //   别处变旧 —— 最典型的就是本页自己的安装链路：市场「安装」→ 锻造台确认安装
+    //   （13-doctor.js 的 runForgeInstall 只刷锻造台状态，不刷已装列表）。回到市场，
+    //   刚装好的那张卡仍是「安装」；再点一次 = 重新下载 + 再跑一轮模型适配 +
+    //   装成 xxx_1 副本（落地是"同名递增、绝不覆盖"）。
+    //   进市场页是低频动作：每次都后台对齐一次已装列表（本地接口，不重扫磁盘），
+    //   **只有已装集合真的变了才重画** —— 没变时依旧一个字节都不动。
+    const hadCache = Array.isArray(state.skills) && state.skills.length;
+    const before = hadCache ? marketInstalledFingerprint() : '';
+    const seq = ++marketSkillsSeq;
     try {
-      const d = await api('/api/skills');
+      const d = await api('/api/skills', { timeoutMs: 15000 });
+      if (seq !== marketSkillsSeq) return false;
       const list = Array.isArray(d?.skills) ? d.skills : null;
       if (list) {
         state.skills = list;
         if (kind === 'skill') state.skillsSummary = d.summary || state.skillsSummary || {};
-        return true;
+        // 首次填上，或已装集合与进页那一刻不一样 —— 才值得重画
+        return !hadCache || marketInstalledFingerprint() !== before;
       } else if (typeof loadSkillsStatus === 'function') {
         // 接口形状不认识时的兜底：走既有的状态加载器（它知道字段细节）
         await loadSkillsStatus().catch(() => {});
@@ -807,10 +966,23 @@ function marketToast(text, tone) {
       try { loadMarket(kind); } catch (e) { /* 不得影响正常切页 */ }
       ensureModuleState(kind)
         .then((changed) => {
-          // 只有真的补上了"本机装了什么"，才值得再画一遍刷徽标；
+          // 只有"本机装了什么"真的动了，才值得再画一遍刷徽标；
           // 否则这一次全量重建就是纯浪费（几百张卡的构建 + 布局）。
           if (!changed) return;
-          marketState[kind].rendered = false;
+          const st = marketState[kind];
+          if (st.rendered) {
+            // 列表已经在屏上、只是已装集合变了（装完 / 卸载后回到市场）：只重画列表区，
+            // 不重建外壳 —— 保住滚动位置，也不打断工具栏里正在输入的搜索词
+            // （与 syncMarketDrafts 同一套做法）。
+            try {
+              const listEl = document.querySelector('#mk-list-' + kind);
+              const keepTop = listEl ? listEl.scrollTop : 0;
+              renderMarketList(kind, { keepScrollTop: keepTop });
+              if (listEl) listEl.scrollTop = keepTop;
+            } catch { /* 补渲染失败不影响已上屏内容 */ }
+            return;
+          }
+          st.rendered = false;
           try { renderMarketShell(kind); } catch { /* 补渲染失败不影响已上屏内容 */ }
         })
         .catch(() => { /* 拿不到模块状态：列表照常可用，只是没有"已安装"徽标 */ });

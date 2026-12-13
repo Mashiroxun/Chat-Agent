@@ -6,7 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { withinWindow, expiredSince } from '../../../src/elapsed.js';
-import { ensureDir, readJson, writeJson } from './util.js';
+import { ensureDir, readJsonStrict, quarantineFile, writeJson } from './util.js';
 
 const FLUSH_INTERVAL_MS = 20000;
 
@@ -50,10 +50,24 @@ export class Stats {
   constructor(root) {
     this.file = path.join(path.resolve(root), 'stats.json');
     ensureDir(path.dirname(this.file));
-    const raw = readJson(this.file, null);
+    const read = readJsonStrict(this.file);
+    this.readOnly = false;
+    this.readError = '';
+    let raw = null;
+    if (read.ok) {
+      raw = read.value;
+    } else if (read.parseError) {
+      quarantineFile(this.file, 'corrupt');
+      console.warn('[mem-layered] stats.json 解析失败，已隔离坏档，重置统计');
+    } else if (!read.missing) {
+      this.readOnly = true;
+      this.readError = read.error || 'stats.json 读取失败';
+      console.warn(`[mem-layered] ${this.readError}；stats.json 只读，拒绝覆盖`);
+    }
     this.data = raw && raw.counters ? raw : EMPTY();
     if (!this.data.counters) this.data.counters = EMPTY().counters;
     if (!this.data.days) this.data.days = {};
+    if (!this.data.last || typeof this.data.last !== 'object') this.data.last = {};
     this.lastFlushAt = 0;
   }
 
@@ -78,6 +92,13 @@ export class Stats {
   }
 
   flush({ force = false } = {}) {
+    if (this.readOnly) {
+      if (!this.readWarned) {
+        this.readWarned = true;
+        console.warn(`[mem-layered] stats.json 只读（${this.readError}），拒绝写回`);
+      }
+      return false;
+    }
     if (!force && withinWindow(this.lastFlushAt, FLUSH_INTERVAL_MS)) return false;
     // 只留最近 30 天，别让统计文件自己长成负担
     const days = Object.keys(this.data.days).sort();

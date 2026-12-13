@@ -18,7 +18,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "0a842089cd0ae3b5",
+        "index.js": "1a8891140a519f20",
         "plugin.json": "e734b7a7524e726d"
       }
     },
@@ -28,7 +28,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "2b2d0901f5220571",
+        "index.js": "e7ca15c8b8161a3a",
         "plugin.json": "7c68c2da72766749"
       }
     },
@@ -39,31 +39,31 @@
       "entry": "index.js",
       "files": {
         "docs/human-like-memory.html": "2e92580070a5633c",
-        "index.js": "7fa5811b2b5dd7a8",
-        "lib/archive.js": "cea5cee631a6f074",
-        "lib/budget.js": "88cd4d19ce428ee6",
-        "lib/cards.js": "1e0268b865a687a7",
+        "index.js": "f2d54536d9f589cd",
+        "lib/archive.js": "b2d3712e5f1b45ee",
+        "lib/budget.js": "33589a15c068335e",
+        "lib/cards.js": "7a8923cfccad2556",
         "lib/conflict.js": "6090edc6ebb71bf3",
-        "lib/consolidate.js": "c895004117ba9885",
+        "lib/consolidate.js": "eeca5659961dd90f",
         "lib/crossturn.js": "ae90cd02d2d0585b",
         "lib/env.js": "4f84553caf87c6ac",
-        "lib/gist.js": "1ab9e8e2e5fe99b4",
-        "lib/inject.js": "53f23fe00f2d7f3e",
-        "lib/peek.js": "7074e36995ff981c",
-        "lib/pending.js": "4c1d069142a4f40e",
+        "lib/gist.js": "1a2456da7097690e",
+        "lib/inject.js": "ab2b5bf1ed2ee8ff",
+        "lib/peek.js": "3796f0f1fd46dfe8",
+        "lib/pending.js": "bd3ab7352e76a7af",
         "lib/recall.js": "6a76f256c75dfdd7",
-        "lib/stats.js": "57e4b2dcfea2f82b",
-        "lib/store.js": "b879c289bcb75d63",
-        "lib/util.js": "322a49653ec977a6",
+        "lib/stats.js": "f8e1d0060b4c6ea2",
+        "lib/store.js": "7dde9700cb5c6d0e",
+        "lib/util.js": "d108c5d9532d96f0",
         "plugin.json": "19947ce75d359f83",
         "README.md": "c1966d07635714fd",
         "tools/bench-soak.mjs": "007daefdfb9b72f4",
         "tools/bench-tokens.mjs": "c901bfdd71dfa79d",
         "tools/bench-unindex.mjs": "cc14456a480cd6bf",
         "tools/curve-sim.html": "b9aa5501b090d2d3",
-        "tools/repro-gist-hits.mjs": "75c10a882edd44ec",
+        "tools/repro-gist-hits.mjs": "4d8c044fdbf641e7",
         "tools/repro-rollup-overwrite.mjs": "44ffd0f052d84c26",
-        "tools/selftest.mjs": "9a4ec691c40677f7"
+        "tools/selftest.mjs": "6e19825f7103fc5b"
       }
     },
     {
@@ -82,9 +82,9 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "bili.js": "2162c87356494c28",
+        "bili.js": "43ce5298343b89c4",
         "douyin.js": "d34663dc1e8b67dd",
-        "index.js": "434402d8822704d1",
+        "index.js": "1b20a4331f857ce0",
         "media-common.js": "8cb77293ff7a67e4",
         "plugin.json": "fdd87b3f3563edf4"
       }
@@ -115,8 +115,8 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "e5d671d0bb203a1e",
-        "plugin.json": "2c23269b7861f1fe"
+        "index.js": "b17761300b6da64b",
+        "plugin.json": "fd74e26b408a594e"
       }
     },
     {
@@ -136,7 +136,7 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "frames.js": "1f908dd9a0ce573d",
+        "frames.js": "829ee648cfe47c1c",
         "index.js": "2c095610dd5e0c43",
         "plugin.json": "9c1397d76888cf73"
       }
@@ -147,13 +147,13 @@
       "kind": "plugin",
       "entry": "index.js",
       "files": {
-        "index.js": "4b56183e4634cc31",
-        "lib/manager.js": "87ca1a1260c7f0a9",
-        "lib/stickers.js": "7669f1767a3ad63a",
-        "panel/viewer.css": "3004435cbea34a9b",
+        "index.js": "8aec656c9b2ccdb1",
+        "lib/manager.js": "c4f2957adab3e478",
+        "lib/stickers.js": "24e841f4aa39f0a6",
+        "panel/viewer.css": "e8e6877267cf58d0",
         "panel/viewer.html": "4255fbdb7ce0e459",
         "panel/viewer.js": "2e88f9dbf476fee3",
-        "plugin.json": "1e002c8113271c5a"
+        "plugin.json": "0b8c15a7baaf3d69"
       }
     },
     {
@@ -162,7 +162,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "7894cd93a21c1839",
+        "index.js": "d59ba3ac4c2162bd",
         "skill.json": "f844614ff1857931"
       }
     },
@@ -172,7 +172,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "59d251c742f3ba13",
+        "index.js": "0dfc5410b2716453",
         "skill.json": "8ed238243c4b9cf9"
       }
     },
@@ -182,7 +182,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "0b48629449a64631",
+        "index.js": "612fab52b294f1f6",
         "skill.json": "743ba44d80ff45b3"
       }
     },
@@ -192,7 +192,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "05747fcb76f297c0",
+        "index.js": "02970433b45a047c",
         "skill.json": "08333cbfcb466c14"
       }
     },
@@ -202,8 +202,8 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "4dda8f238f882f62",
-        "memes.js": "0446e04bfec5bea0",
+        "index.js": "b867d9b92b6ea451",
+        "memes.js": "5ee065442a0b733d",
         "skill.json": "7a80833bd9031e4e"
       }
     },
@@ -224,11 +224,11 @@
       "entry": "index.js",
       "files": {
         "config.js": "9aa39759e2cebf12",
-        "downloader.js": "40df09962308958e",
+        "downloader.js": "7a9f7729cf0e9e52",
         "filters.js": "5bb6b5d8d418aa40",
-        "index.js": "8b79d869670c8ae8",
-        "pixiv.js": "5aab591d3b255ca4",
-        "setu.js": "aa9384d3760ff14f",
+        "index.js": "013a6f9079d6cad8",
+        "pixiv.js": "4ba0d6442fcc6754",
+        "setu.js": "e53efc8b96f6b0c7",
         "skill.json": "97d1b88bd2f54b3e"
       }
     },
@@ -238,7 +238,7 @@
       "kind": "skill",
       "entry": "index.js",
       "files": {
-        "index.js": "28928a11ec1ae647",
+        "index.js": "058f66dcc44ff260",
         "skill.json": "9cb26a900eff196d"
       }
     },
@@ -250,7 +250,7 @@
       "files": {
         "index.js": "7b2d26d9512d20cf",
         "lib/model-store.js": "548967a9d7ff45d0",
-        "lib/service.js": "85575984af5a1757",
+        "lib/service.js": "7110c0c8277e7c00",
         "plugin.json": "4b8276d1f7db05e3",
         "README.md": "577efb9a183b70e0"
       }

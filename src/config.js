@@ -704,8 +704,19 @@ export function deepMerge(base, override) {
     // 整体替换约定：{ __replace__: X } → 该键直接用 X，不做递归合并。
     // 用于映射型字段（如 api.modelPrices）需要"删掉旧键"的场景 ——
     // 普通深合并传 {} 是删不掉已有键的。
+    // 2026-12-06（P3）：替换值也不能绕过下面的形状保护。默认段是对象就必须
+    // 换成对象、是数组就必须换成数组；null / 标量 / 异形数组一律忽略本次替换。
+    // 否则 {store:{__replace__:null}} 会让下游 `getConfig().store` 变 null，
+    // 每条消息构建提示词时直接 TypeError。
     if (value && typeof value === 'object' && !Array.isArray(value) && '__replace__' in value) {
-      out[key] = structuredClone(value.__replace__);
+      const replacement = value.__replace__;
+      const baseValue = base[key];
+      if (baseValue && typeof baseValue === 'object' && !Array.isArray(baseValue)) {
+        if (!replacement || typeof replacement !== 'object' || Array.isArray(replacement)) continue;
+      } else if (Array.isArray(baseValue)) {
+        if (!Array.isArray(replacement)) continue;
+      }
+      out[key] = structuredClone(replacement);
       continue;
     }
     // 2026-11-27 BUGHUNT-R2 BUG-1：合法 JSON 里的 null 不应覆盖对象型默认段。

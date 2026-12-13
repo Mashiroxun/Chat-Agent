@@ -343,6 +343,9 @@ export function createQqPortable({
           }
         });
         child.on('exit', (code, signal) => {
+          // 旧进程的 exit 事件可能在用户很快重启后到达；这时 qqPortableProc
+          // 已经指向新进程，不能再清掉它并广播“已停止”（error 分支已有同款判断）。
+          if (qqPortableProc !== child) return;
           qqPortableProc = null;
           pushQqLog(`便携 QQ 进程已退出（code=${code ?? ''} signal=${signal ?? ''}）`, 'stderr');
           emit('qq-portable-status', { running: false, pid: null });

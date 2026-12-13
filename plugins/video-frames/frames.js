@@ -26,12 +26,18 @@ function run(cmd, args, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let out = '';
     let done = false;
+    // 2026-12-11 修（D3B-2）：超时后 kill 触发的 close 会被常驻 close 先收到，
+    // finish 幂等但先到者胜 —— 旧写法常驻回调无条件 finish(out||null)，于是超时
+    // 反而返回了被杀进程的截断 stdout。findFfmpeg 的 if(r) 会把坏 ffmpeg 缓存为可用。
+    // 用 timedOut 标志让常驻 close 在超时路径下只返回 null。
+    let timedOut = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
     let child;
     try {
       child = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
     } catch { return finish(null); }
     const timer = setTimeout(() => {
+      timedOut = true;
       try { child.kill(); } catch { /* ignore */ }
       // 2026-11-24 修（P3）：kill 后等 close 再收尾（最多再等 2s 兜底）—— 原先立即
       //   resolve，抽帧循环接着 existsSync+readFile，把被杀进程没写完的截断 JPEG
@@ -42,7 +48,7 @@ function run(cmd, args, timeoutMs = 20000) {
     }, timeoutMs);
     child.stdout.on('data', (d) => { out += d; });
     child.on('error', () => { clearTimeout(timer); finish(null); });
-    child.on('close', () => { clearTimeout(timer); finish(out || null); });
+    child.on('close', () => { clearTimeout(timer); finish(timedOut ? null : (out || null)); });
   });
 }
 
@@ -60,6 +66,9 @@ function runCapture(cmd, args, timeoutMs = 20000) {
   return new Promise((resolve) => {
     let out = '', err = '';
     let done = false;
+    // 2026-12-11 修（D3B-2）：同 run() —— 超时后常驻 close 先于超时 once('close') 执行，
+    // 旧写法无条件 finish({out, err}) 会把截断的 stderr 交给 probeDuration 解析出错误时长。
+    let timedOut = false;
     const finish = (v) => { if (!done) { done = true; resolve(v); } };
     let child;
     try {
@@ -67,6 +76,7 @@ function runCapture(cmd, args, timeoutMs = 20000) {
     } catch { return finish(null); }
     // 2026-11-24 修（P3）：同 run() —— kill 后等 close 再收尾，不再立即 resolve。
     const timer = setTimeout(() => {
+      timedOut = true;
       try { child.kill(); } catch { /* ignore */ }
       const grace = setTimeout(() => { clearTimeout(timer); finish(null); }, 2000);
       child.once('close', () => { clearTimeout(grace); clearTimeout(timer); finish(null); });
@@ -74,7 +84,7 @@ function runCapture(cmd, args, timeoutMs = 20000) {
     child.stdout.on('data', (d) => { out += d; });
     child.stderr.on('data', (d) => { err += d; });
     child.on('error', () => { clearTimeout(timer); finish(null); });
-    child.on('close', () => { clearTimeout(timer); finish({ out, err }); });
+    child.on('close', () => { clearTimeout(timer); finish(timedOut ? null : { out, err }); });
   });
 }
 

@@ -61,6 +61,25 @@ export const L0_PREFIXES = [
   'src/plugin-loader.js'
 ];
 
+/**
+ * data scope 下的内部元数据/审计目录同样是 L0：
+ *   · self-fix 的 fixes/staging/backups 是工单与回滚依据；
+ *   · self-doctor 的 last-report/acked 是体检结论；
+ *   · extension-forge 的 staging/backups 是扩展锻造的草稿与快照；
+ *   · cache-guard 的 stats 是缓存事实源；
+ *   · dev-orders 是命令工单。
+ * 这些路径若只按 `plugin-data/` 判 L3，模型就能用一次 `scope:'data'` 的
+ * 提案改写审计、批准/验证状态或体检结果，绕过 source 侧的 L0 语义。
+ */
+export const L0_DATA_PREFIXES = [
+  'plugin-data/self-fix/',
+  'plugin-data/self-doctor/',
+  'plugin-data/extension-forge/',
+  'plugin-data/cache-guard/',
+  'plugin-data/dev-orders/',
+  'plugin-data/account-pool/'
+];
+
 /** 凭据类路径：既不读也不写（P4）。 */
 const CREDENTIAL_RE = /(^|\/)(account\.json|config\.json|\.env|credentials?\.json)$|\.env$/i;
 
@@ -79,7 +98,7 @@ export function classify(rel) {
   try { p = path.posix.normalize(p); } catch { /* 归一化失败就按原串判定 */ }
   const lower = p.toLowerCase();
   if (L0_PREFIXES.some((x) => lower === x.toLowerCase() || lower.startsWith(x.toLowerCase()))) return 'L0';
-  if (/^plugin-data\/self-fix\//.test(p)) return 'L4';
+  if (L0_DATA_PREFIXES.some((x) => lower === x.toLowerCase() || lower.startsWith(x.toLowerCase()))) return 'L0';
   if (/^plugin-data\//.test(p)) return 'L3';
   if (/^(config|prices|version)\b/.test(p)) return 'L3';
   if (/^plugins\//.test(p) || /^skills\//.test(p)) return 'L2';
@@ -94,14 +113,29 @@ export function classify(rel) {
  */
 export function isUserDataPath(rel) {
   const p = String(rel || '').replace(/\\/g, '/');
-  return /^(chats|memory|sessions|archive|logs|import-backups|ui)\//.test(p);
+  // 2026-12-06（审计 P1）：黑名单曾漏 messages / memory-v3 / usage-* / telemetry-*
+  // / stickers.json / session-groups.json / cache-warm-prefix.json。这些全部是
+  // 用户资产或运行态索引，修复链路不应以“顺手改数据”为由覆盖。
+  return /^(chats|messages|memory|memory-v3|sessions|archive|logs|import-backups|usage(?:-|\/|$)|usage-ledger|telemetry(?:-|\.|\/|$)|stickers(?:\.|\/|$)|session-groups(?:\.|\/|$)|cache-warm-prefix(?:\.|\/|$)|ui)(?:\/|\.|$)/i.test(p);
+}
+
+/**
+ * data scope 的正向白名单：只允许写 plugin-data/<插件 id>/ 下的文件。
+ * 这样 messages、memory-v3、usage-*、根目录 config/索引文件默认都不可写；
+ * L0_DATA_PREFIXES 再对内部元数据目录做一票否决。
+ */
+function isSafeDataWritePath(rel) {
+  const p = String(rel || '').replace(/\\/g, '/');
+  if (!/^plugin-data\/[A-Za-z0-9][A-Za-z0-9._-]*\/.+$/.test(p)) return false;
+  if (p.split('/').includes('..')) return false;
+  return true;
 }
 
 // ── 路径与目录 ────────────────────────────────────────────────────────────
 //
 // 统一寻址：{ scope:'code'|'data', path:'...' }
-//   code → appRoot 之内（src / ui / plugins / skills）
-//   data → DATA_DIR 之内（config.json、plugin-data/**）
+//   code → appRoot 之内（src / ui / plugins / skills / electron）
+//   data → 只允许 DATA_DIR/plugin-data/<插件 id>/**（见 isSafeDataWritePath）
 
 export function ensureDir(d) {
   fs.mkdirSync(d, { recursive: true });
@@ -152,6 +186,9 @@ export function resolveTarget(root, appRoot, dataRoot, target) {
     return { ok: false, error: `L0 元部件禁止修改（${raw}）—— 模型若能改闸门/审计/加载器，等于约束失效`, level };
   }
   if (CREDENTIAL_RE.test(raw)) return { ok: false, error: `凭据类文件禁止读写（${raw}）`, level };
+  if (scope === 'data' && !isSafeDataWritePath(raw)) {
+    return { ok: false, error: `data scope 只允许写 plugin-data/<插件 id>/ 下的文件（${raw}）`, level };
+  }
   if (scope === 'data' && isUserDataPath(raw.replace(/^plugin-data\//, ''))) {
     return { ok: false, error: `运行态用户数据禁止修改（${raw}）—— 请走既有的迁移/导入通道`, level };
   }
@@ -389,6 +426,11 @@ function atomicCopyFile(from, to) {
   const delays = [0, 10, 30, 60];
   try {
     fs.copyFileSync(from, tmp);
+    try {
+      const fd = fs.openSync(tmp, 'r');
+      try { fs.fsyncSync(fd); } catch { /* 某些平台不支持，忽略 */ }
+      fs.closeSync(fd);
+    } catch { /* 备份/恢复仍以 rename 的原子性为主 */ }
     let last = null;
     for (let i = 0; i < delays.length; i += 1) {
       try {
@@ -411,15 +453,34 @@ function atomicCopyFile(from, to) {
   }
 }
 
+/** 原子写快照/备份文件：临时文件 + fsync + rename，不能把“存在”当“完整”。 */
+function atomicWriteBuffer(file, buf) {
+  ensureDir(path.dirname(file));
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, buf);
+    const fd = fs.openSync(tmp, 'r');
+    try { fs.fsyncSync(fd); } catch { /* 某些平台不支持，忽略 */ }
+    fs.closeSync(fd);
+    fs.renameSync(tmp, file);
+    return true;
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw e;
+  }
+}
+
 /**
  * 落地：**先快照，再写真实文件**。
  * 顺序不能反 —— 反了的话崩溃窗口会留下"改了一半且无法回滚"的状态。
- * 返回 { ok, files:[{scope,path,backupRel,hash,isNew}], error? }。
+ * 返回 { ok, files:[{scope,path,backupRel,hash,hashAfter,isNew}], written, error? }。
+ * written 只含真正 rename 成功的文件，回滚与重试基线都只认它。
  */
-export function commit(root, id, appRoot, dataRoot, rec) {
+export function commit(root, id, appRoot, dataRoot, rec, opts = {}) {
   const changes = rec?.proposal?.changes || [];
   if (!changes.length) return { ok: false, error: '没有改动可落地' };
   const files = [];
+  const written = [];
   // ① 全部快照先落盘
   for (const c of changes) {
     const r = resolveTarget(root, appRoot, dataRoot, c);
@@ -444,10 +505,10 @@ export function commit(root, id, appRoot, dataRoot, rec) {
         //   跳过已存在的备份同时让"再次 commit"天然变成"接着写剩余文件"。
         if (!fs.existsSync(backupRel)) {
           const buf = fs.readFileSync(r.abs);
-          fs.writeFileSync(backupRel, buf);
-          const fd = fs.openSync(backupRel, 'r');
-          try { fs.fsyncSync(fd); } catch { /* 某些平台不支持，忽略 */ }
-          fs.closeSync(fd);
+          // 2026-12-06（审计 P2）：备份必须 temp+fsync+rename。直接 writeFileSync
+          // 在崩溃/部分写后留下一个“存在但截断”的备份，下一次 commit 会跳过它，
+          // rollback 再把半截内容写回真实文件。
+          atomicWriteBuffer(backupRel, buf);
         }
       }
     } catch (e) {
@@ -462,52 +523,123 @@ export function commit(root, id, appRoot, dataRoot, rec) {
       isNew: !exists || wasNew
     });
   }
-  // ② 快照齐了才写真实文件
+  // ② 快照齐了才写真实文件。先把“计划清单”交给调用方落盘 —— 进程在第一次
+  //    write 前崩溃时，工单至少知道这次 commit 准备动哪些文件/备份在哪里。
+  if (typeof opts.onProgress === 'function') {
+    try { opts.onProgress({ phase: 'prepared', files: files.map((f) => ({ ...f })), written: [] }); }
+    catch (e) { return { ok: false, files, written, error: `commit 进度落盘失败：${e?.message || e}` }; }
+  }
   for (let i = 0; i < changes.length; i++) {
     const r = resolveTarget(root, appRoot, dataRoot, changes[i]);
-    if (!r.ok) return { ok: false, files, error: r.error };
+    if (!r.ok) return { ok: false, files, written, error: r.error };
     const st = stagedPath(root, id, changes[i]);
     try {
       ensureDir(path.dirname(r.abs));
+      // 2026-12-13（F2）：先记 staged 摘要，再写真实文件。写入成功后立刻把
+      // written 推入清单，最后才回读计算 hashAfter —— 回读一次 EBUSY 不能
+      // 让这次写入从清单里消失，否则 rollback 认为"没写过"，文件永久留下。
+      const hashStaged = sha1(fs.readFileSync(st, 'utf8'));
       // 2026-11-29（P3-7）：temp + rename 原子落地，杜绝半截源码被热重载读到。
       atomicCopyFile(st, r.abs);
+      const entry = { ...files[i], hashAfter: null, hashStaged };
+      written.push(entry);
+      // 2026-12-06（审计 P2）：记录写后 hash。重试时只对未写文件做基线复核；
+      // 回滚只处理真正写过的文件，并校验当前内容仍是本工单写的。
+      entry.hashAfter = sha1(fs.readFileSync(r.abs, 'utf8'));
+      if (typeof opts.onProgress === 'function') {
+        opts.onProgress({ phase: 'writing', files: files.map((f) => ({ ...f })), written: written.map((f) => ({ ...f })) });
+      }
     } catch (e) {
       // 部分文件已落地：把已落盘的快照清单带回去，调用方必须写进工单记录，
       // 否则「快照已留，可回滚」只是空话（R14 P2）。
-      return { ok: false, files, partial: true, error: `写盘失败：${changes[i].path} —— ${e.message}（快照已留，可回滚）` };
+      return { ok: false, files, written, partial: true, error: `写盘失败：${changes[i].path} —— ${e.message}（快照已留，可回滚）` };
     }
   }
   // ③ 改动落在内置模块目录里 → 即时重算基线指纹（见文件头 import 处的注释）。
   const baseline = refreshTouchedBuiltins(files.map((f) => f.path), appRoot);
-  return { ok: true, files, baseline };
+  return { ok: true, files, written, baseline };
 }
 
 /** 回滚：把快照写回；快照里没有的（新增文件）就删掉。 */
 export function rollback(root, id, appRoot, dataRoot, rec) {
-  const snap = rec?.snapshot?.files || [];
-  if (!snap.length) return { ok: false, error: '这个工单没有快照，无法回滚' };
-  const restored = [], removed = [];
+  const allFiles = rec?.snapshot?.files || [];
+  // 2026-12-06（审计 P2）：新工单记录 written（真正写成功的文件）；旧记录没有
+  // 该字段时退回 files，保持历史工单可回滚。不能把“计划中的新文件”当成已写。
+  const snap = Array.isArray(rec?.snapshot?.written) ? rec.snapshot.written : allFiles;
+  if (!snap.length) {
+    // 只有 pending 计划、没有任何文件真正写成功：回滚是空操作，不应报“快照缺失”。
+    if (rec?.snapshot?.pending === true) return { ok: true, restored: [], removed: [], baseline: [] };
+    return { ok: false, error: '这个工单没有快照，无法回滚' };
+  }
+  const actions = [];
+  // 2026-12-06（复核）：落地后被用户再次修改的文件**只跳过它自己**，不再整笔拒绝。
+  //   旧实现遇到第一个 hash 冲突就 return，导致"部分落地"的工单既回不去冲突文件、
+  //   也回不去其余已经写成功的文件，磁盘永久停在半状态。现在跳过冲突项、照常回滚
+  //   其余，并把跳过清单带回去让界面提示。
+  const skipped = [];
+  // 先做完整预检：任何冲突/快照缺失都在改动前返回，避免回滚到一半才失败。
   for (const f of snap) {
     const t = { scope: f.scope, path: f.path };
     const r = resolveTarget(root, appRoot, dataRoot, t);
     if (!r.ok) return { ok: false, error: r.error };
+    if (f.hashAfter || f.hashStaged) {
+      let current = null;
+      try {
+        current = sha1(fs.readFileSync(r.abs, 'utf8'));
+      } catch (e) {
+        // 2026-12-13（F1）：读失败（EBUSY/EPERM）不等于"没被手改"。旧实现把
+        // current 置 null 后继续 restore，用旧备份覆盖了用户落地后的手改。
+        // 内容无法核实就保留现场，报告跳过原因，允许重试。
+        skipped.push({
+          path: f.path,
+          reason: `读取失败，无法确认是否被再次修改（${e?.code || e?.message || e}）`
+        });
+        continue;
+      }
+      // 正常记录用 hashAfter；F2 这种"写入成功但回读失败"的记录只有 staged
+      // 摘要，用它确认当前内容仍是本工单写进去的那份，才允许回滚。
+      const expected = f.hashAfter || f.hashStaged;
+      if (current !== expected) {
+        skipped.push({ path: f.path, reason: '落地后已被再次修改（hash 不符）' });
+        continue;
+      }
+    }
     if (f.isNew || !f.backupRel) {
-      try { fs.rmSync(r.abs, { force: true }); removed.push(f.path); } catch { /* ignore */ }
+      actions.push({ f, r, action: 'remove' });
       continue;
     }
     const b = path.join(root, f.backupRel);
     if (!fs.existsSync(b)) return { ok: false, error: `快照缺失：${f.backupRel}` };
+    actions.push({ f, r, action: 'restore', backup: b });
+  }
+  // 全部被跳过 = 什么都没回滚，不能报成功（否则界面会说"已还原"而文件仍是新版本）。
+  if (!actions.length && skipped.length) {
+    return {
+      ok: false,
+      skipped,
+      error: `回滚未执行：${skipped.length} 个文件在落地后都被再次修改过（hash 不符），为避免覆盖你的改动已全部跳过`
+    };
+  }
+  const restored = [], removed = [];
+  for (const { f, r, action, backup } of actions) {
+    if (action === 'remove') {
+      try { fs.rmSync(r.abs, { force: true }); removed.push(f.path); } catch (e) {
+        return { ok: false, error: `回滚失败：删除 ${f.path} —— ${e.message}` };
+      }
+      continue;
+    }
     try {
       ensureDir(path.dirname(r.abs));
-      fs.copyFileSync(b, r.abs);
+      // 恢复也走 temp+rename，避免回滚过程中崩溃留下半截文件。
+      atomicCopyFile(backup, r.abs);
       restored.push(f.path);
     } catch (e) {
       return { ok: false, error: `回滚失败：${f.path} —— ${e.message}` };
     }
   }
   // 回滚把文件换回旧版本 —— 基线若在落地时重算过，这里要同步重算回来。
-  const baseline = refreshTouchedBuiltins(snap.map((f) => f.path), appRoot);
-  return { ok: true, restored, removed, baseline };
+  const baseline = refreshTouchedBuiltins(actions.map((x) => x.f.path), appRoot);
+  return { ok: true, restored, removed, baseline, skipped };
 }
 
 /** 单文件预览：改动前 / 改动后（从快照与暂存区读）。 */

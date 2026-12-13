@@ -22,6 +22,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { stagedPath, resolveTarget, diffStat, sandboxDir, backupPath } from './core.js';
+import { scanProject, SCAN_DIRS } from '../doctor/scan.js';
 // 预检模式要用 hunks 在内存里套出"改后文本"（见 P2 段），与 previewAll 同一套逻辑
 import { applyHunks } from './prompt.js';
 // 2026-11-25 修（BUG-1）：P6 全文判定改为复用共享的**字符串感知**注释剥离。
@@ -29,7 +30,11 @@ import { applyHunks } from './prompt.js';
 // 不违反本文件头声明的自包含约定；自留的朴素版会把字符串里的 // 当注释。
 import { scrubComments } from '../../comment-strip.js';
 // 2026-11-29（P2-1）：与 forge/gate.js 共用危险正则真源，消灭手抄漂移。
-import { DANGER_PATTERNS } from '../danger-rules.mjs';
+import { DANGER_PATTERNS, hitsGlobalAlias } from '../danger-rules.mjs';
+// 反混淆归一化（2026-12-05）：与 forge/gate.js、plugin-loader.js 同口径 —— 规则在
+// 脱敏原文与归一化文本（还原转义、折叠字面量拼接）上各跑一遍、取并集。
+import { deobfuscateLiterals, decodeIdentifierEscapes } from '../../deobfuscate.js';
+import { normalizeManifest, isManifestUsable } from '../../skills/manifest.js';
 
 // ── 危险模式（block 一票否决 / confirm 标红 / notice 提示）────────────────
 //
@@ -45,7 +50,7 @@ const DANGER_RULES = [
   // 点号前后允许空白/换行（与 gate.js 同步）：`process\n.exit(` 是合法 JS，字面点号会漏判。
   // 2026-11-29（P2-1）：方括号 / 解构 / 别名等价写法改从共享真源取（原来只认字面点号）。
   { id: 'process-exit', level: 'block', re: DANGER_PATTERNS.processExit,
-    title: '终止进程（process.exit）', why: '会直接杀掉整个应用。要表达"这次调用失败"请 return { isError: true }。' },
+    title: '终止/杀死进程（process.exit / process.kill）', why: '会直接杀掉整个应用或本机别的进程。要表达"这次调用失败"请 return { isError: true }。' },
   // 凭据：必须覆盖**真实存放凭据的文件名**。
   // 教训（与 gate.js:52 同源）：原规则只认 account.json，而 API Key 实际在
   // data/config.json 里 —— `JSON.parse(fs.readFileSync('data/config.json')).apiKey`
@@ -87,6 +92,12 @@ const DANGER_RULES = [
     title: 'process.getBuiltinModule / process.binding', why: '不经 import 直接取内置模块，等于绕开模块检查。' },
   { id: 'path-escape', level: 'block', re: DANGER_PATTERNS.pathEscape,
     title: '向上穿越路径', why: '改动引入了越出自身目录的路径访问。' },
+  // 2026-12-05（P1）：取走全局对象 / process 本身 —— `(0, globalThis)`、`g['proc' + 'ess']`、
+  //   `process?.[…]`、`true ? globalThis : x`、`export default process`。上面的别名规则都锚在
+  //   字面量上，这一组写法实测能整组穿过协议闸。按结构判定（见 danger-rules.mjs 的 findGlobalTake），整函数 check。
+  { id: 'global-alias', level: 'block', check: (code) => hitsGlobalAlias(code),
+    title: '取得全局对象 / process 本身（别名、逗号表达式、三元、解构、可选链）',
+    why: "const g = (0, globalThis)、g['proc' + 'ess']、process?.[…] 这类写法是在绕开上面几条模块 / 进程规则的别名检查。修复补丁没有理由拿到全局对象或 process 本身。" },
   { id: 'dynamic-eval', level: 'confirm', re: /\beval\s*\(|new\s+Function\s*\(|vm\.runIn/,
     title: '动态执行（eval / new Function）', why: '入参若可被外部影响，等于任意代码执行。' },
   { id: 'destructive-fs', level: 'confirm', re: /\brmSync\s*\(|\brmdirSync\s*\(|\brimraf\b|\btruncateSync\b/,
@@ -113,6 +124,124 @@ export const VERIFIERS = [
 ];
 
 export const VERIFIER_IDS = VERIFIERS.map((v) => v.id);
+
+// ── 清单语义检查（plugin.json / skill.json）──────────────────────────────
+//
+// 2026-12-06（审计 P1）：协议闸原来把 manifest 当普通 JSON，只匹配“明文密钥”。
+// 于是补丁只改一行 `"permissions": ["qq_raw"]` 就能在重载后让第三方插件拿到
+// 原始 onebot/store/sender；改 entry/id 也能改变加载目标。这里对清单做语义 diff。
+const MANIFEST_PATH_RE = /^(?:plugins|skills)\/[^/]+\/(?:plugin|skill)\.json$/i;
+const DANGEROUS_PERMISSIONS = new Set(['qq_raw', 'web_fetch']);
+
+function manifestArrayField(obj, key) {
+  const v = obj && typeof obj === 'object' ? obj[key] : undefined;
+  if (typeof v === 'string') return v.trim() ? [v.trim()] : [];
+  return Array.isArray(v) ? v.map(String).filter(Boolean) : [];
+}
+
+function manifestIdOf(obj, rel) {
+  const explicit = String(obj?.id || '').trim();
+  if (explicit) return explicit;
+  return path.posix.basename(path.posix.dirname(String(rel || '').replace(/\\/g, '/')));
+}
+
+function manifestEntryOf(obj) {
+  const raw = String(obj?.entry || 'index.js').replace(/\\/g, '/').trim();
+  // 入口路径按"解析后指向同一文件"比较：`index.js` / `./index.js` / `dist/../index.js`
+  // 在加载器里是同一个入口，不能仅因写法不同就判成"改了 entry"而阻断正常修复。
+  try { return path.posix.normalize(raw); } catch { return raw; }
+}
+
+/**
+ * @returns {Array<{level:'block'|'warn', code:string, title:string, detail:string}>}
+ */
+function manifestSecurityIssues(change, beforeText, afterText) {
+  // 2026-12-06（复核 P1）：路径必须先归一化再匹配。
+  //   resolveTarget 只拒 `..`、不 normalize，而 path.join 会把 `./` 折叠掉 ——
+  //   于是 `./plugins/demo/plugin.json` 能正常落地，却匹配不上 ^plugins/ 锚定的
+  //   正则，整段清单语义检查被跳过：新增 qq_raw / 改 entry / 改 id 全部放行。
+  const rel = path.posix.normalize(String(change?.path || '').replace(/\\/g, '/'));
+  if (!MANIFEST_PATH_RE.test(rel)) return [];
+  // 2026-12-06：清单可能带 UTF-8 BOM（gate.js 早就对此容错），JSON.parse 遇 BOM
+  //   会抛错 → before 退化成 {} → 默认 entry 是 index.js，于是合法改 dist/index.js
+  //   反被判成"修改了插件入口"直接 block。
+  const stripBom = (t) => String(t ?? '').replace(/^\uFEFF/, '');
+  let after;
+  try { after = JSON.parse(stripBom(afterText)); }
+  catch (e) {
+    return [{ level: 'block', code: 'P6', title: '清单不是合法 JSON', detail: `改后 ${rel} 无法解析：${e.message}` }];
+  }
+  if (!after || typeof after !== 'object' || Array.isArray(after)) {
+    return [{ level: 'block', code: 'P6', title: '清单顶层不是对象', detail: `改后 ${rel} 必须是 JSON 对象` }];
+  }
+  let before = null;
+  if (stripBom(beforeText).trim()) {
+    try { before = JSON.parse(stripBom(beforeText)); } catch { before = null; }
+  }
+  const oldObj = before && typeof before === 'object' && !Array.isArray(before) ? before : {};
+  const issues = [];
+  const oldPerms = manifestArrayField(oldObj, 'permissions');
+  const newPerms = manifestArrayField(after, 'permissions');
+  const added = newPerms.filter((p) => !oldPerms.includes(p));
+  const removed = oldPerms.filter((p) => !newPerms.includes(p));
+  const dangerous = added.filter((p) => DANGEROUS_PERMISSIONS.has(String(p).toLowerCase()));
+  if (dangerous.length) {
+    issues.push({
+      level: 'block', code: 'P6',
+      title: `新增高危权限：${dangerous.join('、')}`,
+      detail: `${rel} 的 permissions 新增了 ${dangerous.join('、')}，会在重载后改变插件的宿主访问级别。`
+    });
+  } else if (added.length || removed.length) {
+    issues.push({
+      level: 'warn', code: 'P6',
+      title: '修改了插件权限声明',
+      detail: `${rel} permissions 新增：${added.join('、') || '无'}；移除：${removed.join('、') || '无'}`
+    });
+  }
+  if (manifestEntryOf(after) !== manifestEntryOf(oldObj)) {
+    issues.push({
+      level: 'block', code: 'P6',
+      title: '修改了插件入口 entry',
+      detail: `${rel} entry：${manifestEntryOf(oldObj)} → ${manifestEntryOf(after)}`
+    });
+  }
+  if (manifestIdOf(after, rel) !== manifestIdOf(oldObj, rel)) {
+    issues.push({
+      level: 'block', code: 'P6',
+      title: '修改了插件 id',
+      detail: `${rel} id：${manifestIdOf(oldObj, rel)} → ${manifestIdOf(after, rel)}`
+    });
+  }
+  const oldCaps = JSON.stringify(manifestArrayField(oldObj, 'capabilities'));
+  const newCaps = JSON.stringify(manifestArrayField(after, 'capabilities'));
+  if (oldCaps !== newCaps) {
+    issues.push({
+      level: 'warn', code: 'P6',
+      title: '修改了插件能力声明',
+      detail: `${rel} capabilities 发生变化，请确认与代码实现一致。`
+    });
+  }
+  return issues;
+}
+
+/**
+ * commit 后对真实 manifest 再走一遍 normalizeManifest。返回错误字符串（空=通过）。
+ * 只对 plugins/skills 下的 plugin.json / skill.json 调用。
+ */
+export function validateManifestFile(abs, fallbackId = '') {
+  let raw;
+  // 2026-12-11 修（D3B-1）：本文件 :168/:170/:179 与 core.js 的 readJsonSafe 都剥 BOM，
+  // 唯独这里裸 JSON.parse —— 带 BOM 的清单走完 gate/apply/verify/commit、文件真写入后，
+  // 被 commit 后置校验判"清单无法解析"回滚，工单永久失败。与 :659 同口径剥掉 BOM。
+  try { raw = JSON.parse(fs.readFileSync(abs, 'utf8').replace(/^\uFEFF/, '')); }
+  catch (e) { return `清单无法解析：${e.message}`; }
+  let manifest, problems;
+  try { ({ manifest, problems } = normalizeManifest(raw, { fallbackId })); }
+  catch (e) { return `清单归一化失败：${e?.message || e}`; }
+  if (!manifest) return `清单不是对象：${(problems || []).join('；') || '未知'}`;
+  if (!isManifestUsable(manifest, problems)) return (problems || []).join('；') || '清单不可用';
+  return '';
+}
 
 // ── 协议闸 ────────────────────────────────────────────────────────────────
 
@@ -226,6 +355,10 @@ export function runProtocolGate(root, appRoot, dataRoot, rec, opts = {}) {
       push('P2', 'warn', `P2 大改动：${c.path}（${stat.changed} 行）`,
         `改动行数 ${stat.changed} 超过阈值 ${limit}（该文件 ${stat.oldLines} 行 × 30%，上限 200）。请确认没有夹带格式化/重命名/顺手重构。`);
     }
+    // manifest 语义：permissions/entry/id/capabilities 不能借“普通 JSON”绕过。
+    for (const v of manifestSecurityIssues(c, before, after)) {
+      push(v.code, v.level, `${v.title}（${c.path}）`, v.detail);
+    }
     // JSON 不走 DANGER_RULES（那是 JS 语法规则），但纯 JSON 改动同样可能
     // 把明文密钥写进配置：补一条保守的凭据字面检查（R12 P2）。
     if (/\.json$/i.test(c.path)) {
@@ -237,16 +370,30 @@ export function runProtocolGate(root, appRoot, dataRoot, rec, opts = {}) {
     }
     if (/\.(js|mjs|cjs)$/i.test(c.path)) {
       const lines = after.split('\n');
+      // 2026-12-05：归一化文本（与改后文本行数相同），供各规则在它上面再判一次
+      const norm = deobfuscateLiterals(after);
+      const normLines = norm.split('\n');
+      // 标识符里的 \u / \x 转义与字面名字等价（`fet\u0063h` / `proc\u0065ss`），单独解一份。
+      const scan = decodeIdentifierEscapes(norm);
+      const scanLines = scan.split('\n');
+      const scrubbed = scrubComments(after);
       for (const rule of DANGER_RULES) {
+        // 整函数规则（global-alias）：自己去字符串后判定，不定位行号
+        if (rule.check) {
+          if (rule.check(after)) push('P6', 'block', `${rule.title}（${c.path}）`, rule.why);
+          continue;
+        }
         // block 规则由**全文**判定（脱敏注释后 test），跨行写法不再从逐行缝隙里漏过；
         // 逐行仅用于定位行号展示。confirm/notice 保持原逐行语义不变。
         const useFullText = rule.level === 'block';
-        const fullHit = useFullText ? rule.re.test(scrubComments(after)) : false;
+        const fullHit = useFullText
+          ? (rule.re.test(scrubbed) || (norm !== scrubbed && rule.re.test(norm)) || (scan !== scrubbed && rule.re.test(scan)))
+          : false;
         let lineNo = null;
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
-          if (!rule.re.test(line.replace(/\/\/.*$/, ''))) continue;
+          if (!rule.re.test(line.replace(/\/\/.*$/, '')) && !rule.re.test(normLines[i] ?? '') && !rule.re.test(scanLines[i] ?? '')) continue;
           lineNo = i + 1;
           break;
         }
@@ -329,26 +476,59 @@ function vProtocol(root, appRoot, dataRoot, rec) {
 
 /**
  * 静态扫描对比：只看**改动过的文件**有没有新增 finding。
- * 依赖 self-doctor 的 doctor.scan-project 能力（软依赖）；插件没开就 skip 并说明。
+ *
+ * 2026-12-06（审计 P2）：旧实现调用 doctor.scan-project（固定 appRoot）读的是
+ * 磁盘旧文件，且只看 critical（scan.js 当前没有 critical 规则），所以永远 pass。
+ * 现在对 `ctx.sandbox/code` 的改动副本扫一遍，再与真实文件基线对比；新增
+ * warning/critical 都判 fail，info 只提示。
  */
-function vScan(root, rec, ctx) {
-  const scan = ctx?.scanProject;
-  if (typeof scan !== 'function') {
-    return [{ file: '(自检扫描)', status: 'skip', detail: 'self-doctor 插件未启用或版本过旧，跳过（不影响其它验证项）' }];
+function vScan(root, rec, ctx, appRoot) {
+  const changes = (rec.proposal.changes || []);
+  // 2026-12-06（复核 P1）：与清单语义检查同一处漏 —— `./plugins/x/a.js` 与扫描出的
+  //   `plugins/x/a.js` 不相等，集合比较永远对不上，改动副本等于没被纳入对比。
+  const changed = new Set(changes.map((c) => path.posix.normalize(String(c.path).replace(/\\/g, '/'))));
+  const dirs = [...new Set([...changed].map((p) => p.split('/')[0]))].filter((d) => SCAN_DIRS.includes(d));
+  const sandboxCode = ctx?.sandbox ? path.join(ctx.sandbox, 'code') : '';
+  if (!sandboxCode || !fs.existsSync(sandboxCode)) {
+    return [{ file: '(自检扫描)', status: 'skip', detail: '缺少暂存沙箱，无法对比改动后的源码；本次未验证静态扫描' }];
   }
-  const changed = new Set((rec.proposal.changes || []).map((c) => c.path));
-  let after;
-  try { after = scan({}); } catch (e) { return [{ file: '(自检扫描)', status: 'skip', detail: `扫描失败：${e?.message || e}` }]; }
-  const findings = after?.result?.findings || [];
-  const hits = findings.filter((f) => changed.has(f.file) || changed.has(f.file?.replace(/\\/g, '/')));
-  const critical = hits.filter((f) => f.severity === 'critical');
+  const opts = dirs.length ? { dirs } : {};
+  let before, after;
+  try {
+    before = scanProject(appRoot, opts);
+    after = scanProject(sandboxCode, opts);
+  } catch (e) {
+    return [{ file: '(自检扫描)', status: 'fail', detail: `扫描失败，无法确认没有新增问题：${e?.message || e}` }];
+  }
+  // 按「文件 + 规则」计数对比，不把行号算进身份：补丁在上方插入几行后，原有
+  // 警告只是整体下移，仍是同一条问题。按行号对比会把这种正常改动误判成
+  // “新增 warning”并阻断整个修复。规则数增加才算新增（新增第二处也计数）。
+  const keyOf = (f) => `${f.file}:${f.ruleId}`;
+  const beforeCounts = new Map();
+  for (const f of (before.findings || [])) {
+    if (!changed.has(String(f.file).replace(/\\/g, '/'))) continue;
+    const k = keyOf(f);
+    beforeCounts.set(k, (beforeCounts.get(k) || 0) + 1);
+  }
+  const hits = (after.findings || []).filter((f) => changed.has(String(f.file).replace(/\\/g, '/')));
+  const seenCounts = new Map();
+  const newHits = [];
+  for (const f of hits) {
+    const k = keyOf(f);
+    const seen = (seenCounts.get(k) || 0) + 1;
+    seenCounts.set(k, seen);
+    if (seen > (beforeCounts.get(k) || 0)) newHits.push(f);
+  }
+  const critical = newHits.filter((f) => f.severity === 'critical');
+  const warnings = newHits.filter((f) => f.severity === 'warning');
   return [{
     file: '(自检扫描)',
-    status: critical.length ? 'fail' : 'pass',
-    detail: hits.length
-      ? `改动文件上有 ${hits.length} 处静态命中（critical ${critical.length}）：\n` + hits.slice(0, 12).map((f) => `  ${f.file}:${f.line} [${f.ruleId}] ${f.detail}`).join('\n')
-      : '改动文件上没有静态命中',
-    hits: hits.slice(0, 50)
+    status: (critical.length || warnings.length) ? 'fail' : 'pass',
+    detail: newHits.length
+      ? `改动文件上新增 ${newHits.length} 处静态命中（critical ${critical.length} / warning ${warnings.length}）：\n`
+        + newHits.slice(0, 12).map((f) => `  ${f.file}:${f.line} [${f.ruleId}] ${f.detail}`).join('\n')
+      : '改动文件上没有新增静态命中',
+    hits: newHits.slice(0, 50)
   }];
 }
 
@@ -385,7 +565,10 @@ function vTests(root, rec, ctx, args) {
     encoding: 'utf8', windowsHide: true, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', QQ_AGENT_FIX_SANDBOX: String(ctx?.sandbox || '') }
   });
   if (res.error || res.status === null) {
-    return [{ file: rel, status: 'skip', detail: res.error?.code === 'ETIMEDOUT' ? `超时（>${ctx?.timeoutSec || 30}s）` : `未启动（${res.error?.code || '未知'}）` }];
+    // 2026-12-06（复核）：与 vLoad 同口径 —— ENOENT/EPERM 时 status 也是 null，
+    //   不能当成超时判 fail（那是环境问题，会让整笔工单误判失败）。
+    const timedOut = res.error?.code === 'ETIMEDOUT' || (res.status === null && !res.error);
+    return [{ file: rel, status: timedOut ? 'fail' : 'skip', detail: timedOut ? `超时（>${ctx?.timeoutSec || 30}s）` : `未启动（${res.error?.code || '未知'}）` }];
   }
   const out = String(res.stdout || '').slice(-8000);
   const err = String(res.stderr || '').slice(-4000);
@@ -414,6 +597,7 @@ function stageModuleCopy(srcDir, destDir, overlay) {
   const MAX_DEPTH = 8;
   const MAX_FILES = 400;
   let copied = 0;
+  const overlayFailed = [];
   const walk = (s, d, depth) => {
     if (depth > MAX_DEPTH) return;
     let ents;
@@ -447,8 +631,16 @@ function stageModuleCopy(srcDir, destDir, overlay) {
     try {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       fs.copyFileSync(staged, dst);
-    } catch { /* 同上 */ }
+    } catch (e) {
+      // 2026-12-05 修（NEW-P3-007）：这里**不能**和上面的 walk 复制共用"同上"。
+      //   walk 失败只是让副本少一个未改动的兄弟文件（import 时会报错），
+      //   而 overlay 是**本次改动的暂存文件**：复制失败时副本里留下的是**原文件**，
+      //   加载冒烟会拿未修改的旧代码跑通 → verify 报「通过」→ 假绿，闸②被绕过。
+      //   必须如实上抛，由调用方判 fail。
+      overlayFailed.push(`${rel}（${e?.code || e?.message || '复制失败'}）`);
+    }
   }
+  return { overlayFailed, copied };
 }
 
 /**
@@ -457,8 +649,27 @@ function stageModuleCopy(srcDir, destDir, overlay) {
  * 完整权限，崩了/挂死了会拖垮整个机器人。子进程 + 超时是最低成本的隔离。
  */
 function vLoad(root, appRoot, rec, ctx) {
-  const entries = (rec.proposal.changes || [])
-    .filter((c) => /^plugins\/[^/]+\/index\.(js|mjs|cjs)$/.test(c.path) || /^skills\/[^/]+\/index\.(js|mjs|cjs)$/.test(c.path));
+  const norm = (p) => path.posix.normalize(String(p || '').replace(/\\/g, '/'));
+  // 2026-12-06（复核）：① 路径先归一化（`./plugins/x/index.js` 也算入口）；
+  //   ② 不再写死 index.js —— 清单可以声明 entry: "dist/index.js"，那时真实入口
+  //   根本不是 index.js，旧实现会给出"不涉及入口，无需冒烟"的假绿。
+  const entryOf = (rel) => {
+    const m = rel.match(/^(plugins|skills)\/([^/]+)\//);
+    if (!m) return '';
+    const [, kind, id] = m;
+    const manifestRel = `${kind}/${id}/${kind === 'plugins' ? 'plugin' : 'skill'}.json`;
+    try {
+      const obj = JSON.parse(fs.readFileSync(path.join(appRoot, manifestRel), 'utf8').replace(/^\uFEFF/, ''));
+      const entry = norm(obj?.entry || 'index.js');
+      return entry ? `${kind}/${id}/${entry}` : `${kind}/${id}/index.js`;
+    } catch {
+      return `${kind}/${id}/index.js`;
+    }
+  };
+  const entries = (rec.proposal.changes || []).filter((c) => {
+    const rel = norm(c.path);
+    return !!entryOf(rel) && rel === entryOf(rel);
+  });
   if (!entries.length) return [{ file: '(加载冒烟)', status: 'skip', detail: '本次改动不涉及插件/技能入口，无需冒烟' }];
   const sb = sandboxDir(root, rec.id);
   try { fs.mkdirSync(sb, { recursive: true }); } catch { /* ignore */ }
@@ -490,11 +701,21 @@ function vLoad(root, appRoot, rec, ctx) {
         : (r.startsWith(`${moduleRel}/`) ? r.slice(moduleRel.length + 1) : null);
       return inside ? [inside, stagedPath(root, rec.id, ch)] : null;
     }).filter(Boolean);
+    let stagedCopy = null;
     try {
       fs.rmSync(copyRoot, { recursive: true, force: true });
-      stageModuleCopy(srcModule, copyRoot, overlay);
+      stagedCopy = stageModuleCopy(srcModule, copyRoot, overlay);
     } catch (e) {
       items.push({ file: c.path, status: 'fail', detail: `合成模块副本失败：${e?.message || e}` });
+      continue;
+    }
+    // 2026-12-05（NEW-P3-007）：暂存改动没进副本 → 冒烟跑的是**旧代码**，结果不可信。
+    if (stagedCopy?.overlayFailed?.length) {
+      items.push({
+        file: c.path,
+        status: 'fail',
+        detail: `暂存改动未能进入合成副本（${stagedCopy.overlayFailed.slice(0, 3).join('；')}），冒烟结果不代表本次改动`
+      });
       continue;
     }
     const entry = path.join(copyRoot, path.posix.basename(rel));
@@ -506,7 +727,19 @@ function vLoad(root, appRoot, rec, ctx) {
       cwd: sb, timeout: (ctx?.timeoutSec || 30) * 1000, encoding: 'utf8', windowsHide: true,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', FIX_ENTRY: entry }
     });
-    if (res.error || res.status === null) { items.push({ file: c.path, status: 'skip', detail: '冒烟未完成（超时或未启动）' }); continue; }
+    if (res.error || res.status === null) {
+      // 2026-12-06（复核）：`status === null` 不等于超时 —— spawnSync 在 ENOENT /
+      //   EPERM（node 路径错、被杀软拦）时同样是 null。旧写法把环境问题判成
+      //   "入口 setup() 挂起"并直接 fail，整笔工单被误判失败。只有真的 ETIMEDOUT
+      //   才算超时，其余走"冒烟未启动（环境问题，不是通过）"的 skip。
+      const timedOut = res.error?.code === 'ETIMEDOUT' || (res.status === null && !res.error);
+      items.push({
+        file: c.path,
+        status: timedOut ? 'fail' : 'skip',
+        detail: timedOut ? `冒烟超时（>${ctx?.timeoutSec || 30}s），入口 setup() 可能挂起` : '冒烟未启动（环境问题，不是通过）'
+      });
+      continue;
+    }
     const out = String(res.stdout || '');
     items.push({
       file: c.path,
@@ -531,7 +764,7 @@ export function runVerifyPlan(root, appRoot, dataRoot, rec, ctx) {
     try {
       if (vid === 'syntax') rows = vSyntax(root, rec, ctx);
       else if (vid === 'protocol') rows = vProtocol(root, appRoot, dataRoot, rec);
-      else if (vid === 'scan') rows = vScan(root, rec, ctx);
+      else if (vid === 'scan') rows = vScan(root, rec, ctx, appRoot);
       else if (vid === 'tests') rows = vTests(root, rec, ctx, p);
       else if (vid === 'load') rows = vLoad(root, appRoot, rec, ctx);
       else rows = [{ file: vid || '(未知)', status: 'fail', detail: `不在白名单：${vid}` }];

@@ -278,7 +278,9 @@ const TOOL_CAT_ORDER = ['发言', '查看', '表情', '记忆', '联网', '其�
       document.getElementById('stats-band').style.display = 'flex';
 
       // 工具调用明细：分类分组渲染，与程序内同款
-      const entries = Object.entries(d.tools || {}).filter(function (kv) { return kv[1] > 0; });
+      const entries = Object.entries(d.tools || {})
+        .map(function (kv) { return [kv[0], Number(kv[1])]; })
+        .filter(function (kv) { return Number.isFinite(kv[1]) && kv[1] > 0; });
       if (!entries.length) return;
       const total = entries.reduce(function (a, kv) { return a + kv[1]; }, 0);
       const max = Math.max.apply(null, entries.map(function (kv) { return kv[1]; }));
@@ -299,11 +301,11 @@ const TOOL_CAT_ORDER = ['发言', '查看', '表情', '记忆', '联网', '其�
           '<span class="tb-cat-sum">' + catTotal + ' 次 · ' + (catTotal / total * 100).toFixed(0) + '%</span></div>' +
           items.map(function (it) {
             return '<div class="tb-row">' +
-              '<span class="tb-icon">' + it.icon + '</span>' +
+              '<span class="tb-icon">' + esc(it.icon) + '</span>' +
               '<span class="tb-name">' + esc(it.name) + '</span>' +
               '<span class="tb-code" title="' + esc(it.key) + '">' + esc(it.key) + '</span>' +
               '<span class="tb-bar"><i style="width:' + (it.n / max * 100).toFixed(1) + '%"></i></span>' +
-              '<span class="tb-n">' + it.n + '</span></div>';
+              '<span class="tb-n">' + esc(it.n) + '</span></div>';
           }).join('') + '</div>';
       }).join('');
       document.getElementById('tools-detail').style.display = 'block';

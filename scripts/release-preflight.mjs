@@ -407,7 +407,12 @@ const GATE_NOTES = [];        // 门禁红时的现场片段，在下面的 FATA
 let gateTestLine = '';        // 正常态输出的那行"测试 N 通过"
 let gateGraphLine = '';       // 正常态输出的那行"求值图可达 N 个文件"
 
-/** 列出 tests/ 下所有 *.test.mjs 的绝对路径（排序，便于复现）。 */
+/**
+ * 列出 tests/ 下所有 *.test.mjs 的路径（排序，便于复现）。
+ * 2026-12-13（B3）：返回相对 APP_DIR 的路径，不再传 344 个绝对路径。
+ * Windows 单条命令行上限约 32K；长目录副本里绝对路径合计可到 43K，
+ * spawn 直接 ENAMETOOLONG（旧代码把 exit=null 误报成"测试超时"）。
+ */
 function listTestFiles() {
   let entries = [];
   try {
@@ -418,7 +423,7 @@ function listTestFiles() {
   }
   return entries
     .filter((entry) => entry.isFile() && entry.name.endsWith('.test.mjs'))
-    .map((entry) => path.join(TESTS_DIR, entry.name))
+    .map((entry) => path.join('tests', entry.name))
     .sort();
 }
 
@@ -491,6 +496,14 @@ if (testFiles.length) {
   };
   if (run.status === 0) {
     gateTestLine = `${testFiles.length} 个文件 / ${passCount ?? '?'} 通过（${secs}s，退出码 0）`;
+  } else if (run.error) {
+    // 2026-12-13（B3）：spawn 自身失败（ENAMETOOLONG / ENOENT 等）不是超时，
+    // 不能贴"300s 超时"的误导性说明。
+    add('FATAL', 'tests/*.test.mjs',
+      `测试进程启动失败：${run.error.code || ''} ${run.error.message || run.error}`,
+      '检查测试文件路径长度、node 可执行文件与 cwd 是否有效；这不是用例失败');
+    gateTestLine = `${testFiles.length} 个文件 / 启动失败（${secs}s）`;
+    collectScene();
   } else if (run.status === null) {
     add('FATAL', 'tests/*.test.mjs',
       `测试运行未正常结束（${secs}s 被超时杀掉，exit=null${run.error ? `，${run.error.message}` : ''}）`,

@@ -1,0 +1,527 @@
+﻿/* 2026-12-10 复核说明：主路径 transition/animation 的 ms 时长已换成语义 token。
+   仍有少量 `.12s/.15s/.2s` 旧简写散落在既有组件规则里，与 --dur-fast / --dur-150 /
+   --dur-leave 等值；为保证本轮零视觉变化，不做机械替换，后续触碰对应文件时顺手清理。 */
+
+/* ⚠️⚠️⚠️ 2026-12-09 审查标注：本文件第 1~184 行的**注释**存在不可逆的编码损坏 ⚠️⚠️⚠️
+   现象：UTF-8 字节被某次保存误当 GBK 解码后又存回 UTF-8（"動效打磨" → "鍔ㄦ晥鎵撶"），
+   并且是**有损**的 —— 38 个字符被替换成 PUA 私用区码位、52 个字节丢失成 "?"，
+   因此无法用 gbk→utf-8 往返还原。
+   影响范围：**仅注释**。第 1~184 行的 CSS 规则本身（选择器 / 属性 / 值）完好无损，
+   页面行为与渲染结果不受任何影响；第 185 行之后的注释编码正常。
+   处理方式：本次审查**刻意没有重写这些注释** —— 靠规则反推出来的说明很容易与当年
+   的真实意图不符，不准确的注释比读不出的注释危害更大。如需可读注释，请人工按
+   下方规则的实际行为补写（规则本身可正常阅读），并用 UTF-8 保存。
+   ⚠️⚠️⚠️ */
+/* 2026-12-06锛氬姩鏁堟墦纾紙鍦?09-click-feedback 涔嬪悗鍔犺浇锛屽彧瑕嗙洊鈥滄墜鎰熲€濓紝涓嶆敼甯冨眬锛夈€? *
+ * 鐩爣锛氭寜涓嬫洿鑴嗐€佹澗鎵嬪甫涓€鐐瑰洖寮广€佹偓鍋滄湁杞诲井鎶崌锛岄〉闈㈠垏鎹笉瑕佷竴鎷夊埌搴曘€? * 绾︽潫锛氫綅绉讳粛鎺у埗鍦?1~2px锛涗笉寮曞叆鏃犻檺鍔ㄧ敾锛沺refers-reduced-motion 鐢?01-base 缁熶竴鍘嬫帀銆? */
+:root {
+  /* 杞诲井杩囧啿鐨勬敹灏炬洸绾匡細姣?--ease-out-quart 鏇存湁鈥滃脊涓€涓嬧€濈殑鎵嬫劅锛?     浣嗗嘲鍊煎彧鏈?~1.3锛屼笉浼氬儚 --ease-spring 閭ｆ牱鏄庢樉鏅冦€?*/
+  --ease-back-soft: cubic-bezier(.34, 1.3, .64, 1);
+  --dur-press: 70ms;
+  --dur-release: 200ms;
+}
+
+/* 鈹€鈹€ 涓绘寜閽細鎮仠杞绘姮锛屾寜涓嬫洿蹇紝鏉炬墜甯﹁交寰洖寮?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
+.btn {
+  transition:
+    transform var(--dur-release) var(--ease-back-soft),
+    border-color var(--dur-leave) var(--ease-in-out),
+    color var(--dur-leave) var(--ease-in-out),
+    background-color var(--dur-leave) var(--ease-in-out),
+    box-shadow var(--dur-leave) var(--ease-in-out),
+    opacity var(--dur-leave) var(--ease-in-out);
+}
+.btn:hover:not(:disabled):not([aria-disabled='true']) {
+  transform: translateY(-1px);
+  transition:
+    transform var(--dur-hover) var(--ease-back-soft),
+    border-color var(--dur-hover) var(--ease-in-out),
+    color var(--dur-hover) var(--ease-in-out),
+    background-color var(--dur-hover) var(--ease-in-out),
+    box-shadow var(--dur-hover) var(--ease-in-out),
+    opacity var(--dur-hover) var(--ease-in-out);
+}
+.btn:active:not(:disabled):not([aria-disabled='true']) {
+  transform: translateY(1px) scale(.955);
+  transition-duration:
+    var(--dur-press), var(--dur-press), var(--dur-press),
+    var(--dur-press), var(--dur-press), var(--dur-press);
+}
+
+/* 鈹€鈹€ 灏忚烦杞寜閽細鎶崌 + 鏇村揩鐨勬寜涓嬪幓 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
+.mini-btn {
+  transition:
+    background-color var(--dur-hover) var(--ease-in-out),
+    border-color var(--dur-hover) var(--ease-in-out),
+    color var(--dur-hover) var(--ease-in-out),
+    transform var(--dur-release) var(--ease-back-soft);
+}
+/* 2026-12-12 修：补上 hover 档的 transition。原先 :hover 只写 transform，
+   实际生效的是上面 .mini-btn 基础规则的 transform var(--dur-release)(200ms)，
+   而 .btn:hover（:34-43）和 #tabs .nav-item:hover（06-stage.css:25）都是
+   --dur-hover(100ms) —— 同一排里小按钮抬起比主按钮慢一倍。
+   （#tabs .nav-item 那条不用改：06-stage.css:25 已经给了 --dur-hover，
+   本文件 :74 只覆盖 transform，transition 仍由 06-stage 生效。） */
+.mini-btn:hover {
+  transform: translateY(-1px);
+  transition:
+    background-color var(--dur-hover) var(--ease-in-out),
+    border-color var(--dur-hover) var(--ease-in-out),
+    color var(--dur-hover) var(--ease-in-out),
+    transform var(--dur-hover) var(--ease-back-soft);
+}
+.mini-btn:active,
+.mini-btn.is-nav-press {
+  transform: translateY(1px) scale(.94);
+  transition-duration: var(--dur-press), var(--dur-press), var(--dur-press), var(--dur-press);
+}
+
+/* 鈹€鈹€ 椤舵爮椤电锛氭偓鍋滄姮涓€鐐癸紝鎸変笅鍘嬩竴鐐?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
+#tabs .nav-item {
+  transition:
+    background-color var(--dur-leave) var(--ease-in-out),
+    color var(--dur-leave) var(--ease-in-out),
+    opacity var(--dur-base) var(--ease-in-out),
+    transform var(--dur-release) var(--ease-back-soft);
+}
+#tabs .nav-item:hover { transform: translateY(-1px); }
+#tabs .nav-item:active { transform: translateY(1px) scale(.955); transition-duration: var(--dur-press), var(--dur-press), var(--dur-press), var(--dur-press); }
+
+/* 鈹€鈹€ 椤甸潰鍒囨崲锛氭瘮鍘熸潵鐨?260ms 鏇村埄钀斤紝钀界偣甯?-2px 杞诲井鍥炲脊 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
+@keyframes pageInLively {
+  0%   { transform: translateY(2px); }
+  100% { transform: none; }
+}
+.view.active {
+  /* 鏈満鏄蒋浠跺厜鏍呭寲锛氭暣椤靛彧鍋?4px 浣嶇Щ锛屼笉鍋?opacity / scale銆?     鏁撮〉 opacity 姣忓抚瑕佹贩鍚?1.4MP锛屽疄娴嬩細鎶?180Hz 鐨勫抚鐜囧帇鍒扮害 80fps锛?     translateY 鍙惉鍥惧眰锛屽嚑涔庡拰鈥滄棤鍔ㄧ敾鈥濅竴鏍蜂究瀹溿€?*/
+  animation: pageInLively var(--dur-base) var(--ease-out-quart) backwards;
+}
+/* 宸︿晶鏍忓垏瀛愰〉锛堟妧鑳藉競鍦?鈫?鎻掍欢甯傚満绛夛級涓嶆挱鏁撮〉浣嶇Щ锛氬彸渚у唴瀹规湰鏉ュ氨
+   鐬棿鎹㈡帀锛屽啀鍙?4px 婊戝叆浼氳鐪嬫垚鈥滈〉闈㈣烦涓€涓嬧€濄€?*/
+.view.no-page-anim { animation: none !important; }
+
+/* 鈹€鈹€ 宸︽爮 / 鍏ㄥ睆椤靛乏鏍忥細PCL CE MyListItem 鐨勬偓鍋滃脊鍑轰笌閫変腑钃濇潯 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+   鑳屾櫙灞傜敤 ::after锛堣繖浜涙帶浠剁殑 ::before 宸茬粡琚乏渚?3px 钃濇潯鍗犵敤锛夈€?   搴曡壊浠?80% 澶у皬寮瑰嚭鍒?100%锛?20ms 娣″叆銆?00ms 鍒颁綅锛涢€変腑椤逛繚鐣欒嚜宸辩殑
+   鐩存帴搴曡壊锛屼笉鍐嶅彔涓€灞傛偓鍋滃眰銆?*/
+.sn-item,
+.bp-nav,
+.bp-act,
+.bp-row { isolation: isolate; }
+.sn-item::after,
+.bp-nav::after,
+.bp-act::after,
+.bp-row::after {
+  content: '';
+  position: absolute; inset: 0;
+  border-radius: inherit;
+  background: var(--hover);
+  opacity: 0;
+  pointer-events: none;
+  z-index: -1;
+  /* 2026-12-09 审查修复：原先是 opacity 100ms + transform: scale(.8→1) 170ms。
+     scale 会让整行（含文字）进入重绘，软件渲染下这一行的每帧成本明显高于纯 opacity；
+     且背景层是满铺色块，缩放带来的"弹出来"手感远不如透明度过渡明显。
+     改成只做 opacity，与 09-click-feedback 的按下反馈同一档成本。 */
+  transition: opacity var(--dur-140) var(--ease-out-quart);
+}
+.sn-item:hover::after,
+.bp-nav:hover::after,
+.bp-act:hover::after,
+.bp-row:hover::after { opacity: 1; }
+.sn-item.on::after,
+.bp-nav.on::after,
+.bp-act.on::after,
+.bp-row.on::after { opacity: 0; }
+
+/* 閫変腑钃濇潯锛氫粠涓績闀垮嚭鏉ワ紝鏀跺熬杞诲井杩囧啿锛圥CL CE RectCheck 鐨勯珮搴﹀姩鐢伙級銆?*/
+@keyframes qaBarPop {
+  0%   { transform: scaleY(.15); opacity: 0; }
+  62%  { transform: scaleY(1.08); opacity: 1; }
+  100% { transform: scaleY(1); opacity: 1; }
+}
+.sn-item.on .sn-bar,
+.bp-nav.on::before,
+.bp-act.on::before,
+.bp-row.on::before {
+  transform-origin: center;
+  /* backwards锛氳捣濮嬪抚锛堢珫鏉＄缉鍒?.15锛夊厛椤朵笂锛屾挱瀹屽洖钀藉埌鍩虹鎬侊紙transform:none锛夛紝
+     涓嶄繚鐣?fill锛岄伩鍏嶉€変腑椤瑰父椹讳竴涓悎鎴愬眰銆?*/
+  /* 2026-12-12 修：缓动从 --ease-back-soft 换成 --ease-out-quart。
+     animation-timing-function 是**逐关键帧区间**生效的：62% 处已经写死了
+     scaleY(1.08) 的过冲，再叠 cubic-bezier(.34,1.3,.64,1) 会让 0→62% 再冲一次、
+     62→100% 向下过冲一次 —— 选中条"弹两下"，比设计意图更抖。
+     过冲交给关键帧，缓动只管节奏。 */
+  animation: qaBarPop var(--dur-base) var(--ease-out-quart) backwards;
+}
+
+/* 绂佺敤椤?/ 宸叉坊鍔犻」淇濇寔銆屾棤鎮仠搴曡壊銆嶏細瀹冧滑鏈潵灏变笉鏄彲鐐圭洰鏍囥€?*/
+.sn-item.is-off::after,
+.bp-row[aria-disabled='true']::after,
+.bp-add-item.is-added::after { opacity: 0 !important; }
+/* 杩欎簺琛岀敱 07-connect 鎻愪緵 position:relative锛涜繖閲屽啀澹版槑涓€娆★紝闃叉鐨偆灞傜己甯椂
+   ::after 鐩稿鏁存爮瀹氫綅銆佹妸鑳屾櫙閾烘弧鏁翠釜宸︽爮銆?*/
+.sn-item,
+.bp-nav,
+.bp-act,
+.bp-row { position: relative; }
+
+/* #chat-items / #memory-items 鐨?.chat-item 浠嶆槸 .bp-row锛屾棫鐨?:hover 浼氬厛鎶?   搴曡壊鐬棿閾烘弧锛屽帇鎺?::after 鐨勫脊鍑烘晥鏋溿€傝繖閲岃鍑鸿儗鏅紝浜ょ粰寮瑰嚭灞傦紱
+   閫変腑琛岀敱 #chat-items .chat-item.on 鐨勯珮浼樺厛绾у簳鑹叉帴绠★紝涓嶅彈褰卞搷銆?*/
+.bp-row.chat-item:hover:not(.on):not(.selected) { background: transparent; }
+
+/* 鈹€鈹€ 甯傚満 / 宸︽爮锛氭粦鍔ㄩ€変腑鏉?+ 鍥炬爣杞诲脊 + 鍗＄墖鍥炬爣寰姩 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€ */
+/* 宸︽爮浜岀骇瀵艰埅鐨勯€変腑鏉℃敼鐢?.sn-ind 鍗曠嫭璐熻矗锛氬悓涓€鍒嗗尯鍐呭垏瀛愰」鏃跺畠浠?   涓婁竴椤规粦鍒颁笅涓€椤癸紝涓嶅啀渚濊禆鏁存爮閲嶅缓銆?*/
+.side-nav { position: relative; }
+.sn-ind {
+  position: absolute; left: 0; top: 0;
+  width: 3px; height: 24px;
+  border-radius: 0 6px 6px 0;
+  background: var(--pcl-sel, var(--accent));
+  opacity: 0;
+  pointer-events: none;
+  z-index: 2;
+  /* 2026-12-09 审查修复：原先还给 height 挂了 .18s 过渡。.sn-ind 是 absolute，
+     它的高度变化只触发自身重排，不波及父级；且左栏条目（.sn-item）结构一致、
+     实际等高，moveSideNavInd 算出的 h 恒为 24 —— 一条**从不触发**的布局过渡，
+     留着只会让"位移走 transform"这条优化看起来没做全。
+     高度仍由 JS 写入（应对将来出现不等高条目），只是变化时瞬切不动画。 */
+  transition:
+    transform .18s var(--ease-back-soft),
+    opacity var(--dur-base) var(--ease-in-out);
+}
+.sn-ind.no-anim { transition: opacity var(--dur-base) var(--ease-in-out); }
+/* 2026-12-12 修：必须同时关掉 qaBarPop。动画声明在层叠中**高于**普通声明，
+   只写 opacity:0 时，.sn-item.on 刚挂上的那 180ms 里 opacity 仍被 keyframes
+   顶成 1（qaBarPop 是 0→1），动画一结束（backwards 不保留终态）才掉回 0 ——
+   每次点左栏子项，新项自己的 3px 蓝条先冒出来 180ms 再瞬间消失，
+   和滑过来的 .sn-ind 叠成两条蓝条。has-ind 常驻（14-chrome.js:515 首次渲染即挂），
+   所以这条 bar 的入场动画实际永远不该播。 */
+.side-nav.has-ind .sn-item.on .sn-bar { opacity: 0; animation: none; }
+
+/* 閫変腑椤圭殑鍥炬爣杞昏交寮逛竴涓嬶紙瀛愰」鍒囨崲鏃朵篃浼氭挱锛夈€?*/
+@keyframes snIconPop {
+  0%   { transform: scale(1); }
+  55%  { transform: scale(1.16); }
+  100% { transform: scale(1); }
+}
+/* 2026-12-12 修：缓动从 --ease-back-soft 换成 --ease-in-out（同 qaBarPop 的理由）。
+   55% 处已经写死 scale(1.16) 的鼓包，再叠过冲缓动会鼓两次。 */
+.sn-item.on .sn-logo {
+  transform-origin: center;
+  animation: snIconPop var(--dur-leave) var(--ease-in-out);
+}
+
+/* 甯傚満鍗＄墖宸︿晶瀛楁瘝鍧楋細鎮仠鏃惰交寰斁澶?+ 姝竴鐐癸紝缁欓暱鍒楄〃涓€鐐规墜鎰熴€?*/
+.mk-card .mk-tile {
+  transition:
+    transform 160ms var(--ease-back-soft),
+    background-color var(--dur-base) var(--ease-in-out),
+    color var(--dur-base) var(--ease-in-out);
+}
+.mk-card:hover .mk-tile { transform: scale(1.06) rotate(-2deg); }
+.mk-card.mk-installed:hover .mk-tile { transform: none; }
+
+/* 宸︿晶鏍忓垏瀛愰〉锛氬彸渚ч灞忓崱鐗囪交寰敊宄版贰鍏ワ紙鍙墠 8 寮狅紝閬垮厤闀垮垪琛ㄦ帀甯э級銆?*/
+/* 2026-12-07：插件 / 已安装模块的 .mcard 曾只让前 8 张从 opacity:0 淡入，后几张
+   直接出现，会看成“展开到一半”；12-08 改成所有 .mcard 都淡入、由 switchTab
+   按 DOM 顺序写延迟（见下），市场 .mk-card 仍只动前 8 张。 */
+@keyframes qaSubCardIn {
+  from { opacity: 0; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 模块卡片（技能 / 插件 / 人设）用更柔和的起始：不再从全透明开始，避免
+   切到「扩展」页签时先空一帧再出现；35% 起步仍能看出 14ms 的错峰亮度波。 */
+@keyframes qaModuleCardIn {
+  from { opacity: .35; transform: translateY(4px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 2026-12-08：技能 / 插件 / 人设页的 .mcard 恢复错峰淡入 —— 之前为了修「前 8 张透明、
+   后面直接出现」改成了 3px 轻托起，结果几乎看不到动画。现在所有卡片都走
+   qaModuleCardIn，延迟由 switchTab 按 DOM 顺序写进 animationDelay（14ms/张，
+   封顶 126ms），既有依次展开的感觉，也不会出现半截实半截虚。 */
+.view.qa-sub-enter .mk-card:nth-child(-n+8) {
+  animation: qaSubCardIn var(--dur-170) var(--ease-out-quart) backwards;
+}
+/* 2026-12-12 修：第 9 张起也要淡入。原先它们在 t=0 就全亮，而 .mk-list 是单列
+   flex（06-stage.css:2670）—— 配合 16-market.js 的分批渲染（首屏同步插 40 张），
+   用户看到的是"前 8 行淡入、后 32 行硬出现"，像上半截重刷了一遍。
+   用 qaModuleCardIn（.35 起步）而不是 qaSubCardIn（0 起步）：后者会让 40 张卡
+   同时从全透明开始，切页瞬间反而空一帧。 */
+.view.qa-sub-enter .mk-card:nth-child(n+9) {
+  animation: qaModuleCardIn var(--dur-170) var(--ease-out-quart) backwards;
+}
+.view.qa-cards-enter .mcard {
+  animation: qaModuleCardIn var(--dur-170) var(--ease-out-quart) backwards;
+}
+/* 显式写 8 档延迟：animation 简写会把 delay 重置为 0，后面的低特异性
+   animation-delay 会被简写覆盖；这里每条都用同样的高特异性并放在后面。 */
+.view.qa-sub-enter .mk-card:nth-child(1) { animation-delay: 0ms; }
+.view.qa-sub-enter .mk-card:nth-child(2) { animation-delay: 18ms; }
+.view.qa-sub-enter .mk-card:nth-child(3) { animation-delay: 36ms; }
+.view.qa-sub-enter .mk-card:nth-child(4) { animation-delay: 54ms; }
+.view.qa-sub-enter .mk-card:nth-child(5) { animation-delay: 72ms; }
+.view.qa-sub-enter .mk-card:nth-child(6) { animation-delay: 90ms; }
+.view.qa-sub-enter .mk-card:nth-child(7) { animation-delay: 108ms; }
+.view.qa-sub-enter .mk-card:nth-child(8) { animation-delay: 126ms; }
+/* 2026-12-12 补（复核 qoder 修复时发现）：第 9 张起 qoder 让它们也淡入了，
+   但没给 delay —— 配合 16-market.js 首屏同步插 40 张，后 32 张会在 t=0 同时亮，
+   观感像"上半截刷完、下半截整片弹出"。这里按每 8 张一档补 4 档错峰，封顶 180ms；
+   特异性必须与 animation 简写那条一致（.view.qa-sub-enter .mk-card:nth-child）,
+   否则会被简写重置的 delay:0 盖掉。 */
+.view.qa-sub-enter .mk-card:nth-child(n+9):nth-child(-n+16)  { animation-delay: 140ms; }
+.view.qa-sub-enter .mk-card:nth-child(n+17):nth-child(-n+24) { animation-delay: 154ms; }
+.view.qa-sub-enter .mk-card:nth-child(n+25):nth-child(-n+32) { animation-delay: 168ms; }
+.view.qa-sub-enter .mk-card:nth-child(n+33)                  { animation-delay: 180ms; }
+
+
+/* 左侧栏切子页：连接 / 自检 / 桌宠 / 存档 / 记忆等内容页的顶部区块
+   也做一次很轻的入场；只动块级区块，不整页位移，避免“跳一下”。 */
+@keyframes qaSubBlockIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 2026-12-08：工具组（连接 / 自检 / 桌宠）的内容体每次切页都会重建，
+   从全透明淡入会看成闪一下；这里用 45% 起始的柔和淡入，内容始终可见，
+   只做亮度 + 3px 的短过渡。 */
+@keyframes qaSubBlockSoft {
+  from { opacity: .45; transform: translateY(3px); }
+  to   { opacity: 1; transform: none; }
+}
+#view-harness.qa-sub-enter .usage-head,
+#view-harness.qa-sub-enter .doctor-subs,
+#view-harness.qa-sub-enter .doctor-sub-body,
+#view-harness.qa-sub-enter .usage-wrap > .hint,
+#view-connection.qa-sub-enter .auto-page > .cx-head,
+#view-connection.qa-sub-enter .auto-page > .cx-card,
+#view-connection.qa-sub-enter .auto-page > .cx-adv,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .sl-head,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .dp-status,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .dp-alert,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .dp-nav,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .dp-card,
+#view-desktop-pet.qa-sub-enter .dp-wrap > .dp-savebar {
+  animation: qaSubBlockSoft var(--dur-150) var(--ease-out-quart) both;
+}
+/* 2026-12-09 审查修复：这一组原先还列了 .usage-wrap > .usage-head / .doctor-subs /
+   .doctor-sub-body / .auto-page > .cx-* / .dp-wrap > .* —— 它们已被上面那段带 id 的
+   同名规则以更高特异性（1 个 id > 3 个 class）整体压住，是**永远不会生效的死选择器**，
+   留着只会让维护者误判"这些块走的是 qaSubBlockIn（从全透明起）"。
+   更要紧的是原最后一条 `#view-harness.qa-sub-enter .usage-wrap > .hint`：它与上面
+   那段的同名选择器**一字不差**，靠源顺序把 qaSubBlockSoft 覆盖成了 qaSubBlockIn ——
+   即上面注释里"从全透明淡入会看成闪一下，改用 45% 起始"这个修复对 .hint 实际没生效。
+   已删除。现在这里只剩上面那段没有覆盖到、真正需要 qaSubBlockIn 的块。
+   2026-12-12 再删 4 条死选择器：
+     · `.usage-wrap > .usage-hero / .usage-main / .usage-attrib` —— 用量页是**顶层
+       页签**，00-core.js:1977 只在 `!animatePage`（左栏子导航切换）时挂 qa-sub-enter，
+       用量页永远拿不到这个 class，三条永不匹配。
+     · `.stage > *` —— .stage（index.html:200）是所有 .view（:291 起）的**祖先**，
+       `.view.qa-sub-enter .stage` 要求 .stage 是 .view 的后代，结构上不可能。
+   剩下的 .detail-pane / .settings-pane / .stage-empty 三条都是活的
+   （#view-sessions > .stage-empty 在 index.html:292，#view-settings > .settings-pane 在 :425）。 */
+.view.qa-sub-enter .detail-pane > *,
+.view.qa-sub-enter .settings-pane > .set-card,
+.view.qa-sub-enter .stage-empty > * {
+  animation: qaSubBlockIn var(--dur-150) var(--ease-out-quart) both;
+}
+
+/* 2026-12-08：连接页的折叠详情（协议端日志 / 端点 / 应用日志 / 诊断）展开时
+   只有箭头旋转、内容瞬间出现；补一次 150ms 的轻入场。 */
+.cx-fold[open] > .cx-fold-body {
+  animation: qaSubBlockIn var(--dur-150) var(--ease-out-quart);
+}
+
+/* 自检页切子页签：内容体走一次轻入场（页签本身已有下划线过渡）。 */
+.doctor-sub-body.qa-doctor-switch,
+.hint.qa-doctor-switch {
+  animation: qaSubBlockIn var(--dur-150) var(--ease-out-quart);
+}
+
+/* 用量页切「按天 / 按会话 / 按模型 / 按插件」：**不再给整块面板加淡入**。
+   2026-12-07 用户反馈「右侧会闪烁」：整块 opacity 0→1 的 150ms 淡入在
+   按插件这种大列表上看起来就是闪一下。维度切换只保留左栏选中条滑动 +
+   图表 / 条形自身的数据动画，内容块保持完全不透明。 */
+
+/* 设置页切分区：只让 .set-card 卡片淡入上移，标题和表单外框不动，
+   不再整块 4px 位移（那会看成右侧跳一下）。 */
+@keyframes qaSecCardIn {
+  from { opacity: 0; transform: translateY(3px); }
+  to   { opacity: 1; transform: none; }
+}
+.set-card.qa-sec-card-in {
+  animation: qaSecCardIn var(--dur-140) var(--ease-out-quart) both;
+}
+
+
+/* 顶栏一级页签：白色胶囊在页签之间滑动（由 14-chrome 的 syncTopIndicator 定位）。 */
+#tabs .top-tab-ind {
+  position: absolute; left: 0; top: 0;
+  width: 0; height: 32px;
+  border-radius: var(--radius-card);
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, .18);
+  pointer-events: none;
+  opacity: 0;
+  z-index: 0;
+  /* 2026-12-09 审查修复：去掉 top / height 的过渡。顶栏一级页签同一行 flex、等高同位，
+     syncTopIndicator 量出的 top / height 恒为 0 / 32 —— 这两条是从不触发的布局过渡。
+     宽度确实会变（各页签文字长度不同），且要保住 10px 圆角不能改 scaleX，故保留
+     width 过渡；它是 absolute 元素，只触发自身重排，不波及 #tabs 与顶栏其余部分。 */
+  transition:
+    transform .2s var(--ease-back-soft),
+    width .2s var(--ease-back-soft),
+    opacity .16s var(--ease-in-out);
+}
+#tabs .top-tab-ind.no-anim { transition: none; }
+#tabs.has-top-ind .nav-item { position: relative; z-index: 1; }
+#tabs.has-top-ind .nav-item.active { background: transparent; box-shadow: none; }
+#tabs.has-top-ind .nav-item.active:hover { background: transparent; }
+/* 2026-12-12 修：切换一级页签时选中项文字会"丢失"一下 ——
+   激活文字色（蓝 var(--sel-text-on-white)）只走 --dur-instant(50ms) 就从白变蓝，
+   而白胶囊滑到位要 200ms。中间那 150ms 是"蓝字 + 还没到位的蓝底"，等于看不见。
+   这里让文字色在胶囊滑入期间保持白色（蓝底上清晰），滑到位后再切成蓝色（白底上清晰）：
+   animation 的 0→55% 保持白、55→100% 过渡到蓝，与胶囊 200ms 的滑动同步。
+   用 forwards 保持终态；fade 那 90ms 起跳晚于胶囊大半程，不会掉进蓝底蓝字。 */
+@keyframes topTabTextIn {
+  0%, 55% { color: #fff; }
+  100%    { color: var(--sel-text-on-white); }
+}
+#tabs.has-top-ind .nav-item.active {
+  animation: topTabTextIn .2s var(--ease-in-out) forwards;
+}
+
+/* 搜索框「×」按钮从无到有时淡入（输入第一个字那一瞬间不再直接闪现）。 */
+@keyframes qaTinyFadeIn {
+  from { opacity: 0; }
+  to   { opacity: 1; }
+}
+.list-search-clear:not([hidden]),
+.mk-q-clear:not([hidden]) {
+  animation: qaTinyFadeIn var(--dur-fast) var(--ease-out-quart);
+}
+/* 胶囊替代了选中项自身的白底，但键盘焦点仍需要原来的白色外环 + 暗色内环；
+   这里把被 background 规则一并清掉的 box-shadow 还给 :focus-visible。 */
+#tabs.has-top-ind .nav-item.active:focus-visible {
+  box-shadow: 0 0 0 4px rgba(0, 0, 0, .35);
+}
+
+/* 会话首页右侧两条提示（顶部提示条 / 底部指路）随页面进入轻微淡入；
+   只做透明度，不做位移，避免和 .view.active 的 2px 叠成“跳一下”。 */
+.view#view-sessions.active .bs-hint,
+.view#view-sessions.active .stage-note {
+  animation: qaTinyFadeIn var(--dur-base) var(--ease-out-quart) both;
+}
+
+/* 小型浮层（右键菜单 / 设置搜索下拉 / 更新报告旧版本展开）：
+   统一 120~150ms 的“从上方 3px 落位 + 淡入”，只动小块，不碰页面骨架。 */
+@keyframes qaMenuIn {
+  from { opacity: 0; transform: translateY(-3px); }
+  to   { opacity: 1; transform: none; }
+}
+/* 2026-12-12：删掉两条 transform-origin —— qaMenuIn 只有 translateY，没有
+   scale / rotate，transform-origin 不参与计算，是纯死代码（留着会让人误以为
+   菜单有缩放、以后改 keyframes 时以为原点已经设好了）。 */
+.qa-msg-menu {
+  animation: qaMenuIn var(--dur-fast) var(--ease-out-quart);
+}
+.set-search-panel:not([hidden]) {
+  animation: qaMenuIn var(--dur-fast) var(--ease-out-quart);
+}
+.sr-ver--old .sr-body:not([hidden]) {
+  animation: qaTinyFadeIn var(--dur-150) var(--ease-out-quart);
+}
+
+/* 会话首页「开始对话」启动中：底部一条 2px 的高光扫过，明确告诉用户
+   启动链还在跑（最多可等 5 分钟，不能只靠变暗）。 */
+@keyframes qaLaunchRun {
+  from { transform: translateX(-100%); }
+  to   { transform: translateX(100%); }
+}
+.launch { position: relative; overflow: hidden; }
+.launch.is-starting::after {
+  content: '';
+  position: absolute; left: 0; right: 0; bottom: 0; height: 2px;
+  background: linear-gradient(90deg, transparent, var(--btn-hl), transparent);
+  animation: qaLaunchRun 1.2s linear infinite;
+  pointer-events: none;
+}
+
+/* 市场安装 / 待确认按钮：状态切换时轻轻弹一下，给“装好了 / 需要确认”一个触感。 */
+@keyframes qaBtnStatePop {
+  0%   { transform: scale(.96); }
+  55%  { transform: scale(1.045); }
+  100% { transform: scale(1); }
+}
+.mk-btn-done,
+.mk-btn-draft {
+  /* 2026-12-12 修：缓动换成 --ease-in-out（同 qaBarPop / snIconPop 的理由）——
+     55% 处已写死 scale(1.045) 的鼓包，再叠过冲缓动会鼓两次。 */
+  animation: qaBtnStatePop var(--dur-220) var(--ease-in-out);
+}
+
+/* 其他页面的忙碌按钮：连接「检测中…」、自检「扫描中…」等，只让按钮本身轻呼吸。
+   不把 disabled 全局加动画，避免永久禁用的按钮一直闪。
+   2026-12-12 修：峰值从 1 降到 .78。动画声明在层叠中**高于**普通声明，原先
+   0%/100% 的 opacity:1 会把 .btn:disabled 的 .45/.5（03-workspace.css:838 /
+   05-dialogs.css:1494）整个顶掉 —— 禁用中的按钮一半时间完全不透明，看起来像
+   可点，只有光标是 not-allowed。.btn.is-loading:disabled{opacity:1} 是**显式**
+   设计（配 .btn-label{opacity:.55} 压暗文案），.is-busy 没有独立的文案压暗层，
+   所以峰值必须留在"看得出是禁用"的范围内。两个调用点（03-connection.js:859、
+   13-doctor.js:959）都是 disabled + is-busy 同出，.5 起步正好接上禁用态。 */
+@keyframes qaBusyPulse {
+  0%, 100% { opacity: .5; }
+  50%      { opacity: .78; }
+}
+.btn.is-busy { animation: qaBusyPulse .9s var(--ease-in-out) infinite; }
+
+/* 全屏页左栏 会话 / 存档 / 记忆：选中项图标轻弹一下（与主舞台 .sn-item 同一手感）。 */
+.bp-nav.on .bp-nav-ico {
+  transform-origin: center;
+  animation: snIconPop var(--dur-leave) var(--ease-in-out);
+}
+
+/* 自检页内分段页签：选中下划线颜色也走过渡，不再瞬间变色。
+   2026-12-12 修：补回 transform。09-click-feedback.css:54-66 给 .doctor-sub 写了
+   `transition-property: transform, opacity, color, ...`（09 文件 52-53 行注释正是
+   为防这个而写），但本条后加载、同特异性、且用的是 transition **简写** ——
+   简写会把 transition-property 整条重置成 color/background/border-bottom-color，
+   transform 掉了 → .doctor-sub:active 的 scale(.94)（09:48）变成硬切。
+   按下用 --dur-press(70ms) 对齐 .btn / .mini-btn / .nav-item 的按压档。 */
+.doctor-sub { transition: color .15s var(--ease-in-out), background .15s var(--ease-in-out), border-bottom-color .15s var(--ease-in-out), transform var(--dur-press) var(--ease-out-quart); }
+
+/* ══════════════════════════════════════════════════════════════════════════
+   2026-12-07：所有居中列吸到整像素（与用量页 .usage-wrap 同一套算法）
+   存档 / 记忆（.detail-pane，990）、设置 / 壁纸（.settings-pane，990）、
+   连接（.auto-page.cx-page，940）、桌宠（.dp-wrap，940）、
+   技能 / 插件 / 人设市场（.market-page > *，940）在奇数宽度下会停在 x.5。
+   文字、1px 边框和圆角都按半像素排版，和左边栏、其他页对不齐（用户反馈
+   「整体界面有像素偏移」）。round() 把左外边距吸到整数，右外边距 auto 吃掉
+   余数；视觉仍居中，误差 <1px。
+   ⚠️ 2026-12-08：这条固定 margin 只适用于「.detail-pane 是视图唯一子项」的
+   存档 / 记忆页。在「会话选择」全屏页里它是和左侧聊天列表并排的 flex item，
+   按整页宽度算出的左边距会把它推到右边（实测左 340 / 右 41，用户反馈
+   「不像其他界面在正中」），下面用 .bp-mode-chat .detail-pane 单独退回 auto 居中。
+   ══════════════════════════════════════════════════════════════════════════ */
+.detail-pane,
+.settings-pane { --qa-center-w: 990px; }
+.auto-page.cx-page,
+.dp-wrap,
+.market-page > * { --qa-center-w: 940px; }
+.detail-pane,
+.settings-pane,
+.auto-page.cx-page,
+.dp-wrap,
+.market-page > * {
+  margin-left: max(0px, round(nearest, calc((100% - var(--qa-center-w)) / 2), 1px));
+  margin-right: auto;
+}
+/* 会话选择全屏页：.detail-pane 和左侧聊天列表并排，固定左边距会按整页宽度把它推右；
+   退回 flex auto 居中，在列表右侧剩余空间里左右对称（存档 / 记忆页仍用上面的吸整像素）。 */
+.bp-mode-chat .detail-pane {
+  margin-left: auto;
+  margin-right: auto;
+}
+/* 自检页的 .usage-wrap 被 #view-harness 的高特异性 `margin: 0 auto` 覆盖，单独补一条。 */
+#view-harness .usage-wrap {
+  margin-left: max(0px, round(nearest, calc((100% - 940px) / 2), 1px));
+  margin-right: auto;
+}

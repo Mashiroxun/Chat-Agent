@@ -139,7 +139,14 @@ export async function dispatchMediaLinks({ urls, providers, ctx = {}, log = () =
     for (const p of provs) {
       let r = null;
       try {
-        r = await p.fn({ url, ...ctx });
+        // 第三方 provider 只拿到认领链接所需的最小上下文：不能拿原始 onebot 跨群
+        // 发送/读取消息，也不能拿原始 sender 绕过 SendQueue。内置、trusted、forge 安装
+        // （fullHostAccess）保持旧行为；manifest 自报 qq_raw 不再提权。
+        // media-download 本身仍走核心 sender。
+        const providerCtx = p.fullHostAccess === true
+          ? { url, ...ctx }
+          : { url, kind: ctx.kind, chatId: ctx.chatId, text: ctx.text };
+        r = await p.fn(providerCtx);
       } catch (error) {
         // provider 内部一般已 try/catch，这里再兜一层：一个提供者炸了不能连累别的
         log(`[media] ${p.skillId} 处理链接失败：${error?.message ?? error}`);

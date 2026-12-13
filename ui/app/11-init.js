@@ -85,15 +85,21 @@ startSelectEnhancer();
   runUpdateCheck();                                 // 启动时静默查一次（失败不打扰）
   setInterval(() => runUpdateCheck(), 3600_000);    // 之后每小时查一次
 
+  // 2026-12-12（首启）：原来这里连着拉了**两次** /api/config —— 一次给主题/外观（cfg0）、
+  // 一次给 state.config（cfg）。同一个接口、同一个响应，两次串行 await 全落在
+  // "loading 遮罩已经撤掉、界面内容还没到"的那段窗口里。合并成一次。
+  // （不是重试策略：两个 try 各自的 catch 都只是"用本地的"，没有互补语义。）
+  let bootCfg = null;
+  try { bootCfg = await api('/api/config'); } catch { /* 接口不可用就用本地的 */ }
+
   // 主题：以后端配置为准（跨设备同步），仅当后端确实存过才覆盖本地
   try {
-    const cfg0 = await api('/api/config');
-    const t = cfg0?.ui?.theme;
+    const t = bootCfg?.ui?.theme;
     if (THEME_VALUES.includes(t)) applyTheme(t);
-    else if (cfg0 && !('ui' in cfg0)) { /* 后端还没这个字段，保持本地值 */ }
+    else if (bootCfg && !('ui' in bootCfg)) { /* 后端还没这个字段，保持本地值 */ }
     // 外观个性化（R40）：强调色/底色/不透明度/背景图/整窗不透明度。
     // ⚠️ 必须在首屏就应用一次 —— 否则"设了半透明"重启后要等用户点进设置页才生效。
-    applyUiCustom(cfg0?.ui || {});
+    applyUiCustom(bootCfg?.ui || {});
   } catch { /* 接口不可用就用本地的 */ }
 
   // 启动落点：**固定进「会话」页**（state.tab 默认 'sessions'）。
@@ -111,8 +117,7 @@ startSelectEnhancer();
   //    "还没配好"的提示改由右下角横幅（renderBanner）+ 顶栏 4 个就绪圆点承担，
   //    它们本来就在实时反映状态，且点击可直达对应页，不需要强制跳转了。
   try {
-    const cfg = await api('/api/config');
-    state.config = state.config || cfg;
+    state.config = state.config || bootCfg;
     // 2026-11-24 修（第五轮 P3）：列表轮询在 02-sse 模块加载时即启动，此刻 /api/config
     //   还没拉到，refreshIntervalMs() 恒落兑底 15000 —— 配置里的「界面刷新间隔」重启后
     //   不生效，直到本次会话再保存一次设置。配置就绪后重启一次轮询以让间隔生效

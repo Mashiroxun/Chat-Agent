@@ -19,7 +19,7 @@ test('package.json 与 version.json 版本一致，且 notes 覆盖本版用户�
   assert.equal(ver.version, pkg.version, '两处版本必须同时改');
   const notes = String(ver.notes || '');
   assert.ok(notes.length >= 200, 'notes 太短，更新弹窗等于没写');
-  for (const marker of ['存档', '图片缓存', '记忆', '插件', '搜索', '发布中']) {
+  for (const marker of ['拍一拍', '弹窗', '桌宠', '用量', '更新', '成员印象']) {
     assert.ok(notes.includes(marker), `notes 缺少本版关键变化：${marker}`);
   }
   // notes 是纯文本，直接进更新弹窗 —— 不能夹 HTML 标签

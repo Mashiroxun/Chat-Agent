@@ -21,6 +21,7 @@ import { isSkillEnabledInConfig, getSkillConfig } from './config.js';
 // 以前只写 console.error，UI 完全看不到 —— "启用后到底跑没跑正常"是市场
 // 下载插件的黑盒盲区之一，把它并进 status() 让模块卡片直接显示"已熔断"。
 import { breakerStateOf, resetBreakerFor } from '../tool-guard.js';
+import { sanitizeHookContext } from '../plugin-context.js';
 import { finiteOr } from '../util.js';
 
 /** hook 默认超时：单个 Skill 卡死不能拖垮整轮对话。 */
@@ -494,6 +495,17 @@ export class SkillManager {
     // BUG-1 同口径：占位 provider 不算"能力存在"，否则 UI 显示依赖已满足。
     const missing = (m.requires || []).filter((cap) =>
       !this.capabilities.providersOf(cap).some((p) => p.provider !== null && p.provider !== undefined));
+    // 面板与主控制台同源，未启用/加载失败的插件不再暴露入口；第三方面板把安全
+    // 提示放进 description（设置弹窗会显示），不改 UI 代码。
+    const panelEntries = (enabled && !skill.loadError && Array.isArray(m.panels))
+      ? m.panels.map((p) => ({
+          ...p,
+          description: [
+            p.description,
+            skill.builtin ? '' : '⚠️ 此页面与主控制台同源，只打开你信任的插件页面，不要在其中输入账号密码或令牌。'
+          ].filter(Boolean).join(' ')
+        }))
+      : [];
     return {
       id: m.id,
       name: m.name,
@@ -510,11 +522,12 @@ export class SkillManager {
       // 混用会在改名/挪目录时静默判错（审计脚本原来就是这么脆的）。
       kind: skill.kind || null,
       dir: skill.relDir || '',
-      // 有"东西可配"的判断必须把界面入口也算上：只有 panels、没有配置项的插件
-      // 一样需要那颗 ⚙ 才能进设置弹窗 —— 否则它的界面就**没有任何入口**了。
+      // 有"东西可配"的判断必须把**当前可打开**的界面入口也算上：只有 panels、
+      // 没有配置项的插件一样需要那颗 ⚙ 才能进设置弹窗。禁用后 panelEntries 为空，
+      // 但配置项/开关仍能通过卡片打开设置。
       hasSettings: Object.keys(m.settings || {}).length > 0
         || Object.keys(m.configSchema || {}).length > 0
-        || (Array.isArray(m.panels) && m.panels.length > 0),
+        || panelEntries.length > 0,
       loaded: !skill.loadError,
       // loadError：本次加载失败的具体原因（清单/入口/setup 抛错）。
       // UI 据此渲染"加载失败"徽章与红色原因行 —— 失败条目现在也会注册进表，
@@ -541,7 +554,7 @@ export class SkillManager {
       configSchema: (m.configSchema && typeof m.configSchema === 'object') ? m.configSchema : {},
       // 界面入口（configSchema 里 type:'action' 的条目，已在 normalizeManifest 里
       // 校验并拼好 url）。UI 只遍历这个数组渲染按钮，不再自己拼 URL。
-      panels: Array.isArray(m.panels) ? m.panels : [],
+      panels: panelEntries,
       requires: [...(m.requires || [])],
       missingRequires: missing,
       toolIds: [...(skill.toolIds || [])],
@@ -625,7 +638,13 @@ export class SkillManager {
     return this.capabilities.providersOf(capability)
       .filter((p) => p.provider !== null && p.provider !== undefined)   // 排除"仅声明未实现"的占位
       .filter((p) => this.isActive(p.ownerId, context).active)
-      .map((p) => ({ skillId: p.ownerId, fn: p.provider }));
+      .map((p) => ({
+        skillId: p.ownerId,
+        fn: p.provider,
+        // 供调度层按 owner 裁剪 provider 参数（如 media.download 的 onebot/sender）。
+        // 老调用方只取 fn/skillId，新增字段不影响它们。
+        fullHostAccess: this.registry.get(p.ownerId)?.fullHostAccess === true
+      }));
   }
 
   /** 明确列出能力的不可用原因（UI/排障用）。 */
@@ -692,7 +711,12 @@ export class SkillManager {
       // 每个钩子前单独取快照：只撤销**本钩子**的违规改写，保留此前钩子的合法注入。
       const before = guardActive ? stablePrefixSnapshot(context.messages) : null;
       try {
-        const out = await this.#withTimeout(fn(context, { skillId: id }), id);
+        // 2026-12-06：第三方 hook 只拿当前会话的最小上下文。内置 / harness core /
+        // trustedPlugins / forge 安装的插件 fullHostAccess=true，行为不变。
+        // manifest 自报 qq_raw 不再提权。
+        // before-llm-messages 的 messages 数组引用被保留，稳定区护栏照旧生效。
+        const hookContext = skill.fullHostAccess === true ? context : sanitizeHookContext(context);
+        const out = await this.#withTimeout(fn(hookContext, { skillId: id }), id);
         if (before) {
           const v = stablePrefixViolation(before, context.messages);
           if (v) {

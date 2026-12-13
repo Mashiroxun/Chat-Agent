@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { resolveModuleDir } from '../electron/module-dir.js';
+import { resolveModuleDir, resolveExistingModuleDir } from '../electron/module-dir.js';
 
 const APP = path.resolve(import.meta.dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(APP, rel), 'utf8');
@@ -53,6 +53,35 @@ test('模块目录：路径越界 / 盘符 / 绝对路径 / 根目录错配一�
   assert.equal(resolveModuleDir({ base, kind: 'skill', relDir: 'skills/a/../../plugins/b' }).ok, false);
 });
 
+test('模块目录：真实解析必须 stat 为目录，文件/缺失/符号链接越界一律拒绝', () => {
+  const tmp = fs.mkdtempSync(path.join(APP, '.tmp-module-dir-'));
+  try {
+    const skills = path.join(tmp, 'skills');
+    const mod = path.join(skills, 'ok-mod');
+    fs.mkdirSync(mod, { recursive: true });
+    fs.writeFileSync(path.join(mod, 'index.js'), '// ok');
+    const dir = resolveExistingModuleDir({ base: tmp, kind: 'skill', relDir: 'skills/ok-mod' });
+    assert.equal(dir.ok, true);
+    assert.equal(dir.dir, fs.realpathSync(mod));
+
+    // 文件（哪怕在 skills/ 下）不能被 shell.openPath 当文件夹打开
+    const file = resolveExistingModuleDir({ base: tmp, kind: 'skill', relDir: 'skills/ok-mod/index.js' });
+    assert.equal(file.ok, false);
+    assert.match(file.reason, /不是文件夹/);
+
+    // 根目录本身可作为「打开整个 skills/」
+    const root = resolveExistingModuleDir({ base: tmp, kind: 'skill' });
+    assert.equal(root.ok, true);
+    assert.equal(root.dir, fs.realpathSync(skills));
+
+    // 不存在 / 越界纯路径仍拒绝
+    assert.equal(resolveExistingModuleDir({ base: tmp, kind: 'skill', relDir: 'skills/nope' }).ok, false);
+    assert.equal(resolveExistingModuleDir({ base: tmp, kind: 'skill', relDir: 'skills/../plugins/x' }).ok, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('文件夹钮：卡片渲染 / 事件绑定 / 预加载桥 / 主进程校验四处齐全', () => {
   const ui = read('ui/app/06-settings-render.js');
   assert.match(ui, /const FOLDER_SVG = '<svg[^']*'/, '缺少文件夹图标');
@@ -67,8 +96,9 @@ test('文件夹钮：卡片渲染 / 事件绑定 / 预加载桥 / 主进程校�
     '预加载桥应把 relDir 传给主进程');
 
   const main = read('electron/main.js');
-  assert.ok(main.includes('resolveModuleDir({ base, kind, relDir })'), '主进程必须走统一校验');
-  assert.ok(main.includes("from './module-dir.js'"), '主进程缺少 module-dir 导入');
+  assert.ok(main.includes('resolveExistingModuleDir({ base, kind, relDir })'), '主进程必须走统一校验（含 realpath/目录检查）');
+  assert.ok(main.includes('resolveExistingModuleDir'), '主进程缺少安全解析导入');
+  assert.match(main, /resolveExistingModuleDir\b/);
 
   const css = read('ui/04-usage.css');
   assert.match(css, /\.mcard-folder \{\s*flex-shrink: 0;/, '文件夹钮缺少与齿轮一致的外观');

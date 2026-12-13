@@ -1,4 +1,5 @@
 // 复现探针 2：墓碑复活时 hits 是否继承原块的累计命中数
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -25,7 +26,9 @@ fs.writeFileSync(file, JSON.stringify({
 }));
 
 // 第一阶段：forgetAfterDays=0（不淘汰），把库建起来
-const settings = () => ({ decayHalfLifeDays: 45, rollupAfterDays: 7, forgetAfterDays: 0, gistEnabled: true });
+// 2026-12-13（E2）：关掉自发恢复，让 150 天/45 天稳定性的有效权重确定低于
+// 默认淘汰线 0.25（否则 0.294 会被"痕迹复苏"托住，淘汰列表恒空，探针失去意义）。
+const settings = () => ({ decayHalfLifeDays: 45, rollupAfterDays: 7, forgetAfterDays: 0, gistEnabled: true, reminiscenceAmp: 0 });
 const store = new LayeredStore(root, settings);
 const gist = new GistStore(root, settings);
 const con = new Consolidator({ store, messagesDir, settings, gist });
@@ -46,10 +49,13 @@ console.log('淘汰前: hits =', before.hits, ' score =', before.score.toFixed(2
 const gone = store.forgetSweep(chatKey, { forgetAfterDays: 120, onEvict: (id, meta, block) => gist.remember(chatKey, block, meta) });
 console.log('淘汰:', gone, ' 墓碑数:', gist.stats().gists);
 const stored = gist.list(chatKey)[0];
+// 2026-12-13（E2）：先断言墓碑存在，避免 stored 为空时读 stored.hits 抛 TypeError，
+// 把"淘汰条件没造出来"伪装成另一个错误。
+assert.ok(stored, '淘汰扫描没有留下墓碑：先检查合成块的年龄/有效权重是否确实低于淘汰线');
 console.log('墓碑里存的 hits =', stored.hits, ' score =', Number(stored.score).toFixed(2), ' S =', stored.S);
 
 // 检索命中墓碑 → 复活
-const recall = new Recall({ store, settings: () => ({ decayHalfLifeDays: 45, gistEnabled: true }), gistSearch: (q, o) => gist.search(q, o), revive: (k, g) => { console.log('>>> revive 收到的 g.hits =', g.hits, ' score =', g.score, ' S =', g.S); return con.reviveBlock(k, g); } });
+const recall = new Recall({ store, settings: () => ({ decayHalfLifeDays: 45, gistEnabled: true, reminiscenceAmp: 0 }), gistSearch: (q, o) => gist.search(q, o), revive: (k, g) => { console.log('>>> revive 收到的 g.hits =', g.hits, ' score =', g.score, ' S =', g.S); return con.reviveBlock(k, g); } });
 const hits = recall.search('火锅店', { chatKey, limit: 3 });
 console.log('检索命中:', hits.map((h) => `${h.chunkId} gistOnly=${!!h.gistOnly} revived=${!!h.revivedFromGist}`));
 const after = store.blockMeta(chatKey, dayId);

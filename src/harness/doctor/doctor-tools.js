@@ -54,8 +54,49 @@ export const LIMITS = {
   listDirEntries: 300,           // 单次列目录最多 300 条
   grepHits: 80,                  // 单次 grep 最多 80 条命中
   grepScanBytes: 6 * 1024 * 1024, // grep 最多扫 6MB（防误打到大文件）
-  globResults: 200               // 按文件名找最多 200 条
+  globResults: 200,              // 按文件名找最多 200 条
+  globPatternChars: 256,         // 通配模式长度上限（模型输入，先于任何匹配）
+  globPatternStars: 16           // 通配模式中 * 的数量上限（连续 * 会先折叠）
 };
+
+/**
+ * 通配模式归一化：限制长度、折叠连续 `*`、限制星号数量。
+ * 归因（2026-12-06 审计 P1）：原来 `*` 直接转成 `.*`，`**********x` 对
+ * 30~255 字符文件名指数回溯，主进程没有超时可中断。这里改用 O(n*m) 的
+ * 非回溯匹配，模式本身也必须有硬上限。
+ */
+function normalizeGlobPattern(raw) {
+  let s = String(raw ?? '');
+  if (s.length > LIMITS.globPatternChars) {
+    return { ok: false, error: `通配模式过长（上限 ${LIMITS.globPatternChars} 字符）` };
+  }
+  s = s.replace(/\*+/g, '*');
+  const stars = (s.match(/\*/g) || []).length;
+  if (stars > LIMITS.globPatternStars) {
+    return { ok: false, error: `通配模式星号过多（上限 ${LIMITS.globPatternStars} 个）` };
+  }
+  return { ok: true, pattern: s };
+}
+
+/** 仅支持 `*` 的非回溯通配匹配（大小写不敏感；`?` 等按字面量）。 */
+function wildcardMatch(text, pattern) {
+  const t = String(text ?? '').toLowerCase();
+  const p = String(pattern ?? '').toLowerCase();
+  let prev = new Array(p.length + 1).fill(false);
+  prev[0] = true;
+  for (let j = 1; j <= p.length; j += 1) {
+    if (p[j - 1] === '*') prev[j] = prev[j - 1];
+  }
+  for (let i = 1; i <= t.length; i += 1) {
+    const cur = new Array(p.length + 1).fill(false);
+    for (let j = 1; j <= p.length; j += 1) {
+      if (p[j - 1] === '*') cur[j] = cur[j - 1] || prev[j];
+      else if (p[j - 1] === t[i - 1]) cur[j] = prev[j - 1];
+    }
+    prev = cur;
+  }
+  return prev[p.length];
+}
 
 /** 白名单目录（相对项目根）与其可读后缀。 */
 const READ_ROOTS = {
@@ -357,8 +398,10 @@ export function findFilesTool(ctx, args) {
   const spec = READ_ROOTS[kind];
   const pattern = String(args.pattern || '').trim();
   if (!pattern) return { content: '缺少 pattern', isError: true };
-  // 只支持 * 通配（转成安全正则）
-  const re = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i');
+  // 只支持 * 通配。不要转正则：`*` 连续展开成 `.*` 会产生无界回溯，
+  // 且这里的匹配在 walk 里对每个文件名同步执行。
+  const compiled = normalizeGlobPattern(pattern);
+  if (!compiled.ok) return { content: compiled.error, isError: true };
 
   const roots = spec.dirs.map((d) => (kind === 'logs' ? logsDir(ctx) : path.join(rootFor(kind, ctx), d)));
   const out = [];
@@ -373,7 +416,7 @@ export function findFilesTool(ctx, args) {
       const relHere = path.relative(rootFor(kind, ctx), fp).replace(/\\/g, '/');
       if (isForbiddenInternalRel(relHere)) continue;
       if (e.isDirectory()) walk(fp, depth + 1);
-      else if (re.test(e.name)) {
+      else if (wildcardMatch(e.name, compiled.pattern)) {
         // 2026-11-25 补（P3）：符号链接可能指向白名单外，realpath 收口后再返回
         if (!realpathWithin(fp, roots)) continue;
         out.push(relHere);
@@ -516,13 +559,24 @@ export function grepTool(ctx, args) {
       script = new vm.Script('out = re.test(s);');
     } catch { return { ok: true }; }   // vm 不可用时不因此禁用工具，仍有静态判据
     for (const s of probes) {
-      try {
-        ctx.re = re; ctx.s = s;
-        script.runInContext(ctx, { timeout: PROBE_BUDGET_MS });
-      } catch (e) {
-        if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') return { ok: false, probe: s };
-        return { ok: true };           // 其它异常交给外层统一处理，这里不误判
+      // 2026-12-06（复核）：vm 的 timeout 是**墙钟**，机器负载高（杀软扫描、全量
+      //   测试并行、用户同时开一堆程序）时，正常正则也可能在 120ms 内跑不完而被
+      //   判成"指数级回溯"，结果是医生的搜索功能对合法 pattern 报"会卡死进程"。
+      //   真正的 ReDoS 每条探针都会超时，偶发的调度延迟只会超一次 —— 所以超时后
+      //   重试一次，两次都超时才判定危险。代价：真 ReDoS 多花 120ms，可接受。
+      let timedOut = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          ctx.re = re; ctx.s = s;
+          script.runInContext(ctx, { timeout: PROBE_BUDGET_MS });
+          timedOut = false;
+          break;
+        } catch (e) {
+          if (e && e.code === 'ERR_SCRIPT_EXECUTION_TIMEOUT') { timedOut = true; continue; }
+          return { ok: true };           // 其它异常交给外层统一处理，这里不误判
+        }
       }
+      if (timedOut) return { ok: false, probe: s };
     }
     return { ok: true };
   }
@@ -551,19 +605,23 @@ export function grepTool(ctx, args) {
   let scanned = 0;
   let filesScanned = 0;
   let skippedBig = 0;          // 因单文件 >2MB 跳过的
+  let readErrors = 0;          // readdir/stat/readFile 失败，结果必然不完整
   let longLinesTruncated = 0;  // 因单行 >20000 字符被截断匹配的（防病态正则卡死）
   let budgetOut = false;       // 扫描预算是否耗尽（决定了结果是否"完整"）
   const TIME_BUDGET_MS = 10000;   // M8：扫描累计墙钟预算（防病态正则长跑）
   const startedAt = Date.now();
   let timeOut = false;
   const fileFilter = String(args.filter || '').trim();
-  // 2026-11-25 修（P3）：旧转义集漏了 `?`，filter="a?b" 会生成 /a?b$/ 把
-  // `ab` 也匹配上；通配符语义里 `?` 应是字面字符、`*` 才是 `.*`。先转义 ? 再替换 *。
-  const fre = fileFilter ? new RegExp(fileFilter.replace(/[.+^${}()|[\]\\?]/g, '\\$&').replace(/\*/g, '.*') + '$', 'i') : null;
+  // 2026-12-06（审计 P1）：filter 也是模型输入，不能先转成 `.*` 正则。
+  // 语义与原实现一致：不锚定文件名开头（相当于前置一个 `*`），只锚定结尾。
+  const filterCompiled = fileFilter ? normalizeGlobPattern(`*${fileFilter}`) : null;
+  if (filterCompiled && !filterCompiled.ok) {
+    return { content: filterCompiled.error, isError: true };
+  }
 
   const walk = (dir, depth) => {
     if (hits.length >= LIMITS.grepHits || scanned >= LIMITS.grepScanBytes || depth > 12) return;
-    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { readErrors += 1; return; }
     for (const e of ents) {
       if (hits.length >= LIMITS.grepHits) return;
       if (scanned >= LIMITS.grepScanBytes) { budgetOut = true; return; }
@@ -574,14 +632,14 @@ export function grepTool(ctx, args) {
       if (isForbiddenInternalRel(relHere)) continue;
       if (e.isDirectory()) { walk(fp, depth + 1); continue; }
       if (!spec.ext.test(e.name)) continue;
-      if (fre && !fre.test(e.name)) continue;
+      if (filterCompiled && !wildcardMatch(e.name, filterCompiled.pattern)) continue;
       // 2026-11-25 补（P3）：statSync/readFileSync 都会跟随符号链接，白名单
       //   目录里的链接（如 evil.log → ../../config.json）必须 realpath 后仍在
       //   白名单内，否则会把外部文件内容 grep 出来。
       if (!realpathWithin(fp, roots)) continue;
-      let st; try { st = fs.statSync(fp); } catch { continue; }
+      let st; try { st = fs.statSync(fp); } catch { readErrors += 1; continue; }
       if (st.size > 2 * 1024 * 1024) { skippedBig++; continue; }   // 单文件超 2MB 跳过（并记账）
-      let text; try { text = fs.readFileSync(fp, 'utf8'); } catch { continue; }
+      let text; try { text = fs.readFileSync(fp, 'utf8'); } catch { readErrors += 1; continue; }
       scanned += st.size;
       filesScanned++;
       const rel = path.relative(rootFor(kind, ctx), fp).replace(/\\/g, '/');
@@ -614,7 +672,7 @@ export function grepTool(ctx, args) {
       if (matched.timedOut) { timeOut = true; return; }
     }
   };
-  for (const r of roots) walk(r, 0);
+  for (const r of roots) { if (fs.existsSync(r)) walk(r, 0); }
   // ── 扫描范围必须如实报告 ──
   // 为什么重要：日志里"没有匹配"可能是真没有，也可能是**没扫到**（预算耗尽/单文件太大跳过）。
   // 早期版本两者返回一模一样的 `没有匹配「xxx」的内容`，模型无法分辨，会当成"确认不存在"，
@@ -624,6 +682,7 @@ export function grepTool(ctx, args) {
   if (budgetOut) notes.push(`扫描预算 ${(LIMITS.grepScanBytes / 1024 / 1024).toFixed(0)}MB 已耗尽，**后面的文件没扫**`);
   if (timeOut) notes.push(`扫描超时（${TIME_BUDGET_MS / 1000}s 墙钟预算用尽，通常是正则回溯太慢），**后面的文件没扫** —— 建议换更简单的 pattern`);
   if (skippedBig) notes.push(`${skippedBig} 个超过 2MB 的文件被跳过`);
+  if (readErrors) notes.push(`${readErrors} 个目录/文件读取失败，**内容未扫描**`);
   if (longLinesTruncated) notes.push(`${longLinesTruncated} 行超过 20000 字符，只匹配了前段`);
   const scope = `（已扫 ${filesScanned} 个文件 / ${(scanned / 1024 / 1024).toFixed(1)}MB）`;
   const note = notes.length ? `\n⚠️ ${notes.join('；')} —— 结果可能不完整。` : '';

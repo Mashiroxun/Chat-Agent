@@ -395,7 +395,8 @@ test('sticker：坏库先备份留证；协议端路径过白名单（DATA_DIR �
     const mgr = src('plugins/sticker/lib/manager.js');
     assert.match(mgr, /#isAllowedProtocolFile/, '协议端路径白名单方法存在');
     assert.match(mgr, /inside\(DATA_DIR\)\) return false/, 'DATA_DIR 内一律拒绝');
-    assert.match(mgr, /\^runtime\[\/\\\\\]\//, 'APP_ROOT 内只放行 runtime/');
+    assert.match(mgr, /#protocolMediaRoots/, '受控媒体根白名单存在');
+    assert.match(mgr, /PORTABLE_MEDIA_ROOT = path\.join\(APP_ROOT, 'runtime', 'qq-portable-data'\)/, '默认只放行便携 QQ 媒体根');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

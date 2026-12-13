@@ -157,6 +157,10 @@ export function wallpaperRoutes(deps, shared) {
           const set = cap('wallpaper.state.set');
           if (!set) return json(res, 404, { ok: false, error: '壁纸模块未加载（内置模块 src/wallpaper）' });
           const out = await set({ cfg: body });
+          // 2026-12-04（NEW-08）：非法配置（空 body / 缺 id / 非法 id）由
+          //   wallpaper.state.set 返回 ok:false，这里必须回 400 而不是 200 ——
+          //   旧实现会把它当成功，且持久状态已被清空。
+          if (out && out.ok === false) return json(res, 400, out);
           // 关壁纸（cfg=null）也要广播：原实现只由 wallpaper-chat 工具发事件，
           // 前端直接 POST 关闭时没有通知，本地会一直显示旧壁纸（R14 P2）。
           if (body === null || body?.off === true) emit('wallpaper-changed', { off: true, at: Date.now() });

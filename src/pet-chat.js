@@ -111,11 +111,18 @@ export function createPetChat({ log = null, deps = {} } = {}) {
    * 不用假 ID 糊过去（非数字 ID 进不了会话清单，控制台会看不到这条会话）。
    */
   function ownerChatKey() {
-    if (saved.ownerChatKey) return saved.ownerChatKey;
     const selfId = String(deps.selfId || orchestrator?.onebot?.selfId || '').trim();
-    if (!/^\d{5,12}$/.test(selfId)) return '';
-    saved.ownerChatKey = `private:${selfId}`;
-    save();
+    // 2026-12-04：机器人账号换了之后，落盘的旧 key 不能一直沿用 —— 否则新账号
+    // 打开桌宠对话看到的是上一个账号的会话，发消息也写进 private:<旧号>。
+    // 当前身份可用时以它为准；暂时拿不到身份（协议端没连）才回落到上次记住的 key。
+    if (/^\d{5,12}$/.test(selfId)) {
+      const next = `private:${selfId}`;
+      if (saved.ownerChatKey !== next) {
+        saved.ownerChatKey = next;
+        save();
+      }
+      return next;
+    }
     return saved.ownerChatKey;
   }
 
@@ -128,7 +135,9 @@ export function createPetChat({ log = null, deps = {} } = {}) {
       const self = m?.self === true;
       const senderId = String(m?.senderId || '');
       const entryId = Number(m?.id) || 0;
-      const files = entryId ? (sentFiles.get(entryId) || []) : [];
+      // 2026-12-13（P1）：附件缓存按 chatKey + 本地 id 分区。不同会话的本地
+      // 编号都从 1 开始，只按 entryId 取会把 A 会话的文件画到 B 会话上。
+      const files = entryId ? (sentFiles.get(`${chatKey}:${entryId}`) || []) : [];
       const raw = String(m?.text || '');
       // 机器人自己留档的表情标签 → 表情占位（原图只有本进程内有；重启后
       // 画 ［desc］ 占位，与"表情图文件被清掉"的形态一致，不至于变成一行裸标签）
@@ -149,10 +158,13 @@ export function createPetChat({ log = null, deps = {} } = {}) {
   }
 
   /** 捕获到的回复 → 窗口消息（贴纸补 data URL，图片原样带出）。 */
-  async function capturedMessages() {
+  async function capturedMessages(chatKey) {
     const out = [];
     for (let i = 0; i < captured.length; i += 1) {
       const it = captured[i];
+      // 2026-12-13（P1）：captured 是进程级数组，必须按当前身份/会话过滤。
+      // 否则切换机器人账号后，上一个号的 alpha 会继续出现在新号会话里。
+      if (it.__chatKey !== chatKey) continue;
       if (it.type === 'text') {
         out.push({ id: `c${i}`, role: 'bot', name: '', text: String(it.text || '').slice(0, 4000), at: it.at || 0, stickers: [], media: 0 });
         continue;
@@ -189,13 +201,27 @@ export function createPetChat({ log = null, deps = {} } = {}) {
   /** 给界面的一份完整快照。 */
   async function snapshot() {
     const key = ownerChatKey();
+    // 2026-12-13（P2）：回复被用户从 ChatStore 删除 / 清空 / 重编号后，captured
+    // 里那条内存副本必须失效，否则下一次快照仍会把已删内容画回来。
+    if (store && key) {
+      for (let i = captured.length - 1; i >= 0; i -= 1) {
+        const it = captured[i];
+        if (it.__chatKey !== key || !(Number(it.entryId) > 0)) continue;
+        let exists = false;
+        try { exists = !!store.findByLocalId(key, Number(it.entryId)); } catch { exists = true; }
+        if (!exists) captured.splice(i, 1);
+      }
+    }
     // 本进程内已用内存版渲染的回复（表情带原图），存档里那条文本标签跳过、
     // 防止同一句画两条；重启后 captured 为空 → 存档版顶上，历史不丢。
     const liveIds = new Set(
-      captured.map((it) => Number(it.entryId)).filter((n) => Number.isFinite(n) && n > 0)
+      captured
+        .filter((it) => it.__chatKey === key)
+        .map((it) => Number(it.entryId))
+        .filter((n) => Number.isFinite(n) && n > 0)
     );
     const messages = key
-      ? [...historyMessages(key).filter((m) => !liveIds.has(m.entryId)), ...await capturedMessages()]
+      ? [...historyMessages(key).filter((m) => !liveIds.has(m.entryId)), ...await capturedMessages(key)]
         .sort((a, b) => a.at - b.at)
         .slice(-Math.max(20, HISTORY_LIMIT + 20))
       : [];
@@ -257,19 +283,20 @@ export function createPetChat({ log = null, deps = {} } = {}) {
             } catch (error) { warn(`回复留档失败：${String(error?.message ?? error)}`); }
           }
         }
-        captured.push(item);
+        // 2026-12-13（P1）：记下捕获时的身份，snapshot 只取当前 key 的回复。
+        captured.push({ ...item, __chatKey: key });
       }
       while (captured.length > 200) captured.shift();
-      // 把"这一句带了哪些文件"按存档条目 id 记住，界面把它画在自己的气泡下面
+      // 把"这一句带了哪些文件"按 chatKey + 存档条目 id 记住，界面把它画在自己的气泡下面
       // （存档里只有文件名和［图片］标记，没有字节，画不出原图）
       if (list.length && result.entryId != null) {
-        sentFiles.set(Number(result.entryId), list);
+        sentFiles.set(`${key}:${Number(result.entryId)}`, list);
         // 2026-11-25 修（剩余 P3）：原实现只增不减，Map 生命周期与实例相同，
         //   随"带附件的对话轮数"单调增长。与上方 captured（:262）的 200 条
         //   上限同口径，按插入序淘汰最旧的一条。
         if (sentFiles.size > 200) sentFiles.delete(sentFiles.keys().next().value);
       }
-      return { ok: true, items: result.items || [], entryId: result.entryId ?? null, state: await snapshot() };
+      return { ok: true, warning: String(result.warning || ''), items: result.items || [], entryId: result.entryId ?? null, state: await snapshot() };
     } catch (error) {
       const msg = String(error?.message ?? error);
       warn(`一次插话失败：${msg}`);

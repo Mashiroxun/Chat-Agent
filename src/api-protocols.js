@@ -75,7 +75,7 @@ function safeJsonParse(text) {
  * 统一口径：对象 → stringify；字符串 → 校验是 JSON 对象就原样，否则包一层；
  * null/畸形 → '{}'。保证下游 JSON.parse 拿到的永远是普通对象。
  */
-function normalizeToolArguments(raw) {
+function normalizeToolArguments(raw, { strict = false } = {}) {
   if (raw == null) return '{}';
   if (typeof raw === 'string') {
     const s = raw.trim();
@@ -83,7 +83,11 @@ function normalizeToolArguments(raw) {
     const parsed = safeJsonParse(s);
     // 已是合法 JSON 对象/数组 → 原样交给下游；是 JSON 标量或非 JSON → 包成对象，
     // 避免下游拿到裸字符串当 args（send_message 会报"消息内容为空"）。
-    return parsed && typeof parsed === 'object' ? s : JSON.stringify({ value: raw });
+    // Responses 协议传 strict：截断/坏参数不要包装成合法 JSON —— 包装后 orchestrator
+    // 的 JSON.parse 守卫会失效，坏参数会被当成 {value:"..."} 真执行。
+    if (parsed && typeof parsed === 'object') return s;
+    if (strict) return s;
+    return JSON.stringify({ value: raw });
   }
   if (typeof raw === 'object') {
     try { return JSON.stringify(raw); } catch { return '{}'; }
@@ -108,6 +112,18 @@ function parseDataUrl(url) {
   const m = /^data:([^;,]+)(?:;[^;,]+)*;base64,(.*)$/s.exec(String(url || ''));
   if (!m) return null;
   return { mediaType: m[1], data: m[2] };
+}
+
+/** OpenCode Go 的 Claude 模型：OpenAI 兼容端点只写缓存不读，必须走原生 Messages 端点。 */
+function isOpencodeGoBase(baseUrl) {
+  return /opencode\.ai/i.test(String(baseUrl || ''));
+}
+
+/** 把 OpenCode Go 的 OpenAI 兼容端点换成同源的 Anthropic Messages 端点。 */
+function opencodeGoAnthropicBase(baseUrl) {
+  return String(baseUrl || '')
+    .replace(/\/+$/, '')
+    .replace(/\/openai\/v1(?:\/chat\/completions)?$/i, '/anthropic/v1');
 }
 
 /** Anthropic 官方端点要求 /v1 前缀：仅对"裸域名"自动补 /v1，写明路径的信任用户。 */
@@ -157,16 +173,23 @@ export function buildProtocolRequest(protocol, { baseUrl, apiKey, model, openaiB
   }
   if (proto === 'anthropic') {
     const key = String(apiKey ?? '').trim();
+    const opencode = isOpencodeGoBase(baseUrl);
+    const hasAuth = Object.keys(extraHeaders || {}).some((k) => k.toLowerCase() === 'authorization');
+    const bearer = (opencode && key && key !== '******' && !hasAuth)
+      ? { authorization: `Bearer ${key}` }
+      : {};
     return {
-      url: joinUrl(anthroBase(baseUrl), '/messages'),
+      url: joinUrl(anthroBase(opencode ? opencodeGoAnthropicBase(baseUrl) : baseUrl), '/messages'),
       headers: {
         'content-type': 'application/json',
         ...extraHeaders,
+        ...bearer,
         // 没有 Key 的本地 Anthropic 兼容端点不要发空 x-api-key；有 Key 时覆盖 extraHeaders。
-        ...(key && key !== '******' ? { 'x-api-key': key } : {}),
+        // OpenCode Go 只认 Authorization: Bearer（官方示例），不能同时再发 x-api-key。
+        ...(key && key !== '******' && !opencode && !hasAuth ? { 'x-api-key': key } : {}),
         'anthropic-version': '2023-06-01'
       },
-      body: anthropicBody(openaiBody)
+      body: anthropicBody(openaiBody, { cacheControl: opencode })
     };
   }
   // google
@@ -225,7 +248,7 @@ function anthropicPush(msgs, role, blocks) {
   else msgs.push({ role, content: blocks });
 }
 
-function anthropicBody(openaiBody) {
+function anthropicBody(openaiBody, { cacheControl = false } = {}) {
   const system = [];
   const msgs = [];
   for (const m of Array.isArray(openaiBody?.messages) ? openaiBody.messages : []) {
@@ -285,7 +308,15 @@ function anthropicBody(openaiBody) {
     messages: msgs,
     stream: false
   };
-  if (system.length) body.system = system.join('\n\n');
+  if (system.length) {
+    const text = system.join('\n\n');
+    // OpenCode Go 的 Anthropic 端点支持显式缓存断点。把断点放在 system 末尾，
+    // 缓存 tools + system 这段稳定前缀；真实对话只重算后面的消息。官方 Anthropic
+    // 端点也支持这种数组形态，但这里只对 OpenCode Go 开启，避免影响其它中转站。
+    body.system = cacheControl
+      ? [{ type: 'text', text, cache_control: { type: 'ephemeral' } }]
+      : text;
+  }
   if (Array.isArray(openaiBody?.tools) && openaiBody.tools.length) {
     body.tools = openaiBody.tools.map((t) => ({
       name: String(t?.function?.name ?? ''),
@@ -301,7 +332,11 @@ function anthropicBody(openaiBody) {
         : (tc && typeof tc === 'object' && tc.function?.name) ? { type: 'tool', name: tc.function.name }
           : { type: 'auto' };
   }
-  if (openaiBody?.temperature !== undefined && openaiBody.temperature !== null) {
+  // OpenCode Go 的新版 Claude 已弃用 temperature（传了直接 400：
+  // "temperature is deprecated for this model"）。仅在走这条原生端点时忽略它；
+  // 其它 Anthropic 端点/模型保持原行为。
+  const noTemperature = cacheControl && /^claude/i.test(String(openaiBody?.model || ''));
+  if (!noTemperature && openaiBody?.temperature !== undefined && openaiBody.temperature !== null) {
     body.temperature = Number(openaiBody.temperature);
   }
   // Anthropic 原生思考：{ thinking: { type:'enabled', budget_tokens } }。
@@ -580,7 +615,7 @@ function parseResponses(data, fallbackModel) {
       toolCalls.push({
         id: String(item.call_id ?? item.id ?? `call_${toolCalls.length}`),
         type: 'function',
-        function: { name: String(item.name ?? ''), arguments: normalizeToolArguments(item.arguments) }
+        function: { name: String(item.name ?? ''), arguments: normalizeToolArguments(item.arguments, { strict: true }) }
       });
     }
     // reasoning 等其它 item 类型：不进正文
@@ -595,9 +630,13 @@ function parseResponses(data, fallbackModel) {
   //   日志还误导成"被 max_tokens 截断"。只把明确的 max_output_tokens 映射成 length。
   const incomplete = data?.status === 'incomplete';
   const incompleteReason = String(data?.incomplete_details?.reason ?? '');
-  const finish = toolCalls.length ? 'tool_calls'
-    : !incomplete ? 'stop'
-      : incompleteReason === 'max_output_tokens' ? 'length'
+  // 2026-12-04（P1）：max_output_tokens 必须优先于 tool_calls —— 推理模型把额度
+  // 花在思考上时，function_call 的 arguments 是截断的；旧顺序先判 tool_calls，
+  // orchestrator 的"截断调用丢弃"守卫就永远看不到 length。
+  const truncatedByTokens = incomplete && incompleteReason === 'max_output_tokens';
+  const finish = truncatedByTokens ? 'length'
+    : toolCalls.length ? 'tool_calls'
+      : !incomplete ? 'stop'
         : incompleteReason === 'content_filter' ? 'content_filter' : 'stop';
   return {
     choices: [{

@@ -122,7 +122,9 @@ export function upcomingHoliday(days = 7) {
   const now = new Date();
   // 0 = 只查今天（tools.js 契约）；|| 会把 0 当 7 天，查到本不该报的节日。
   const n = Number(days);
-  const window = Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : 7;
+  // 2026-12-06（P2）：days 来自模型工具参数，不能让它把主线程循环到天荒地老。
+  // 节日表最长也只覆盖一年，366 天足以覆盖“最近一个节日”，且对 NaN/负数安全。
+  const window = Number.isFinite(n) ? Math.min(366, Math.max(0, Math.trunc(n))) : 7;
   for (let i = 0; i <= window; i++) {
     const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + i);
     const h = holidayOn(d);

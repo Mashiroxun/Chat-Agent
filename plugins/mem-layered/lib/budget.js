@@ -14,7 +14,7 @@
 // 内置版把 cost-guard.json / pending-todos.json / semantic-cards/ 散在 DATA_DIR 根，
 // 卸载后留一地文件。
 import path from 'node:path';
-import { ensureDir, readJson, writeJson, dayKeyOf } from './util.js';
+import { ensureDir, readJsonStrict, quarantineFile, writeJson, dayKeyOf } from './util.js';
 import { elapsedSince } from '../../../src/elapsed.js';
 
 /**
@@ -57,20 +57,41 @@ export class Budget {
     this.root = path.resolve(root);
     this.file = path.join(this.root, 'budget.json');
     this.settings = settings;
+    this.readOnly = false;
+    this.readError = '';
     ensureDir(this.root);
     this.data = this.#read();
     this.lastWriteAt = 0;
   }
 
   #read() {
-    const raw = readJson(this.file, null);
+    const read = readJsonStrict(this.file);
     const day = dayKeyOf(Date.now());
-    if (!raw || raw.day !== day) return { version: 1, day, totalPrompt: 0, totalCached: 0, chats: {} };
-    if (!raw.chats || typeof raw.chats !== 'object') raw.chats = {};
-    return raw;
+    if (read.ok) {
+      const raw = read.value;
+      if (!raw || raw.day !== day) return { version: 1, day, totalPrompt: 0, totalCached: 0, chats: {} };
+      if (!raw.chats || typeof raw.chats !== 'object') raw.chats = {};
+      return raw;
+    }
+    if (read.parseError) {
+      quarantineFile(this.file, 'corrupt');
+      console.warn('[mem-layered] budget.json 解析失败，已隔离坏档，重置当日用量');
+    } else if (!read.missing) {
+      this.readOnly = true;
+      this.readError = read.error || 'budget.json 读取失败';
+      console.warn(`[mem-layered] ${this.readError}；budget.json 只读，拒绝覆盖`);
+    }
+    return { version: 1, day, totalPrompt: 0, totalCached: 0, chats: {} };
   }
 
   #write({ force = false } = {}) {
+    if (this.readOnly) {
+      if (!this.readWarned) {
+        this.readWarned = true;
+        console.warn(`[mem-layered] budget.json 只读（${this.readError}），拒绝写回`);
+      }
+      return false;
+    }
     // 会话表按用量裁剪：只留最烧的前 N 个（护栏是"防超支"，不是"记账本"）
     const chats = this.data.chats || {};
     const keys = Object.keys(chats);
@@ -87,15 +108,15 @@ export class Budget {
     // 2026-11-29：时钟回拨后裸减法为负，节流会一直不落盘（预算只活在内存里，
     // 崩溃即丢）。elapsedSince 对未来时间戳返回 Infinity，正常时间下与减法等价。
     const now = Date.now();
-    if (!force && elapsedSince(this.lastWriteAt || 0, now) < WRITE_INTERVAL_MS) return;
+    if (!force && elapsedSince(this.lastWriteAt || 0, now) < WRITE_INTERVAL_MS) return false;
     writeJson(this.file, this.data);
     this.lastWriteAt = now;
+    return true;
   }
 
   /** 立即落盘（deactivate / 排障用）。 */
   flush() {
-    this.#write({ force: true });
-    return true;
+    return this.#write({ force: true }) !== false;
   }
 
   #limits() {

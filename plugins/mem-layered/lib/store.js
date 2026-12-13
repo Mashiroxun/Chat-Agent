@@ -21,13 +21,20 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 import {
-  safeName, ensureDir, readJson, writeJson, removeFile, clamp, num,
+  safeName, ensureDir, readJson, readJsonStrict, quarantineFile, writeJson, removeFile, clamp, num,
   tokenize, formatWhen
 } from './util.js';
 
 // 2026-11-25 复审：残缺索引的自愈重试间隔。超时后强制从块文件完整重建一次，
 // 兼顾"瞬时占用期间不写残缺索引"与"本会话内索引最终能落盘"。
 const INDEX_INCOMPLETE_RETRY_MS = 60 * 1000;
+/** 每个会话最多保留几份坏索引证据（超出按 mtime 从旧到新删）。 */
+const CORRUPT_INDEX_KEEP = 3;
+/**
+ * 索引缓存上限（按会话数）。超限时按最近使用时间淘汰 clean 条目；
+ * dirty 条目先尝试 force flush，失败则保留（宁可略超上限，也不能丢未落盘索引）。
+ */
+const STORE_CACHE_MAX_CHATS = 40;
 
 /**
  * 归一 chatKey：safeName 形式（`group_123456`）→ 规范形式（`group:123456`）。
@@ -163,13 +170,33 @@ export class LayeredStore {
     this.stateFile = path.join(this.root, 'state.json');
     ensureDir(this.indexDir);
     ensureDir(this.blockRoot);
-    this.state = readJson(this.stateFile, { version: 1, chats: {} });
+    const stateRead = readJsonStrict(this.stateFile);
+    this.stateReadOnly = false;
+    this.stateReadError = '';
+    if (stateRead.ok) {
+      this.state = stateRead.value && typeof stateRead.value === 'object'
+        ? stateRead.value
+        : { version: 1, chats: {} };
+    } else if (stateRead.parseError) {
+      // 坏档只隔离、不覆盖；解析失败后从空白状态继续，旧档留在 .corrupt-* 里可人工恢复。
+      quarantineFile(this.stateFile, 'corrupt');
+      console.warn('[mem-layered] state.json 解析失败，已隔离坏档，使用空状态启动');
+      this.state = { version: 1, chats: {} };
+    } else if (stateRead.missing) {
+      this.state = { version: 1, chats: {} };
+    } else {
+      // EBUSY/EPERM/EACCES 等 IO 错误：文件可能是好的，必须禁止写回，避免把全库权重覆盖成空。
+      this.stateReadOnly = true;
+      this.stateReadError = stateRead.error || 'state.json 读取失败';
+      console.warn(`[mem-layered] ${this.stateReadError}；已进入只读模式，保留原 state.json`);
+      this.state = { version: 1, chats: {} };
+    }
     if (!this.state.chats) this.state.chats = {};
     /** state.json 有未落盘的改动（权重同步等）。 */
     this.stateDirty = false;
     /** 上次真正写 state.json 的时间（节流用）。 */
     this.lastStateSaveAt = 0;
-    /** @type {Map<string, {data: object, dirty: boolean, at: number}>} */
+    /** @type {Map<string, {data: object, dirty: boolean, at: number, usedAt: number}>} */
     this.cache = new Map();
     /**
      * 2026-11-25 审修（P3）：重建索引时若有块瞬时读不出来，这份索引是残缺的。
@@ -181,6 +208,8 @@ export class LayeredStore {
      * 后在 flushIndex 里清缓存强制重建一次，给瞬时占用恢复后的自愈机会。
      */
     this.indexIncomplete = new Map();
+    // 旧版本把 stale 也误改名；启动时收口历史副本，避免 28MB 垃圾永久堆积。
+    this.#pruneCorruptCopies();
   }
 
   // ── 状态（水位线 + 块元数据）────────────────────────────────────────────
@@ -204,6 +233,13 @@ export class LayeredStore {
    *    "每轮对话重写一次全库元数据"。真需要立刻落盘时传 force。
    */
   saveState({ force = false } = {}) {
+    if (this.stateReadOnly) {
+      if (!this.stateReadWarned) {
+        this.stateReadWarned = true;
+        console.warn(`[mem-layered] state.json 当前只读（${this.stateReadError}），拒绝写回`);
+      }
+      return false;
+    }
     const now = Date.now();
     if (!force && withinWindow(this.lastStateSaveAt || 0, 30000, now)) {   // 2026-11-27：时钟回拨安全
       this.stateDirty = true;
@@ -281,6 +317,11 @@ export class LayeredStore {
     return readJson(this.blockPath(chatKey, blockId), null);
   }
 
+  /** 严格读块：区分"不存在"与"读失败"，供巩固逻辑避免误覆盖。 */
+  readBlockStrict(chatKey, blockId) {
+    return readJsonStrict(this.blockPath(chatKey, blockId));
+  }
+
   writeBlock(chatKey, block) {
     writeJson(this.blockPath(chatKey, block.id), block);
     return block;
@@ -314,15 +355,19 @@ export class LayeredStore {
   index(chatKey) {
     const k = normalizeChatKey(chatKey);
     const hit = this.cache.get(k);
-    if (hit) return hit.data;
+    if (hit) {
+      hit.usedAt = Date.now();
+      return hit.data;
+    }
 
-    const onDisk = readJson(this.indexPath(k), null);
-    // ⚠️（2026-10-17 体积优化）磁盘上还是 v2 之前的格式（没有 ids 表）→ 读进来照常
-    //    检索，但同时**标脏**：让它下一次落盘就升级成 v2。
-    //    这样存量索引不需要任何迁移脚本 —— 被碰到的会话在下一次巩固时自己瘦下来。
-    //    没被碰到的会话继续用 v1，也完全正常（unpackIndex 原样返回）。
+    const idxRead = readJsonStrict(this.indexPath(k));
+    const onDisk = idxRead.ok ? idxRead.value : null;
+    // 区分三类：stale（语义过期，直接重建） / parseError（坏档，隔离） /
+    // IO 错误（文件可能是好的，绝不能误隔离；重建后仍可能写失败，flush 会保留 dirty）。
+    const readCorrupt = !idxRead.ok && idxRead.parseError;
     const legacy = Boolean(onDisk && onDisk.postings && !Array.isArray(onDisk.ids));
     let data = unpackIndex(onDisk);
+    let stale = false;
     // 2026-11-25 修（P1）：索引文件"存在但落后于块文件"时旧实现不会重建 ——
     //   巩固先 saveState 再 flushIndex，若在两者之间崩溃/写索引失败，水位已推进、
     //   新块却不在索引里，会永久搜不到。这里做一次廉价一致性校验：块目录里的
@@ -340,14 +385,16 @@ export class LayeredStore {
       }
       if (actual) {
         const indexed = new Set(Object.keys(data.blocks));
-        let stale = actual.size !== indexed.size;
+        stale = actual.size !== indexed.size;
         if (!stale) {
           for (const id of actual) { if (!indexed.has(id)) { stale = true; break; } }
         }
         if (stale) data = null;
       }
     }
-    const diskUnusable = Boolean(onDisk) && (!data || !data.postings);
+    // 只有“读到了文件但形状坏”或“解析失败”才隔离；单纯 stale 只重建，不留 .corrupt。
+    const shapeBad = Boolean(onDisk) && (!data || !data.postings);
+    const corrupt = readCorrupt || (Boolean(onDisk) && shapeBad && !stale);
     let rebuilt = false;
     let incomplete = false;
     if (!data || !data.postings) {
@@ -366,15 +413,22 @@ export class LayeredStore {
     }
     if (!data.blocks) data.blocks = {};
     if (!data.postings) data.postings = {};
-    if (diskUnusable) {
-      // 坏索引改名留证：否则每次启动都要重扫一遍同样的坏文件
+    if (corrupt) {
+      // 坏索引改名留证；每个会话最多保留 CORRUPT_INDEX_KEEP 份，避免 28MB 垃圾无限堆积。
       try { fs.renameSync(this.indexPath(k), `${this.indexPath(k)}.corrupt-${Date.now()}`); } catch { /* ignore */ }
+      this.#pruneCorruptCopies(k);
     }
-    this.cache.set(k, { data, dirty: legacy || (rebuilt && !incomplete), at: Date.now() });
+    this.cache.set(k, {
+      data,
+      dirty: legacy || (rebuilt && !incomplete),
+      at: Date.now(),
+      usedAt: Date.now()
+    });
     // 2026-11-25 审修（P3）：残缺状态必须跨调用持久。仅在"完整重建成功"时清除；
     // 不完整则置位，此后所有 flushIndex 入口都会拒绝把这份索引写盘。
     if (rebuilt && !incomplete) this.indexIncomplete.delete(k);
     else if (incomplete) this.indexIncomplete.set(k, Date.now());
+    this.#trimCache();
     return data;
   }
 
@@ -405,6 +459,7 @@ export class LayeredStore {
     }
     hit.dirty = false;
     hit.at = Date.now();
+    hit.usedAt = hit.at;
     return true;
   }
 
@@ -425,6 +480,82 @@ export class LayeredStore {
     // 权重/元数据改动过就顺手把 state 落盘（saveState 自己带 30 秒节流）
     if (this.stateDirty) this.saveState({ force });
     return n;
+  }
+
+  /** 丢掉某会话的内存索引，下一次 index() 从块文件/磁盘重建。force 回滚用。 */
+  invalidate(chatKey) {
+    const k = normalizeChatKey(chatKey);
+    this.cache.delete(k);
+    this.indexIncomplete.delete(k);
+  }
+
+  /** force 失败时恢复整份 chat state（块权重/水位/文件戳）。 */
+  restoreChatState(chatKey, snapshot) {
+    const k = normalizeChatKey(chatKey);
+    this.state.chats[k] = snapshot;
+    this.stateDirty = true;
+  }
+
+  /**
+   * force 重建后恢复旧块的记忆强度。索引和 state 两份都要写，
+   * 否则下一次重启又会从 state/索引之一丢权重。
+   */
+  restoreBlockMeta(chatKey, blockId, patch = {}) {
+    const k = normalizeChatKey(chatKey);
+    const data = this.index(k);
+    const meta = data.blocks[blockId];
+    if (!meta) return false;
+    Object.assign(meta, patch);
+    const hit = this.cache.get(k);
+    if (hit) {
+      hit.dirty = true;
+      hit.usedAt = Date.now();
+    }
+    this.noteBlock(k, blockId, patch);
+    return true;
+  }
+
+  /** 索引缓存超限时按最近使用时间淘汰；dirty 条目先 force flush，失败则保留。 */
+  #trimCache() {
+    if (this.cache.size <= STORE_CACHE_MAX_CHATS) return;
+    const rows = [...this.cache.entries()].sort(
+      (a, b) => (Number(a[1].usedAt) || Number(a[1].at) || 0)
+        - (Number(b[1].usedAt) || Number(b[1].at) || 0)
+    );
+    for (const [k, hit] of rows) {
+      if (this.cache.size <= STORE_CACHE_MAX_CHATS) break;
+      if (hit.dirty) {
+        try { this.flushIndex(k, { force: true }); } catch { /* 写失败：保留，宁可超限也不丢 */ }
+      }
+      if (!hit.dirty) this.cache.delete(k);
+    }
+  }
+
+  /**
+   * 清理旧版误留的 `.corrupt-*` 索引副本：每个 base 只保留最近 CORRUPT_INDEX_KEEP 份。
+   * 不传 chatKey 时清全目录（构造函数里调用一次，把历史堆积收口）。
+   */
+  #pruneCorruptCopies(chatKey = null) {
+    try {
+      const prefix = chatKey ? `${safeName(normalizeChatKey(chatKey))}.json.corrupt-` : '';
+      const groups = new Map();
+      for (const f of fs.readdirSync(this.indexDir)) {
+        if (!f.includes('.json.corrupt-')) continue;
+        if (prefix && !f.startsWith(prefix)) continue;
+        const at = f.indexOf('.corrupt-');
+        const base = at > 0 ? f.slice(0, at) : f;
+        let mtime = 0;
+        try { mtime = fs.statSync(path.join(this.indexDir, f)).mtimeMs || 0; } catch { /* ignore */ }
+        if (!groups.has(base)) groups.set(base, []);
+        groups.get(base).push({ f, mtime });
+      }
+      for (const rows of groups.values()) {
+        rows.sort((a, b) => (b.mtime - a.mtime) || b.f.localeCompare(a.f));
+        for (const row of rows.slice(CORRUPT_INDEX_KEEP)) {
+          removeFile(path.join(this.indexDir, row.f));
+        }
+      }
+    } catch { /* 目录不可读不影响索引 */ }
   }
 
   /**

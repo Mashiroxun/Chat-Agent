@@ -52,6 +52,8 @@ export { AUTOCOMPLETE_CACHE, cacheAutocomplete, mapKeywordToTags, resolveSearchT
 //   （孤儿消息）。改为整条关键词路径共享一个从搜索起点起算的总预算（100s，留 20s
 //   给发送/上报），搜索与下载都读同一个绝对 deadline（cfg._setuDeadline）。
 const SETU_KEYWORD_TOTAL_MS = 100000;
+/** proxyUrl 不支持只在首次提示一次；不能因为历史配置把正常取图整条停掉。 */
+let proxyWarned = false;
 
 /** 从 chatKey（"group:<id>" / "private:<id>"）拆出会话上下文。 */
 export function chatContextFromKey(chatKey) {
@@ -220,12 +222,12 @@ export async function runSetuRequest({ cfg, chatKey, requested, keyword, source 
 
   // 冷却检查 + 占位必须一步完成（tryBeginSend）：并发第二发在第一发的下载窗口内
   // 就要被挡住 —— 之前"入口查冷却、下载完才 markSent"两步分离，并发请求可穿透冷却连发。
-  if (!source.tryBeginSend(cfg.send)) return { outcome: 'cooldown', message: '刚刚已触发发图，冷却中跳过' };
+  if (!source.tryBeginSend(cfg.send, chatKey)) return { outcome: 'cooldown', message: '刚刚已触发发图，冷却中跳过' };
   try {
     return await runSetuRequestGuarded({ cfg, chatKey, requested, keyword, source });
   } finally {
     // 成功路径在内部已 markSent（真正的冷却起点）；被拦/无图/失败只释放占位，不消耗冷却
-    source.releaseHold();
+    source.releaseHold(chatKey);
   }
 }
 
@@ -354,7 +356,7 @@ export async function diagnoseEmptyResult(cfg, tags, category, lookup = lookupBo
   // "把 strictSfw 设为 false / nsfwAllowed 设为 true" —— 机器人在群聊里转述
   // 这句话等于**引导用户关闭内容安全过滤**，而真实原因可能只是 quality/blocked
   // 标签过滤或去重耗尽。改为：只说"大概率被分级过滤"、明确不引导关过滤。
-  const nsfwOff = cfg.send?.nsfwAllowed === false;
+  const nsfwOff = category === 'sfw' || cfg.send?.nsfwAllowed === false;
   const strictSfw = cfg.booru?.strictSfw !== false;
   if (nsfwOff || strictSfw) {
     return {
@@ -415,7 +417,15 @@ async function runKeywordSearch({ cfg, source, chatKey, keyword, wanted }) {
   const minBytes = Number(booru.minImageBytes) > 0 ? Math.trunc(Number(booru.minImageBytes)) : 81920;
   const dlTimeout = Number(booru.downloadTimeoutMs) > 0 ? Math.trunc(Number(booru.downloadTimeoutMs)) : 25000;
   const referer = String(booru.referer || 'https://www.pixiv.net/').trim();
-  const proxyUrl = pixivCfg(booru).proxyUrl;
+  const configuredProxy = pixivCfg(booru).proxyUrl;
+  // 底层 safeFetchBinary 目前不支持代理隧道。配置了 proxy 时不能静默假装走代理，
+  // 但也绝不能因此把正常的取图整条停掉 —— 直连能通时仍应返回图片。
+  // 提示一次后按直连处理；真的连不上时 diagnoseEmptyResult 会给出网络/代理提示。
+  const proxyUrl = '';
+  if (configuredProxy && !proxyWarned) {
+    proxyWarned = true;
+    console.warn('[setu] proxyUrl 当前不受支持，本次及后续取图按直连处理（如需代理请等待后续版本）');
+  }
   const label = `关键词图（${keyword}）`;
 
   // 单人图过滤：默认只发单人图（搜「角色名」时排除双人/多人同框图）。
@@ -432,9 +442,10 @@ async function runKeywordSearch({ cfg, source, chatKey, keyword, wanted }) {
   // 单角色过滤：图片含 2 个以上角色名标签时过滤。配对/CP 关键词自动豁免。
   const singleCharacterOnly = booru.singleCharacterOnly !== false && !isPairingKeyword(keyword);
 
-  // 不过滤 R-18，直接全量取候选 URL（soloOnly 时带 solo 过滤）
+  // 候选会按本次实际 category 过滤：只有 category=nsfw 才允许 R-18；
+  // sfw（包括从 nsfw 降级来的请求）在 fetchBooruPage 里统一过滤。
   let searchTag = tags;   // 实际用于搜索的标签（翻译兜底后会更新）
-  let urls = await fetchBooruCandidates(cfg, source, searchTag, limit, soloOnly, femaleOnly, noHorror, singleCharacterOnly);
+  let urls = await fetchBooruCandidates(cfg, source, searchTag, limit, soloOnly, femaleOnly, noHorror, singleCharacterOnly, category);
 
   // 原样搜索 0 条 → 如果是中文且开启翻译兜底，试一次日文标签。
   // 条件 tags === keyword 排除了 tagMap 已映射的情况（用户显式配了映射就不该被覆盖）。
@@ -443,7 +454,7 @@ async function runKeywordSearch({ cfg, source, chatKey, keyword, wanted }) {
     if (translated && translated !== tags) {
       console.log(`[setu] 「${keyword}」原样搜索 0 条，翻译为「${translated}」重试`);
       searchTag = translated;
-      urls = await fetchBooruCandidates(cfg, source, searchTag, limit, soloOnly, femaleOnly, noHorror, singleCharacterOnly);
+      urls = await fetchBooruCandidates(cfg, source, searchTag, limit, soloOnly, femaleOnly, noHorror, singleCharacterOnly, category);
     }
   }
 
@@ -475,7 +486,7 @@ async function runKeywordSearch({ cfg, source, chatKey, keyword, wanted }) {
 
   source.markSent();
   const downgraded = category !== wanted;
-  const nsfwOff = cfg.send?.nsfwAllowed === false;
+  const nsfwOff = category === 'sfw' || cfg.send?.nsfwAllowed === false;
   const strictSfw = cfg.booru?.strictSfw !== false;
   const r18Tip = nsfwOff
     ? (strictSfw ? '，已过滤 R-18/R-18G/R-15 内容' : '，已过滤 R-18/R-18G 内容')

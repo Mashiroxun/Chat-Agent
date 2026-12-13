@@ -95,7 +95,7 @@ test('市场安装：pending 成功时按钮离线也重画列表，不停在「
   const pending = slice(src, 'if (r?.pending) {', "// ③' 兼容性回执");
   assert.ok(pending.includes('if (!btn.isConnected)'), 'pending 分支要判断按钮是否已离线');
   const block = slice(pending, 'if (!btn.isConnected)', '直接跳到 harness');
-  assert.ok(block.includes('renderMarketList(kind)'), '离线时必须重画列表恢复真实按钮态');
+  assert.ok(block.includes('renderMarketList(kind, { keepScrollTop: keepTop })'), '离线时必须重画列表恢复真实按钮态');
   assert.ok(block.includes('listEl.scrollTop = keepTop'), '重画要保住滚动位置');
 });
 

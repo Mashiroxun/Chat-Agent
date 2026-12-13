@@ -51,5 +51,9 @@ test('渲染：最新版 body 不折叠，没有截断行和「展开全部」�
 
 test('旧版本仍可折叠查看，但默认只有最新版展开', () => {
   assert.match(src, /sr-vh--toggle/);
-  assert.match(src, /<details class="sr-history">/);
+  // 2026-12-12：历史版本改为懒渲染（首次展开才注入 1400+ 节点，消除切回会话页的卡顿），
+  // sr-history details 仍在，只多了 data-lazy-history 标记。
+  assert.match(src, /<details class="sr-history" data-lazy-history="1">/);
+  assert.match(src, /pendingHistoryHtml/, '历史内容要暂存待展开时注入');
+  assert.match(src, /insertAdjacentHTML\('beforeend', pendingHistoryHtml\)/, '展开时才注入节点');
 });

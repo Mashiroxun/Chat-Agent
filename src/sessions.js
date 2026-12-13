@@ -117,6 +117,9 @@ export class SessionRegistry {
     this.index = [];   // [{ id, chatKey, startedAt, endedAt, status, outcome, usage, trigger, model, promptChars }]
     this.current = new Map(); // id -> session object（运行中的在内存里）
     this.chatDir = new Map(); // chatKey -> 最近一次会话时间（持久花名册，见 CHAT_DIR_FILE 注释）
+    // id -> 文件 (mtimeMs,size) 指纹：索引缓存是摘要快照，后台对账要用它发现
+    // “文件还在、内容已变”的已有条目（只按文件存在性过滤会永久保留旧状态）。
+    this.indexStamps = new Map();
     // 花名册读失败（非 ENOENT）时置位：本次运行只读，绝不整份覆盖磁盘上的旧表。
     this.chatDirDegraded = false;
     // 花名册损坏（空/NUL/坏 JSON）：隔离后从会话索引重建，不进入永久只读。
@@ -270,6 +273,14 @@ export class SessionRegistry {
     return null;
   }
 
+  /** 会话文件的轻量版本号；stat 失败返回空串（不缓存/不比较）。 */
+  #stampOfFile(id) {
+    try {
+      const st = fs.statSync(sessionFile(id));
+      return `${st.mtimeMs}:${st.size}`;
+    } catch { return ''; }
+  }
+
   #loadIndex() {
     // ── 快路径：读索引缓存（单文件，毫秒级）──
     // 缓存条目 = 磁盘上全部会话的 summary；启动直接用它当 this.index，
@@ -288,7 +299,14 @@ export class SessionRegistry {
         // 2277 个会话文件时就是 500 万次字符串比较（纯浪费在主进程启动路径上）。
         const diskSet = new Set(diskFiles);
         // 只保留磁盘上确实存在的条目（外部删了文件/清理脚本跑过）
-        this.index = cached.entries.filter((e) => e?.id && diskSet.has(`${e.id}.json`));
+        this.index = [];
+        for (const e of cached.entries) {
+          if (!e?.id || !diskSet.has(`${e.id}.json`)) continue;
+          if (e.fileStamp) this.indexStamps.set(String(e.id), String(e.fileStamp));
+          // fileStamp 是缓存专用的版本字段，不能漏进 /api/sessions 的摘要。
+          const { fileStamp, ...summary } = e;
+          this.index.push(summary);
+        }
         // 磁盘上有、缓存里没有的文件（缓存之后新产生的）→ 同步补读
         // 通常很少（上次运行结束到缓存写入之间的窗口），大量缺失走后台
         const missing = diskFiles.filter((f) => !cachedIds.has(f.replace(/\.json$/, '')));
@@ -298,6 +316,7 @@ export class SessionRegistry {
         } else if (missing.length > 200) {
           // 大量缺失（换数据目录/缓存超老）：直接走慢路径全量读
           this.index = [];
+          this.indexStamps.clear();
           this.#loadAll(diskFiles);
         } else {
           this.#sortIndex();
@@ -325,6 +344,11 @@ export class SessionRegistry {
     try {
       const data = JSON.parse(fs.readFileSync(path.join(SESSIONS_DIR, file), 'utf8'));
       if (!data?.id) return;
+      // 索引缓存可能比节流落盘的会话文件更新（尤其 sideEffects 是在工具成功后
+      // 才内存递增的）。保留两者较大值，避免重启对账把"已做过对外动作"抹掉。
+      const prevSummary = this.index.find((e) => String(e?.id) === String(data.id));
+      const fromSummary = normalizeSideEffects(prevSummary?.sideEffects);
+      if (fromSummary > normalizeSideEffects(data.sideEffects)) data.sideEffects = fromSummary;
       if (zombieScan && (data.status === 'running' || data.status === 'waiting')) {
         // 僵尸会话回收：进程上次退出时正在运行/等待的会话，运行循环已不存在，
         // 状态却停留在 running/waiting —— UI 里既不结束也无法中止（中止按钮
@@ -344,7 +368,14 @@ export class SessionRegistry {
           }
         } catch (e) { logger.error('sessions', `僵尸会话 ${data.id} 写回异常：${String(e?.message ?? e)}`); }
       }
-      this.index.push(this.#summary(data));
+      // 已存在条目按 id 原地替换：后台对账发现“文件还在但内容变了”时会重读同一文件，
+      // 不能再 push 一条重复摘要。启动慢路径 index 为空，行为不变。
+      const summary = this.#summary(data);
+      const idx = this.index.findIndex((e) => String(e?.id) === String(data.id));
+      if (idx >= 0) this.index[idx] = summary;
+      else this.index.push(summary);
+      const stamp = this.#stampOfFile(data.id);
+      if (stamp) this.indexStamps.set(String(data.id), stamp);
     } catch (error) {
       // r92：坏文件不能无声跳过 —— 那意味着这条会话从索引里静默消失，
       // 用户看不到任何迹象。至少留一行日志供排障。
@@ -376,20 +407,31 @@ export class SessionRegistry {
       // SESSIONS_DIR 之外的文件并把外部内容带进索引。
       try {
         const data = JSON.parse(fs.readFileSync(sessionFile(entry.id), 'utf8'));
-        if (!data?.id || (data.status !== 'running' && data.status !== 'waiting')) continue;   // 文件已被外部改写
-        data.status = 'aborted';
-        data.endedAt = data.endedAt ?? Date.now();
-        data.abortedOnBoot = true;   // 标记来源，UI/排障能分清"用户中止"和"重启遗留"
-        // 原子写（2026-10-07）：启动扫描路径上尤其不能用裸 writeFileSync ——
-        // 中断/崩溃会留下截断的会话文件，之后 #loadOne 的 catch 会静默跳过它
-        // → 该会话在索引里**永久消失**（reconcileInBackground 也读不回来，文件已坏）。
-        try {
-          if (!atomicWriteSessionFile(entry.id, data)) {
-            logger.error('sessions', `僵尸会话 ${data.id} 的 aborted 状态写回失败（磁盘满/被占用），本次只在内存生效`);
-          }
-        } catch (e) { logger.error('sessions', `僵尸会话 ${data.id} 写回异常：${String(e?.message ?? e)}`); }
-        const idx = this.index.findIndex((e) => e.id === data.id);
-        if (idx >= 0) this.index[idx] = this.#summary(data);
+        if (!data?.id) continue;
+        // 即使文件已经不是 running/waiting（例如缓存里是旧 running、磁盘已 done），
+        // 也要把索引摘要同步成文件真值 —— 否则旧摘要会一直显示错误的终态/用量。
+        if (data.status === 'running' || data.status === 'waiting') {
+          data.status = 'aborted';
+          data.endedAt = data.endedAt ?? Date.now();
+          data.abortedOnBoot = true;   // 标记来源，UI/排障能分清"用户中止"和"重启遗留"
+          // 原子写（2026-10-07）：启动扫描路径上尤其不能用裸 writeFileSync ——
+          // 中断/崩溃会留下截断的会话文件，之后 #loadOne 的 catch 会静默跳过它
+          // → 该会话在索引里**永久消失**（reconcileInBackground 也读不回来，文件已坏）。
+          try {
+            if (!atomicWriteSessionFile(entry.id, data)) {
+              logger.error('sessions', `僵尸会话 ${data.id} 的 aborted 状态写回失败（磁盘满/被占用），本次只在内存生效`);
+            }
+          } catch (e) { logger.error('sessions', `僵尸会话 ${data.id} 写回异常：${String(e?.message ?? e)}`); }
+        }
+        const idx = this.index.findIndex((e) => String(e.id) === String(entry.id));
+        if (idx >= 0) {
+          const merged = { ...data, id: entry.id };
+          const fromSummary = normalizeSideEffects(entry.sideEffects);
+          if (fromSummary > normalizeSideEffects(merged.sideEffects)) merged.sideEffects = fromSummary;
+          this.index[idx] = this.#summary(merged);
+        }
+        const stamp = this.#stampOfFile(entry.id);
+        if (stamp) this.indexStamps.set(String(entry.id), stamp);
       } catch { /* 跳过坏文件 */ }
     }
   }
@@ -412,7 +454,15 @@ export class SessionRegistry {
     if (this.dataWiped) return;   // 重置数据后不要再把缓存文件创建回来
     try {
       const currentIds = new Set(this.current.keys());
-      const entries = this.index.filter((e) => !currentIds.has(e.id));
+      const entries = this.index
+        .filter((e) => !currentIds.has(e.id))
+        .map((e) => {
+          // 写入时顺手记文件版本；后台对账靠它区分“文件还在”与“文件内容已变”。
+          // 优先用 #persist/#loadOne 已记的指纹，避免每 5 秒对全部会话 statSync。
+          const stamp = this.indexStamps.get(String(e.id)) || this.#stampOfFile(e.id);
+          if (stamp) this.indexStamps.set(String(e.id), stamp);
+          return stamp ? { ...e, fileStamp: stamp } : { ...e };
+        });
       atomicWriteText(INDEX_CACHE_FILE, JSON.stringify({ version: INDEX_CACHE_VERSION, savedAt: Date.now(), entries }));
     } catch { /* 写缓存失败不影响功能 */ }
   }
@@ -457,6 +507,7 @@ export class SessionRegistry {
     this.index = [];
     this.current.clear();
     this.chatDir.clear();
+    this.indexStamps.clear();
     this.chatDirDegraded = true;
     this.chatDirCorrupt = false;
     for (const f of [INDEX_CACHE_FILE, CHAT_DIR_FILE]) {
@@ -477,20 +528,42 @@ export class SessionRegistry {
       setImmediate(() => {
         try {
           const diskFiles = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith('.json'));
-          const known = new Set(this.index.map((e) => `${e.id}.json`));
+          const known = new Map(this.index.map((e) => [`${e.id}.json`, e]));
           let changed = false;
+          let stampsChanged = false;
           for (const f of diskFiles) {
-            if (known.has(f)) continue;
-            // 缓存里没有的新文件（上一进程运行后期产生的）
-            this.#loadOne(f, /* zombieScan */ true);
-            changed = true;
+            const entry = known.get(f);
+            if (!entry) {
+              // 缓存里没有的新文件（上一进程运行后期产生的）
+              this.#loadOne(f, /* zombieScan */ true);
+              changed = true;
+              continue;
+            }
+            // 运行中的会话文件正被 #persist 管理，后台读取没有意义，也可能撞上半份状态。
+            if (this.current.has(entry.id)) continue;
+            const stamp = this.#stampOfFile(entry.id);
+            if (!stamp) continue;
+            const prev = this.indexStamps.get(String(entry.id));
+            if (!prev) {
+              // 老缓存没有 fileStamp：先记基线；下一次缓存写入会把它持久化。
+              this.indexStamps.set(String(entry.id), stamp);
+              stampsChanged = true;
+            } else if (prev !== stamp) {
+              // 文件还在但内容变了（手动重试复用 id、外部导入、上次缓存写失败）：
+              // 重新读文件并原地替换摘要，不能因为“文件存在”就继续相信缓存。
+              this.#loadOne(f, /* zombieScan */ true);
+              changed = true;
+            }
           }
           // 缓存里有、磁盘上没有的（外部删除）→ 摘掉
           const diskSet = new Set(diskFiles);
           const filtered = this.index.filter((e) => diskSet.has(`${e.id}.json`));
           if (filtered.length !== this.index.length) { this.index = filtered; changed = true; }
-          if (changed) {
-            this.#sortIndex();
+          for (const id of [...this.indexStamps.keys()]) {
+            if (!diskSet.has(`${id}.json`)) this.indexStamps.delete(id);
+          }
+          if (changed || stampsChanged) {
+            if (changed) this.#sortIndex();
             this.#writeIndexCache();
           }
         } catch { /* 对账失败保持现状 */ }
@@ -520,6 +593,10 @@ export class SessionRegistry {
       sentCount: Array.isArray(s.sent)
         ? s.sent.length
         : (Number(s.outcome?.sent) || 0),
+      // 2026-12-06：拍一拍/表情/撤回/转发/提醒等对外动作计数。它不写 session.sent，
+      // 但失败会话重试会重复执行；必须进索引缓存，重启后（会话文件还停在工具调用
+      // 前的旧快照时）retrySession 仍能拦住。
+      sideEffects: normalizeSideEffects(s.sideEffects),
       usage: s.usage ?? null,
       model: s.model ?? '',
       trigger: s.triggerSummary ?? '',
@@ -553,6 +630,7 @@ export class SessionRegistry {
       toolCallCounts: Object.create(null),     // 按工具名的累计次数（跨重试不清，遥测增量用）
       messages: [],                            // OpenAI 消息序列（含工具调用与结果）
       sent: [],                                // 实际发出的每一条
+      sideEffects: 0,                          // 不可撤销的对外动作数（拍一拍/提醒等，见 #summary）
       feedbacks: [],
       finishReason: null,
       error: null,
@@ -577,6 +655,12 @@ export class SessionRegistry {
     }
     try {
       const data = JSON.parse(fs.readFileSync(sessionFile(id), 'utf8'));
+      // 2026-12-06：sideEffects 只增不减。会话文件可能停在工具调用前的节流快照，
+      // 而索引缓存里有更新值（update() 每次都刷新摘要）—— 重启后取二者的 max，
+      // 否则 retrySession 会以为"什么都没做过"，把拍一拍/提醒再执行一遍。
+      const idx = this.index.find((e) => String(e?.id) === String(id));
+      const fromSummary = normalizeSideEffects(idx?.sideEffects);
+      if (data && fromSummary > normalizeSideEffects(data.sideEffects)) data.sideEffects = fromSummary;
       return data;
     } catch {
       return null;
@@ -606,6 +690,33 @@ export class SessionRegistry {
       if (idx >= 0) this.index[idx] = this.#summary(s);
     }
     return s ?? null;
+  }
+
+  /**
+   * 按 densify 的 id 映射重写某个会话的 trigger id（2026-12-04 NEW-07）。
+   *
+   * 原实现写在 routes/sessions.js 里，用 `Array.isArray(item.trigger)` 判断 ——
+   * 但 listSummaries() 返回的是 #summary()，其中 trigger 字段是字符串
+   * triggerSummary，条件恒假，整段是死代码；而且即便条件成立，update() 对
+   * 已结束会话也是空操作（不在 current 里），根本不会落盘。
+   * 所以收进这里：运行中的走 update()，已结束的直接读文件、改、写回。
+   */
+  remapTriggerIds(id, idMap) {
+    const mapId = (m) => {
+      const nid = idMap.get(Number(m?.id));
+      return nid === undefined ? m : { ...m, id: nid };
+    };
+    const live = this.current.get(id);
+    if (live) {
+      if (!Array.isArray(live.trigger)) return false;
+      live.trigger = live.trigger.map(mapId);
+      this.update(id);
+      return true;
+    }
+    const onDisk = this.get(id);
+    if (!onDisk || !Array.isArray(onDisk.trigger)) return false;
+    onDisk.trigger = onDisk.trigger.map(mapId);
+    return atomicWriteSessionFile(id, onDisk);
   }
 
   /** 设置运行中的活动状态（思考/调用工具）并广播。 */
@@ -667,6 +778,7 @@ export class SessionRegistry {
     if (s && s.status !== 'waiting') return false;
     this.current.delete(id);
     this._lastPersistAt?.delete(id);   // r92：节流时间戳随会话删除清理（finish 有，这里原先漏了）
+    this.indexStamps.delete(String(id));
     const before = this.index.length;
     this.index = this.index.filter((e) => e.id !== id);
     try {
@@ -679,7 +791,14 @@ export class SessionRegistry {
         try { appendUsageLedger(this.#ledgerSourceOfFile(id)); } catch { /* 兜底失败不阻塞删除 */ }
         fs.unlinkSync(f);
       }
-    } catch { /* ignore */ }
+    } catch (error) {
+      // 2026-12-05 加固：原先这里是 `catch { /* ignore */ }`，删文件失败**连日志都没有**。
+      //   QA 实测后果：索引里那一行已经消失、磁盘文件却残留，重启时被 #loadOne 的僵尸回收
+      //   改判 aborted —— 用户看到一条"从没见过的幽灵会话"，且排障时日志里查不到任何线索。
+      //   ⚠️ 只补日志，**不改行为**：照 N-1 那样"失败就保留索引项"在 discard 上更糟 ——
+      //   丢弃的本意就是让这条 waiting 行立刻消失，留着会变成永远不清的僵尸行。
+      logger.warn('sessions', `丢弃等待中会话 ${id} 时删除文件失败（${error?.code || (error?.message ?? error)}），重启后该条会被僵尸回收改判 aborted`);
+    }
     this.#scheduleIndexCacheWrite();
     return this.index.length < before;
   }
@@ -688,34 +807,102 @@ export class SessionRegistry {
    * 主动删除一条会话记录（含已结束的）。
    * 与 discard 的区别：discard 只允许删"等待中"的（保护用量记录）；
    * remove 是用户主动清理历史，允许删任何状态，但**不删正在运行的**（那会丢账）。
-   * @returns {boolean} 是否真的删了
+   * @returns {{ok: boolean, error?: string}}
+   *   ok=false 时 error 说明原因（不存在/运行中/文件删不掉）。
+   *   **文件系统层面失败**（sessionFile() 抛错，或 unlinkSync 抛错）时不动内存：
+   *   索引、current、节流时间戳、索引缓存一个字段都不改 —— 界面那一行还在、可以重试，
+   *   重启也会按磁盘文件回来，必须如实上报。
+   *   ⚠️ 窄边界例外（与旧版一致，有意保留）：**文件本来就不存在**时按"已删除"处理，
+   *   仍会摘索引/删 current —— 否则索引里会留下永远删不掉的幽灵行（磁盘没文件的条目
+   *   本就该消失）。这类调用返回 ok:true（索引里有）或 ok:false（两处都没有=会话不存在）。
+   *   ⚠️ 非法 id **不跳过**：sessionFile() 抛错会被统一失败分支接住并如实返回
+   *   `{ok:false, error:'删除失败（文件被占用或只读）：非法会话 id'}`，因为调用方
+   *   明确指名要删这一条，假装成功只会留下"删不掉又不报错"的条目。
+   *   （"跳过非法 id"只发生在 clearFinished —— 那里是批量清理，一条脏数据不该
+   *   让整次清空永远 409。）
    */
   remove(id) {
-    if (!id) return false;
+    if (!id) return { ok: false, error: '缺少会话 id' };
     const s = this.current.get(id);
     // 正在运行的会话不能删（usage 还在累加，删了账就乱了）；等待中的可以
-    if (s && s.status === 'running') return false;
-    this.current.delete(id);
-    this._lastPersistAt?.delete(id);   // r92：节流时间戳随会话删除清理（finish 有，这里原先漏了）
-    const before = this.index.length;
-    this.index = this.index.filter((e) => e.id !== id);
+    if (s && s.status === 'running') return { ok: false, error: '该会话正在运行，不能删除' };
+    // 2026-12-05 修（第十三轮 N-1，P2「单条删除也先摘索引」）：**先把文件删掉，成功后才动索引**。
+    //   旧实现一进方法就 current.delete / index.filter / _lastPersistAt.delete，然后才 unlink：
+    //   文件删不掉时虽然如实回了 409，但界面上那一行**已经消失**，用户无从重试；
+    //   重启后 #loadIndex 又按磁盘文件把它读回来 —— 与 D-1 完全同族（上轮只修了批量清空）。
+    //   现在失败分支不碰 current / index / _lastPersistAt / 索引缓存中的任何一个。
+    let deleted = false;
+    let failReason = '';
+    let file = null;
     try {
-      const f = sessionFile(id);
-      if (fs.existsSync(f)) {
-        // ⚠️（2026-10-17）与 #pruneFiles 同理：删之前先补账本。
-        //    用户主动清历史，不该让"真花掉的 token"从用量统计里消失。
-        //    appendUsageLedger 按 id 幂等，结束态落盘时通常已入账。
-        try { appendUsageLedger(this.#ledgerSourceOfFile(id)); } catch { /* 兜底失败不阻塞删除 */ }
-        fs.unlinkSync(f);
+      file = sessionFile(id);
+    } catch (error) {
+      failReason = this.#deleteFailReason(error);   // 非法 id 也只记原因，不碰索引
+    }
+    if (!failReason) {
+      try {
+        if (fs.existsSync(file)) {
+          // ⚠️（2026-10-17）与 #pruneFiles 同理：删之前先补账本。
+          //    用户主动清历史，不该让"真花掉的 token"从用量统计里消失。
+          //    appendUsageLedger 按 id 幂等，结束态落盘时通常已入账。
+          try { appendUsageLedger(this.#ledgerSourceOfFile(id)); } catch { /* 兜底失败不阻塞删除 */ }
+          fs.unlinkSync(file);
+          deleted = true;
+        }
+      } catch (error) {
+        failReason = this.#deleteFailReason(error);
       }
-    } catch { /* ignore */ }
+    }
+    if (failReason) {
+      logger.error('sessions', `删除会话 ${id} 的文件失败（${failReason}）—— 磁盘仍在，重启后会重新出现；请关闭占用该文件的程序后重试`);
+      // 回给界面的只给错误码：完整 message 带本机绝对路径，按项目口径不越过 HTTP 边界。
+      return { ok: false, error: `删除失败（文件被占用或只读）：${failReason.split('：')[0]}` };
+    }
+    // —— 走到这里说明文件已删除（或本来就没有文件），此时才摘索引 ——
+    const existedInIndex = this.index.some((e) => e.id === id);
+    // 2026-12-05 加固：unlink 成功后这几步目前不会抛，但一旦将来插进可抛操作（同步日志、
+    //   事件广播…），就会留下"文件已删、索引还在"的半状态 —— 当前进程里那条幽灵行点删除
+    //   才会消失，用户会以为删除失败。这里兜住：记日志，但**仍返回 ok:true**（文件确实
+    //   删掉了，这是事实；回 409 会诱导用户反复重试一个已经不存在的东西）。
+    try {
+      this.current.delete(id);
+      this._lastPersistAt?.delete(id);   // r92：节流时间戳随会话删除清理（finish 有，这里原先漏了）
+      this.index = this.index.filter((e) => e.id !== id);
+      this.indexStamps.delete(String(id));
+    } catch (error) {
+      logger.error('sessions', `会话 ${id} 的文件已删除，但索引更新失败（${error?.message ?? error}），重启后会按磁盘对账`);
+    }
     this.#scheduleIndexCacheWrite();
-    return this.index.length < before;
+    // id 不在索引但磁盘确实删掉了文件 → 也算成功；两样都没有 → 会话不存在。
+    return { ok: existedInIndex || deleted };
+  }
+
+  /**
+   * 把删除会话文件时的异常压成「短码：原因复述」。
+   *
+   * D-5 / N-4（2026-12-05）：`new Error()` 的 name 就是 'Error'，把它当短码等于给用户看
+   *   「删除失败（文件被占用或只读）：Error」—— 既没信息量又误导（不一定是占用）。
+   *   正则必须覆盖任意驼峰构造器名（MyCustomError / TypeError / RangeError …），
+   *   只保留真正"像错误码"的 name（如 'AbortError' 之外的自定义短码）。
+   *   对外文案只取冒号前这一段，完整 message 带本机绝对路径，不越过 HTTP 边界。
+   */
+  #deleteFailReason(error) {
+    const errName = String(error?.name || '');
+    const nameIsCode = errName && !/^[A-Za-z]*Error$/.test(errName);
+    const code = error?.code
+      || (String(error?.message || '').startsWith('非法会话 id') ? '非法会话 id' : (nameIsCode ? errName : '删除失败'));
+    return `${code}：${error?.message ?? error}`;
   }
 
   /**
    * 清空全部已结束的会话记录（保留正在运行/等待的）。
-   * @returns {number} 删掉了多少条
+   * @returns {{removed: number, failed: number, failedIds: string[], failedIdsTruncated: boolean}}
+   *   failed>0 表示有会话文件没删掉（占用/只读），它们**仍留在索引里**且重启后会重新
+   *   出现；removed 只统计真正删掉（或本来就没有文件）的条目，两者不重叠。
+   *   failedIds 最多列 8 条（避免 409 body 无限大），超出时 failedIdsTruncated=true ——
+   *   调用方**不能只按 failedIds 重试**（会漏掉后面的；这些条目本来就还在索引里，
+   *   下一次"清空"会一起重试）。
+   *   索引里 id 非法的脏条目：跳过 + warn、不计 failed、也不再保留（无法确定文件，留着只会每次清空都 warn）。
    */
   clearFinished() {
     const keepIds = new Set();
@@ -723,11 +910,12 @@ export class SessionRegistry {
       if (s && (s.status === 'running' || s.status === 'waiting')) keepIds.add(id);
     }
     let removed = 0;
-    const remaining = [];
+    let failed = 0;
+    const failedIds = [];
+    const failedSet = new Set();   // 删失败：留在索引里（保持原位置）
+    const dropIds = new Set();     // id 非法、无法确定文件的脏条目：丢弃
     for (const e of this.index) {
-      if (keepIds.has(e.id)) { remaining.push(e); continue; }
-      removed++;
-      this._lastPersistAt?.delete(e.id);   // r92：节流时间戳随会话删除清理
+      if (keepIds.has(e.id)) continue;
       // ⚠️（2026-10-17 N8）**删文件之前必须先补账本**。
       //    账本是会话文件之外唯一能给出"这天花了多少"的长期凭据，
       //    而 app.js 的 aggregateDayFromArchive / authoritativeGapForDay 会用它
@@ -737,14 +925,53 @@ export class SessionRegistry {
       //    才会真正补上一行。反过来看，这段代码让界面那句
       //    "不影响用量统计的历史数据"从**空话**变成了**事实**。
       try { appendUsageLedger(this.#usageSourceOf(e)); } catch { /* 兜底失败不阻塞清理 */ }
+      // 2026-12-05 修（NEW-P2-003 / 第十三轮 D-1）：单条删除失败不能静默跳过 —— 否则界面报
+      //   "已清空"，重启后这些会话又被 #loadIndex/reconcileInBackground 读回来。
+      let file = null;
       try {
-        const f = sessionFile(e.id);
-        if (fs.existsSync(f)) fs.unlinkSync(f);
-      } catch { /* ignore */ }
+        file = sessionFile(e.id);
+      } catch (error) {
+        // 索引里的脏条目（id 非法，多半来自被外部改写的索引缓存）：没有对应文件可删，
+        // 丢掉即可，不算"删除失败"—— 否则一条脏数据会让整个"清空"永远回 409。
+        logger.warn('sessions', `清空时跳过一条 id 非法的索引项：${String(e?.id ?? '').slice(0, 40)}（${error?.message ?? error}）`);
+        dropIds.add(e.id);
+        continue;
+      }
+      // 2026-12-05 修（第十三轮 D-1，P2「二次清空假成功」）：**先删成功再摘索引**。
+      //   旧实现一进循环就 `removed++` 并把条目排除在 remaining 之外，然后才 unlink；
+      //   文件删不掉时该条目已经从 this.index 里消失 —— 用户照提示重试一次，这次循环
+      //   根本看不到它，于是返回 {removed:0,failed:0} → 路由回 200 {ok:true}，
+      //   而磁盘文件仍在、重启后会话复活（QA 实测：第 1 次 409 {removed:2,failed:1}，
+      //   第 2 次 200 {ok:true,removed:0}）。
+      //   现在：只有 unlink 成功（或本来就没有文件）才计入 removed 并摘除；
+      //   抛错的条目 push 回 remaining，下次清空仍会看到它、仍会如实报 409。
+      try {
+        if (fs.existsSync(file)) fs.unlinkSync(file);
+      } catch (error) {
+        failed += 1;
+        // 2026-12-05 加固：只列前 8 条（409 body 不能无上限），但必须把"还有更多"这个
+        //   事实带出去（failedIdsTruncated）—— 否则前端/上层按 failedIds 重试会漏条目。
+        if (failedIds.length < 8) failedIds.push(e.id);
+        failedSet.add(e.id);   // 留在索引里，下次清空仍会重试并如实上报
+        logger.error('sessions', `清空已结束会话时删除 ${e.id} 失败（${error?.code || (error?.message ?? error)}），该会话重启后会重新出现`);
+        continue;
+      }
+      removed += 1;
+      this._lastPersistAt?.delete(e.id);   // r92：节流时间戳随会话删除清理（仅删除成功时）
     }
-    this.index = remaining;
+    // 2026-12-05 加固（原本记作「第十三轮 N-2 修复」，**经 QA 复验为误报**）：
+    //   旧写法（循环内 `remaining.push`）在幸存的条目之间**本来就保持原相对顺序** ——
+    //   当时观察到的「运行中的会话被挤到末尾」，其实是拿"幸存者"跟"删除前的全量列表"
+    //   比位置（aaa/eee 被删掉后，ddd 本来就在最后）。这里改成按原索引顺序 filter，
+    //   行为等价，但把「保留项先收集、失败项后追加」这种将来容易写错的形状挡掉：
+    //   那种写法下顺序会变成 [删不掉…, 运行中…]，运行中的会话被挤到末尾。
+    //   语义不变：keepIds（运行中/等待中）与 failedSet（删不掉）保留，dropIds（脏 id）丢弃，
+    //   其余（已成功删除）消失。
+    this.index = this.index.filter((e) => !dropIds.has(e.id) && (keepIds.has(e.id) || failedSet.has(e.id)));
     this.#scheduleIndexCacheWrite();
-    return removed;
+    // failedIds 被截断时（10 条删不掉只列 8 个）必须让调用方知道"还有更多"，
+    // 否则按 failedIds 逐条重试会漏掉后面那些。
+    return { removed, failed, failedIds, failedIdsTruncated: failed > failedIds.length };
   }
 
   /**
@@ -907,7 +1134,9 @@ export class SessionRegistry {
       + Math.max(0, (Number(s.webSearchCount) || 0) - (Number(billed?.webSearchCount) || 0));
     // r92（R78-6）：统一走 atomic-write（tmp 带 pid + 被锁目标短退避重试），
     // 不再在本文件里手写一份 rename —— 与 store / migrate / reminders 口径一致。
-    if (!atomicWriteText(todayFile, JSON.stringify(data))) return;
+    // 2026-12-13（L3）：today 的写入挪到累计账本读取成功之后再执行（见下方）。
+    // 旧顺序先写 today、再读 totals；totals 一次 EBUSY 会让本次结算半途而废，
+    // today 已加 delta 但 billedUsage 没更新，重试时同一笔再算一遍（120 → 220）。
 
     // 累计总量（匿名遥测的唯一数据源：调用次数 + 三档 token 数，无任何身份信息）
     // 2026-11-15：本文件首次创建 = 该安装第一次产生真实用量。写成功后立刻上报一次，
@@ -917,7 +1146,18 @@ export class SessionRegistry {
       const tPath = path.join(DATA_DIR, 'telemetry-totals.json');
       const totalsFirstWrite = !fs.existsSync(tPath);
       let t = { calls: 0, promptTokens: 0, completionTokens: 0, totalTokens: 0, toolCounts: {} };
-      try { t = { ...t, ...JSON.parse(fs.readFileSync(tPath, 'utf8')) }; } catch { /* 首次 */ }
+      // 2026-12-04（NEW-06）：文件**存在**但读不出来（EBUSY / EACCES / 内容损坏）
+      //   不能当成"首次"—— 旧写法 catch 后沿用零骨架，随后把零骨架 + 本次增量
+      //   写回，终身累计（calls/tokens/toolCounts）被永久清零，_imports 去重指纹
+      //   也一起丢，之后重复导入会再加一遍。这里读失败就抛给外层跳过本次写入，
+      //   保留原文件，下次 finish 再试（与 usage-today 的"读失败不覆盖"同口径）。
+      if (!totalsFirstWrite) {
+        try {
+          t = { ...t, ...JSON.parse(fs.readFileSync(tPath, 'utf8')) };
+        } catch (e) {
+          throw new Error(`telemetry-totals 读取失败，本次跳过累计写入：${e?.message ?? e}`);
+        }
+      }
       // ⚠️ calls 的口径是「LLM 调用次数」（与用量页一致：带 token 用量的 raw 条目数），
       //    不是会话数；与 telemetry.js 的重建逻辑保持同一算法。
       //    重试归档的调用也要计入（那些 raw 已被 messages=[] 清掉，不数就少记）。
@@ -952,6 +1192,10 @@ export class SessionRegistry {
         const inc = Math.max(0, n - (Number(billedTools[name]) || 0));
         if (inc > 0) t.toolCounts[name] = (t.toolCounts[name] || 0) + inc;
       }
+      // 2026-12-13（L3）：两个账本都准备好再落盘。先写 today；若 totals 写失败，
+      // 下面的补偿会把 today 还原到结算前。totals 读取失败则根本不会走到这里，
+      // today 保持原样，下次 finish 重新结算同一笔，不会重复。
+      if (!atomicWriteText(todayFile, JSON.stringify(data))) return;
       // 原子写（2026-10-07）：原先是裸 writeFileSync，中途被杀会留下截断文件。
       // 而 loadTotals() 对损坏的兜底是**全量重扫sessions/**（实测 185MB / 1963 文件
       // 要 20+ 秒同步阻塞），反复损坏会把启动拖垮；且重建只统计磁盘上还留着的会话，
@@ -975,7 +1219,11 @@ export class SessionRegistry {
           console.error('[sessions] usage-today.json 回滚也失败：本次 delta 可能在下次 finish 重算，请检查磁盘权限/空间');
         }
       }
-    } catch { /* 遥测记账失败不影响主流程 */ }
+    } catch (e) {
+      // 遥测记账失败不影响主流程，但必须留痕 —— NEW-06 就是"读失败被当成首次、
+      //   静默把终身累计清零"，没有日志时完全无法察觉。
+      logger.warn('sessions', `遥测累计账本结算失败（本次跳过，原文件保留）：${e?.message ?? e}`);
+    }
     // 只在 totals 确实首次写成功时触发：写失败时 loadTotals() 读不到数据，发了也白发。
     // reportOnFirstUsage 内部 fire-and-forget，绝不阻塞会话结束主流程。
     if (justCreatedTotals) void reportOnFirstUsage();
@@ -1080,7 +1328,8 @@ export class SessionRegistry {
       // "成功"路径：终态会话静默不落盘、重启后从会话页消失；手动重试还会把
       // usage 二次结算（billedUsage 基线只在内存）。同文件 753 行与 store.js 都
       // 检查了返回值，唯独这里漏（回归型缺口）。
-      if (!atomicWriteText(sessionFile(s.id), JSON.stringify(s, null, 1))) {
+      const wrote = atomicWriteText(sessionFile(s.id), JSON.stringify(s, null, 1));
+      if (!wrote) {
         console.error(`[sessions] 会话 ${s.id}（${s.chatKey}）落盘失败：磁盘写入未成功（详见 atomic-write 日志）。`
           + '内容仍在内存；若随后重启，该会话可能从会话页消失，其用量也可能被重复结算。');
         // 2026-11-29（S2-9）：把失败挂到索引项上，让前端能显示"本次记录未写入磁盘"，
@@ -1089,6 +1338,9 @@ export class SessionRegistry {
           const item = this.index.find((e) => e && e.id === s.id);
           if (item) item.persistError = '会话记录未能写入磁盘（磁盘满/被占用），重启后可能丢失';
         } catch { /* 索引不可写就只留日志 */ }
+      } else {
+        const stamp = this.#stampOfFile(s.id);
+        if (stamp) this.indexStamps.set(String(s.id), stamp);
       }
     } catch (error) {
       console.error('[sessions] 持久化失败:', error?.message ?? error);
@@ -1100,6 +1352,12 @@ function localDayKey(ts) {
   const d = new Date(ts);
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+/** 非负整数；任何缺失/脏值都归 0（sideEffects 只增不减，读取时取 max）。 */
+function normalizeSideEffects(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
 function triggerEntriesToText(trigger) {

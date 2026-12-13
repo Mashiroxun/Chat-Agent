@@ -3,7 +3,7 @@
 // 本文件由 src/routes.js 拆分而来（2026-11-04，R164）。**handler 代码逐字节原样搬运**，
 // 只换了所在文件与函数外壳 —— 拆分的目的只是把 5248 行的单一函数按域切开，
 // 不改任何一条路由的行为。新增路由请按域放进对应文件，不要再往 routes.js 里堆。
-import { skillRuntimeContext } from './_shared.js';
+import { skillRuntimeContext, configPersistStatus } from './_shared.js';
 import { spawn } from 'node:child_process';
 import { getConfig, updateConfig } from '../config.js';
 import { chatCompletion, chatCompletionWithRetry, resolveApiKey } from '../llm.js';
@@ -195,10 +195,12 @@ export function doctorRoutes(deps, shared) {
         if (!Object.keys(patch).length) return json(res, 400, { ok: false, error: '没有可写入的字段' });
 
         updateConfig({ doctorApi: patch });
+        const persist = configPersistStatus();
         try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         const d = getConfig().doctorApi || {};
         return json(res, 200, {
           ok: true,
+          ...persist,
           config: {
             enabled: d.enabled === true,
             baseUrl: String(d.baseUrl || ''),

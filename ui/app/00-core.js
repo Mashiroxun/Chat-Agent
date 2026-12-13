@@ -8,6 +8,150 @@
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
+/* ── 2026-12-10 可访问性基础工具 ───────────────────────────────────────────
+   1) 表单 label → 控件关联：设置/连接/记忆页大量模板是
+      `<div class="field"><label>名称</label><input id="…"></div>`，没有 for。
+      弹窗层 08-modals 已有一份局部补全；这里做全站版（含动态渲染）。
+   2) 字段级错误：aria-invalid + aria-describedby + role=alert，并聚焦。
+   3) 读屏播报：用于键盘排序等没有视觉 toast 的状态变化。 */
+let __qaFieldSeq = 0;
+
+/** 找 label 后面“唯一”的控件：直接兄弟，或兄弟容器里恰好一个控件。 */
+function __qaNextSiblingControl(lb) {
+  const next = lb.nextElementSibling;
+  if (!next) return null;
+  const sel = 'input:not([type="hidden"]), select, textarea';
+  if (next.matches && next.matches(sel)) return next;
+  if (!next.querySelectorAll) return null;
+  const list = next.querySelectorAll(sel);
+  return list.length === 1 ? list[0] : null;
+}
+
+function qaAssociateFieldLabels(root = document) {
+  const scope = root && root.querySelectorAll ? root : document;
+  const fields = [];
+  if (scope.matches && scope.matches('.field')) fields.push(scope);
+  if (scope.querySelectorAll) scope.querySelectorAll('.field').forEach((f) => fields.push(f));
+  // 1) .field 内：label 与控件直接关联；不再用 WeakSet 永久跳过 ——
+  //    同一 .field 里控件被替换时，下一次调用会把 for 修到新控件（R-05）。
+  for (const f of fields) {
+    const lb = f.querySelector(':scope > label');
+    const ctrl = f.querySelector('input:not([type="hidden"]), select, textarea');
+    if (!lb || !ctrl) continue;
+    if (!ctrl.id) ctrl.id = 'qa-f-' + (++__qaFieldSeq);
+    if (lb.getAttribute('for') !== ctrl.id) lb.setAttribute('for', ctrl.id);
+  }
+  // 2) 非 .field 的兄弟式 label：<label>名称</label><input>，或 label 后跟
+  //    只含一个控件的容器（R-02）。
+  const labels = [];
+  if (scope.matches && scope.matches('label')) labels.push(scope);
+  if (scope.querySelectorAll) scope.querySelectorAll('label').forEach((lb) => labels.push(lb));
+  for (const lb of labels) {
+    const ctrl = __qaNextSiblingControl(lb);
+    if (!ctrl) continue;
+    // 已有 for 且目标存在 → 不动；目标不存在（控件被换掉）→ 修到新控件。
+    const forId = lb.getAttribute('for');
+    if (forId && document.getElementById(forId)) continue;
+    // 隐式包裹（label 里有控件）不重复加 for，原生语义已足够。
+    if (lb.querySelector('input:not([type="hidden"]), select, textarea')) continue;
+    if (!ctrl.id) ctrl.id = 'qa-f-' + (++__qaFieldSeq);
+    lb.setAttribute('for', ctrl.id);
+  }
+}
+
+/** 给一个控件挂字段级错误：就地插入错误文本、标 invalid、聚焦。 */
+function qaFieldError(input, message) {
+  if (!input) return null;
+  const host = input.closest('.field') || input.parentElement;
+  if (!host) return null;
+  let err = host.querySelector(':scope > .qa-field-error');
+  if (!err) {
+    err = document.createElement('div');
+    err.className = 'qa-field-error';
+    err.id = 'qa-field-err-' + (++__qaFieldSeq);
+    err.setAttribute('role', 'alert');
+    // 插到“输入控件所在行”的后面，而不是 .field 最末尾 ——
+    // 添加会话弹窗的 .field 里还有一长串候选列表，错误提示不能沉到列表底部。
+    let anchor = input;
+    while (anchor.parentElement && anchor.parentElement !== host) anchor = anchor.parentElement;
+    if (anchor.parentElement === host) host.insertBefore(err, anchor.nextSibling);
+    else host.appendChild(err);
+  }
+  err.textContent = message || '请检查这一项';
+  input.setAttribute('aria-invalid', 'true');
+  const ids = new Set(String(input.getAttribute('aria-describedby') || '').split(/\s+/).filter(Boolean));
+  ids.add(err.id);
+  input.setAttribute('aria-describedby', [...ids].join(' '));
+  if (!input.__qaErrBound) {
+    input.__qaErrBound = true;
+    input.addEventListener('input', () => qaClearFieldError(input));
+    input.addEventListener('change', () => qaClearFieldError(input));
+  }
+  try { input.focus({ preventScroll: false }); } catch { /* ignore */ }
+  return err;
+}
+
+function qaClearFieldError(input) {
+  if (!input) return;
+  input.removeAttribute('aria-invalid');
+  const ids = String(input.getAttribute('aria-describedby') || '')
+    .split(/\s+/).filter(Boolean).filter((id) => !id.startsWith('qa-field-err-'));
+  if (ids.length) input.setAttribute('aria-describedby', ids.join(' '));
+  else input.removeAttribute('aria-describedby');
+  const host = input.closest('.field') || input.parentElement;
+  host?.querySelector(':scope > .qa-field-error')?.remove();
+}
+
+/** 读屏专用播报（视觉上不可见）。 */
+function qaAnnounce(message) {
+  let el = document.getElementById('qa-sr-live');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'qa-sr-live';
+    el.className = 'qa-sr-only';
+    el.setAttribute('aria-live', 'polite');
+    el.setAttribute('aria-atomic', 'true');
+    document.body.appendChild(el);
+  }
+  el.textContent = '';
+  setTimeout(() => { el.textContent = String(message == null ? '' : message); }, 40);
+}
+
+window.qaAssociateFieldLabels = qaAssociateFieldLabels;
+window.qaFieldError = qaFieldError;
+window.qaClearFieldError = qaClearFieldError;
+window.qaAnnounce = qaAnnounce;
+
+/* 先补首屏，再监听后续 innerHTML 渲染（设置页/连接页/弹窗/记忆页）。 */
+(function initQaFieldLabels() {
+  qaAssociateFieldLabels(document);
+  if (typeof MutationObserver !== 'function') return;
+  const queue = new Set();
+  let scheduled = false;
+  const flush = () => {
+    scheduled = false;
+    const list = [...queue];
+    queue.clear();
+    for (const f of list) qaAssociateFieldLabels(f);
+  };
+  const obs = new MutationObserver((muts) => {
+    for (const m of muts) {
+      for (const n of m.addedNodes) {
+        if (!n || n.nodeType !== 1) continue;
+        // 2026-12-10 复核：除 .field 外，也处理非 .field 的兄弟式 label（R-02）；
+        // 控件晚于 label 插入时，把父容器也排一次，修掉可能过期的 for（R-05）。
+        if (n.matches && n.matches('.field, label')) queue.add(n);
+        if (n.querySelectorAll) n.querySelectorAll('.field, label').forEach((f) => queue.add(f));
+        if (n.matches && n.matches('input, select, textarea') && n.parentElement) queue.add(n.parentElement);
+      }
+    }
+    if (!queue.size || scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(flush);
+  });
+  obs.observe(document.body, { childList: true, subtree: true });
+})();
+
 /**
  * 取第一个"用户可见字符"做头像首字。
  * `String(x).slice(0,1)` 会把 emoji（占 2 个 UTF-16 单元）劈成半个代理对，
@@ -497,13 +641,53 @@ let CONSOLE_AUTH_TOKEN = (() => {
   } catch { return ''; }
 })();
 
+/* ── 配置写入冻结（2026-12-06）：数据重置是全进程范围动作 ────────────────
+   重置接口返回前，其它页面/其它浏览器标签仍可能 POST /api/config，把旧
+   配置写回刚清空的数据目录。冻结由 api() 统一拦截，并通过 BroadcastChannel
+   + localStorage 同步到同一控制台的同源标签页。只在本次页面生命周期内有效：
+   新开的标签页从磁盘读到的已经是重置后的配置，不需要继承冻结状态。 */
+const QA_CONFIG_FREEZE_KEY = 'qqa-config-write-frozen';
+let __qaConfigFreezeChannel = null;
+try {
+  if (typeof BroadcastChannel === 'function') {
+    __qaConfigFreezeChannel = new BroadcastChannel('qqa-config-freeze');
+    __qaConfigFreezeChannel.onmessage = (e) => {
+      if (!e || !e.data || e.data.type !== 'config-write-frozen') return;
+      window.__qaConfigWriteFrozen = e.data.on === true;
+      try { window.dispatchEvent(new CustomEvent('qa-config-freeze-changed', { detail: { on: e.data.on === true } })); } catch { /* ignore */ }
+    };
+  }
+} catch { /* 不支持 BroadcastChannel 时仅本标签页生效 */ }
+function setConfigWriteFrozen(on) {
+  window.__qaConfigWriteFrozen = on === true;
+  try {
+    localStorage.setItem(QA_CONFIG_FREEZE_KEY, on === true ? '1' : '0');
+  } catch { /* 隐私模式 / 存储满：仍广播 */ }
+  try {
+    __qaConfigFreezeChannel?.postMessage({ type: 'config-write-frozen', on: on === true });
+  } catch { /* ignore */ }
+  try { window.dispatchEvent(new CustomEvent('qa-config-freeze-changed', { detail: { on: on === true } })); } catch { /* ignore */ }
+}
+try {
+  window.addEventListener('storage', (e) => {
+    if (e.key !== QA_CONFIG_FREEZE_KEY) return;
+    window.__qaConfigWriteFrozen = e.newValue === '1';
+    try { window.dispatchEvent(new CustomEvent('qa-config-freeze-changed', { detail: { on: e.newValue === '1' } })); } catch { /* ignore */ }
+  });
+} catch { /* ignore */ }
+window.setConfigWriteFrozen = setConfigWriteFrozen;
+
 /**
  * 给 <img>/<video>/<iframe> 这类**不能带请求头**的资源 URL 补 ?token=。
  *
  * 2026-11-23 修（P2）：外部浏览器用 ?token= 打开控制台时，头像/背景/壁纸/插件面板
  * 的请求不带 x-console-token，全部 401。Electron 有主进程 header 注入，所以只有
  * 浏览器模式可见。CONSOLE_MARKER 是 Electron 的占位符，不能当真实令牌发出去。
+ *
+ * 2026-12-11（B-2）：轮换令牌后头像端点 cache-control: private, max-age=604800，
+ * 同一 URL 会吃 7 天本地缓存；每次轮换递增 epoch 并加 _tv 参数强制重新取图。
  */
+let consoleTokenEpoch = 0;
 function withConsoleToken(url) {
   const token = String(CONSOLE_AUTH_TOKEN || '');
   if (!token || token === CONSOLE_MARKER) return String(url ?? '');
@@ -520,6 +704,7 @@ function withConsoleToken(url) {
     const okPrefixes = ['/api/avatar/', '/api/ui-bg', '/api/wallpaper/file'];
     if (!okPrefixes.some((p) => u.pathname.startsWith(p))) return `${u.pathname}${u.search}${u.hash}`;
     u.searchParams.set('token', token);
+    if (consoleTokenEpoch > 0) u.searchParams.set('_tv', String(consoleTokenEpoch));
     return `${u.pathname}${u.search}${u.hash}`;
   } catch { return String(url ?? ''); }
 }
@@ -555,7 +740,19 @@ function patchConsoleIframe(frame) {
     if (typeof origFetch === 'function') {
       w.fetch = function (input, init = {}) {
         const raw = typeof input === 'string' ? input : String(input?.url ?? '');
-        if (!panelScoped(raw)) return origFetch.call(this, input, init);
+        if (!panelScoped(raw)) {
+          // 2026-12-04（NEW-01 纵深）：面板与主控制台同源，能直接读到
+          //   sessionStorage 里的真令牌（浏览器模式没有主进程兜底），
+          //   所以非白名单请求里自带的 x-console-token 一律剥掉再发。
+          try {
+            const h = new w.Headers(init?.headers || {});
+            if (h.has('x-console-token')) {
+              h.delete('x-console-token');
+              return origFetch.call(this, input, { ...init, headers: h });
+            }
+          } catch { /* 头不合法就按原样发 */ }
+          return origFetch.call(this, input, init);
+        }
         const headers = new w.Headers(init.headers || {});
         headers.set('x-console-token', getToken());
         return origFetch.call(this, input, { ...init, headers });
@@ -583,6 +780,17 @@ function patchConsoleIframe(frame) {
         }
         return send.apply(this, args);
       };
+      // 2026-12-04（NEW-01 纵深）：XHR 一旦 setRequestHeader 就删不掉，
+      //   所以在入口处丢弃"非面板范围"自带的控制台令牌（与 fetch 分支同口径）。
+      const setHeader = XHR.prototype.setRequestHeader;
+      if (typeof setHeader === 'function') {
+        XHR.prototype.setRequestHeader = function (name, value) {
+          if (String(name).toLowerCase() === 'x-console-token' && this.__qqaPanelScope !== true) {
+            return;   // 面板范围之外的请求不允许携带控制台令牌
+          }
+          return setHeader.call(this, name, value);
+        };
+      }
     }
   } catch { /* ignore */ }
 }
@@ -604,11 +812,35 @@ try {
 
 function setConsoleAuthToken(token, { broadcast = true } = {}) {
   CONSOLE_AUTH_TOKEN = String(token || '');
+  // B-2：换令牌即换 epoch，让 withConsoleToken() 生成的头像 URL 带上新 _tv，
+  // 绕开头像端点 7 天强缓存；否则签名缓存不清时旧 <img> 仍吃本地缓存。
+  // 测试/嵌入环境可能只切走本函数、没有带上模块级 epoch：此处兜底初始化，
+  // 真实页面里 consoleTokenEpoch 始终存在，行为不变。
+  if (typeof consoleTokenEpoch === 'number') consoleTokenEpoch += 1;
   try {
     if (CONSOLE_AUTH_TOKEN) sessionStorage.setItem('qqa-console-token', CONSOLE_AUTH_TOKEN);
     else sessionStorage.removeItem('qqa-console-token');
   } catch { /* 隐私模式下不阻断轮换 */ }
   try { if (typeof reconnectSSE === 'function') reconnectSSE(); } catch { /* SSE 还没初始化时忽略 */ }
+  // B-2：已渲染的头像 <img> 一次性刷成新 URL，覆盖不归本文件管的视图
+  //（03/04/05/14/15 的头像都是 withConsoleToken() 拼出来后塞进 DOM 的）。
+  try {
+    document.querySelectorAll('img[src*="/api/avatar/"]').forEach((img) => {
+      const raw = img.getAttribute('src') || '';
+      try {
+        const u = new URL(raw, window.location.href);
+        u.searchParams.delete('token');
+        u.searchParams.delete('_tv');
+        img.src = withConsoleToken(`${u.pathname}${u.search}${u.hash}`);
+      } catch { /* 解析不了就跳过，别打断轮换 */ }
+    });
+  } catch { /* 老环境不支持 forEach 就忽略 */ }
+  // B-2：牌堆/叠层的渲染签名不含令牌，必须显式通知它们清缓存重建。
+  try {
+    window.dispatchEvent(new CustomEvent('qa-console-token-changed', {
+      detail: { token: CONSOLE_AUTH_TOKEN, epoch: consoleTokenEpoch }
+    }));
+  } catch { /* ignore */ }
   if (broadcast) {
     try { consoleTokenChannel?.postMessage({ token: CONSOLE_AUTH_TOKEN }); } catch { /* ignore */ }
   }
@@ -722,8 +954,20 @@ function applyUiCustom(ui, opts) {
   const root = document.documentElement;
 
   // 强调色
-  if (isHexColor(u.accent)) root.style.setProperty('--accent', String(u.accent).trim());
-  else root.style.removeProperty('--accent');
+  // 2026-12-04：同时打/清 data-accent-custom 标记。派生色（--accent-hi / --accent-soft /
+  // --pcl-sel / --hint-fg / --btn-hl / --btn-normal，共 110 处引用）由 01-base.css 里的
+  // color-mix 规则按当前 --accent 实时派生 —— 少了这个标记，用户改完强调色后选中态与
+  // 浅色变体仍是固定蓝，界面会出现两套主色（设置页文案承诺的「选中态」也没兑现）。
+  // 默认主题不带此标记，外观零变化。
+  // ⚠️ --topbar-1/2 故意不派生：顶栏文字是白色，跟随亮色强调色后白字对比度会掉到
+  //    1.6–2.6:1（见 01-base.css 该规则的注释）。
+  if (isHexColor(u.accent)) {
+    root.style.setProperty('--accent', String(u.accent).trim());
+    root.setAttribute('data-accent-custom', '1');
+  } else {
+    root.style.removeProperty('--accent');
+    root.removeAttribute('data-accent-custom');
+  }
 
   // 界面底色：只覆盖 --layer-0（--bg 由它派生），卡片仍用 layer-1/2 保持层次
   const bg = isHexColor(u.bgColor) ? String(u.bgColor).trim() : '';
@@ -757,6 +1001,12 @@ function applyUiCustom(ui, opts) {
       catch { return false; }   // 存储被禁/内容坏掉：当作没有壁纸，退回插件兜底
     })();
     const useBg = !!name && !(autoThumb && wpOwnsBg);
+    // 2026-12-06：主页防倒卖水印在“用户自定义背景图”时必须消失（见
+    // ui/08-watermark.css）。用属性而不是直接查 #app-bg 的 inline style：
+    // ① 清除背景图会 removeProperty，属性可以一并撤掉；② 图标/超时重绘时
+    // 不依赖 style 字符串；③ 壁纸套件另有 html[data-wp='on'] 走同一条隐藏规则。
+    if (useBg) root.setAttribute('data-qa-bg', 'on');
+    else root.removeAttribute('data-qa-bg');
     if (useBg) {
       const dim = clampInt(u.bgDim, 0, 85, 0) / 100;
       const fit = String(u.bgFit || 'cover');
@@ -886,6 +1136,13 @@ let __netRecoverAt = (() => {
 // 兜底刷新前做宽泛检查；不硬依赖别的模块私有变量（settingsGuard 仅可选读取）。
 let __pendingNetReload = false;
 let __netReloadVisBound = false;
+// 2026-12-06（P2）：同一轮待刷新只能有一个确认框。
+// 旧实现只记 __pendingNetReload，后台每 5 分钟仍失败一次就会再走 trySafeNetworkReload，
+// 用户没点掉时 qaConfirm 一层层叠起来（「无限弹窗」同族）。
+let __netReloadPromptOpen = false;
+// 用户已经点过「稍后」（或 Esc 关闭）→ 本次页面生命周期内不再自动弹。
+// 待刷新标志仍保留：用户保存完、页面重新可见时，安全路径会直接刷新。
+let __netReloadPromptDismissed = false;
 function hasUnsavedUiState() {
   // ① 在途保存：设置页把挂起的自动保存计数记在 settingsGuard.pending
   try {
@@ -920,20 +1177,37 @@ function trySafeNetworkReload() {
     return;
   }
   __pendingNetReload = true;
+  // 已经有一个确认框挂着 / 用户明确选择了「稍后」：别再弹第二个。
+  if (__netReloadPromptOpen || __netReloadPromptDismissed) return;
   try {
     if (typeof qaConfirm === 'function') {
+      __netReloadPromptOpen = true;
       qaConfirm({
         title: '连接异常，需要刷新界面',
         message: '控制台与后端的连接持续失败，通常需要刷新界面才能恢复。\n\n检测到你可能还有未保存的内容或正在编辑，自动刷新已暂停。点「刷新界面」会丢失未保存的改动；点「稍后」可先保存，再手动刷新。',
         confirmText: '刷新界面',
         cancelText: '稍后'
       }).then((ok) => {
-        if (ok) { __pendingNetReload = false; try { location.reload(); } catch { /* 忽略 */ } }
-      }).catch(() => { /* 弹窗被销毁等：保留待刷新标志，等下次安全时机再试 */ });
+        if (ok) {
+          __pendingNetReload = false;
+          try { location.reload(); } catch { /* 忽略 */ }
+        } else {
+          __netReloadPromptDismissed = true;
+        }
+      }).catch(() => {
+        // 弹窗被销毁等异常：保留待刷新标志，但不自动重复弹（否则仍是每 5 分钟一层）。
+        __netReloadPromptDismissed = true;
+      }).finally(() => {
+        __netReloadPromptOpen = false;
+      });
     } else if (typeof qaAlert === 'function') {
+      // 没有可选择的确认框：只提示一次，之后交给「保存完回到前台自动刷新」。
+      __netReloadPromptDismissed = true;
       qaAlert('控制台与后端的连接持续失败，需要刷新界面。你似乎还有未保存的内容，请先保存再手动刷新页面。');
     }
-  } catch { /* 弹窗不可用：只保留待刷新标志，等回到前台且安全时再试 */ }
+  } catch { /* 弹窗不可用：只保留待刷新标志，等回到前台且安全时再试 */
+    __netReloadPromptOpen = false;
+  }
   // 待刷新标志：回到前台且已无未保存内容时再刷一次，绝不在用户编辑途中打断。
   if (!__netReloadVisBound) {
     __netReloadVisBound = true;
@@ -991,6 +1265,15 @@ async function api(path, options = {}) {
   // {'x-foo':'1'}），console-token 就丢了，请求会被服务端按"无凭据"拒绝，
   // 而现象只是"这个接口一直 401"，很难联想到这里。
   const { keepalive, timeoutMs, headers: extraHeaders, ...rest } = options;
+  // 2026-12-06：timeoutMs 是“请求级超时”，调用方同时传 signal（关窗/停止按钮）时
+  // 也不能作废它 —— 否则口令安装这类 120s 超时会在加了 abort signal 后变成永不超时。
+  const timeoutSignal = timeoutMs && typeof AbortSignal?.timeout === 'function'
+    ? AbortSignal.timeout(timeoutMs) : null;
+  const reqSignal = timeoutSignal
+    ? (rest.signal
+      ? (typeof AbortSignal.any === 'function' ? AbortSignal.any([rest.signal, timeoutSignal]) : rest.signal)
+      : timeoutSignal)
+    : rest.signal;
   // 2026-11-29（E2E BUG-5）：多标签页乐观锁。保存配置（POST /api/config）时自动带上
   // 最近一次 GET /api/config 记下的世代号 X-Config-Rev；服务端若发现版本已变
   // （另一个标签页先写了），回 409 + 最新配置，这里统一提示冲突并把最新配置灌回
@@ -998,6 +1281,13 @@ async function api(path, options = {}) {
   // 在 api() 统一出口做，30+ 个保存入口无需各自改动。
   const isConfigPath = typeof path === 'string' && path.split('?')[0] === '/api/config';
   const isConfigPost = isConfigPath && (rest.method || 'GET').toUpperCase() === 'POST';
+  // 数据重置期间全局冻结配置写入：其它标签页/弹窗/轮询都走 api()，这里是最
+  // 后一道进程内闸门。只拦 POST；GET /api/config、/api/reset-data 等仍可用。
+  if (isConfigPost && window.__qaConfigWriteFrozen) {
+    const err = new Error('数据已重置，本窗口设置已冻结；请重启应用后再修改');
+    err.code = 'CONFIG_WRITE_FROZEN';
+    throw err;
+  }
   const mergedHeaders = {
     'content-type': 'application/json',
     'x-console-token': CONSOLE_AUTH_TOKEN || CONSOLE_MARKER,
@@ -1009,12 +1299,14 @@ async function api(path, options = {}) {
       headers: mergedHeaders,
       ...rest,
       ...(keepalive ? { keepalive: true } : {}),
-      ...(timeoutMs && !rest.signal ? { signal: AbortSignal.timeout(timeoutMs) } : {})
+      ...(reqSignal ? { signal: reqSignal } : {})
     });
-    // 记下服务端返回的世代号：GET 用它做下次保存的基线，POST 成功后同步到新版本。
-    if (isConfigPath) {
-      const revHdr = res.headers?.get?.('x-config-rev');
-      if (revHdr != null && /^\d+$/.test(String(revHdr).trim())) state.configRev = Number(revHdr.trim());
+    // 记下服务端返回的世代号：任何响应都可能带（内部 updateConfig 也会推进），
+    // 用 Math.max 防止并发/乱序响应把世代号往回改。页面实例内只增不减。
+    const revHdr = res.headers?.get?.('x-config-rev');
+    if (revHdr != null && /^\d+$/.test(String(revHdr).trim())) {
+      const rev = Number(String(revHdr).trim());
+      state.configRev = Math.max(Number(state.configRev) || 0, rev);
     }
     const data = await res.json().catch(() => ({}));
     // 2026-11-29（E2E BUG-5）：409 配置冲突 —— 服务端回 {conflict:true, config}。
@@ -1023,12 +1315,22 @@ async function api(path, options = {}) {
     if (res.status === 409 && data && data.conflict === true) {
       if (data.config && typeof data.config === 'object') state.config = data.config;
       if (Number.isFinite(data.rev)) state.configRev = data.rev;
+      state.configRemoteChangedAt = Date.now();
+      try {
+        window.dispatchEvent(new CustomEvent('qa-config-server-update', {
+          detail: { conflict: true, rev: Number(data.rev) || state.configRev || 0 }
+        }));
+      } catch { /* 通知失败不影响抛错 */ }
       const now = Date.now();
       if (now - Number(api._lastConflictHint || 0) > 2000) {
         api._lastConflictHint = now;
         try {
-          if (typeof window.qaToast === 'function') window.qaToast(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`, 'warn');
-          else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`);
+          // 2026-12-04（第二批 A4）：qaToast 第二参是 {tone,timeout} 对象，不是字符串。
+          // 旧写法传 'warn' → tone 落回 info、2.6 秒消失，用户根本来不及反应。
+          // 配置冲突与"未落盘"同级，改用 err 色 + 8 秒，确保看清。
+          if (typeof window.qaToast === 'function') {
+            window.qaToast(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`, { tone: 'err', timeout: 8000 });
+          } else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.error || '配置冲突，请刷新后重试'}`);
         } catch { /* 提示不可用不影响流程 */ }
       }
       const err = new Error(data.error || '配置冲突，请刷新后重试');
@@ -1058,10 +1360,21 @@ async function api(path, options = {}) {
       if (now - Number(api._lastUnsavedHint || 0) > 30000) {
         api._lastUnsavedHint = now;
         try {
-          if (typeof window.qaToast === 'function') window.qaToast(`⚠️ ${data.warning}`, 'warn');
-          else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.warning}`);
+          // 2026-12-04（第二批 A4）：同上，'warn' 字符串参数无效（qaToast 只认
+          // opts.tone）。"内存生效但没写盘"与"保存成功"直接相反，必须用 err 色 +
+          // 8 秒长提示，否则用户按常规"已保存"认知操作后重启会丢全部配置。
+          if (typeof window.qaToast === 'function') {
+            window.qaToast(`⚠️ ${data.warning}（本次改动尚未写入磁盘，请勿关闭应用；可重试保存一次）`,
+              { tone: 'err', timeout: 8000 });
+          } else if (typeof qaAlert === 'function') qaAlert(`⚠️ ${data.warning}`);
         } catch { /* 提示不可用不影响保存流程 */ }
       }
+    }
+    // 本页自己刚成功写入配置：记下这一代。设置页的 doSave 用它区分
+    // “本页快捷开关/其它入口写的”与“别的标签页写的”，否则下一次表单保存
+    // 会把同页写入误判成远端更新，清掉用户正在输入的脏字段。
+    if (isConfigPost) {
+      state.configLocalRev = Math.max(Number(state.configLocalRev) || 0, Number(state.configRev) || 0);
     }
     return data;
   } catch (e) {
@@ -1117,6 +1430,25 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+/**
+ * 密钥输入归一化（2026-12-06）。
+ *
+ * 页面不再把 `******` 写进可编辑 input 的 value；但用户可能从旧页面/剪贴板
+ * 粘到整串掩码，或保留旧 DOM 的掩码。
+ *   · 空串、纯 `******`（整串都是星号）→ ''（= 保持不变，不落盘）
+ *   · 其它一律原样返回
+ * 2026-12-06（复核）：原实现还会把任何以 `******` 开头的值剥掉前 6 个字符。
+ *   OneBot 令牌是用户自定义的任意字符串，`******abc` 会被静默存成 `abc`，
+ *   保存后协议端连不上、且界面没有任何提示。掩码前缀只在"整串都是星号"时
+ *   才成立，所以这里只保留整串判断。
+ */
+function cleanSecretValue(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (/^\*{6,}$/.test(s)) return '';
+  return s;
+}
+
 /* 按钮加载态（2026-11-16）：契约见 01-base.css 的 .btn-spin 注释 ——
    **不改文案**，只注入 spinner + .is-loading，避免换字导致的横向跳动。
    旧写法（btn.textContent = '测试中…' / finally 再改回来）会让 `.btn`（nowrap、
@@ -1161,10 +1493,77 @@ function qaBtnBusy(btn, on) {
 // 显式挂到 window：调用点分散在 7 个脚本里，且已有代码用 window.xxx 探测的方式引用全局
 window.qaBtnBusy = qaBtnBusy;
 
+/**
+ * 2026-12-09 动画审查：统一的「单元素单动画」播放入口。
+ *
+ * 为什么需要：项目里散落着十来处裸 `el.animate(...)`，每次调用都新建一个 Animation
+ * 对象、从不对上一段做 cancel。同一元素上叠着多个 `translateY(6px) → none` 时，
+ * 后创建的生效，但**每次触发都从 6px 重新起播** —— 快速连点 / 快速切页时画面反复
+ * "下沉 6px 再上来"，观感就是抖动与不连贯。
+ *
+ * 做法：把动画引用存到元素上（默认 key `__qaAnim`），再次播放前先 cancel 旧的；
+ * 播完自动清引用，不留常驻合成层。
+ *
+ * @param {Element} el        目标元素
+ * @param {Keyframe[]} frames 关键帧
+ * @param {KeyframeAnimationOptions} options 动画参数
+ * @param {string} [key]      同一元素要并存多段动画时换一个 key（如 '__qaSpin'）
+ * @returns {Animation|null}  动画对象（调用方可能需要给它打标记，例如 __qaKeep）；
+ *                            WAAPI 不可用时返回 null，元素保持静态。
+ */
+function qaAnimateOnce(el, frames, options, key = '__qaAnim') {
+  if (!el || typeof el.animate !== 'function') return null;
+  try {
+    const prev = el[key];
+    if (prev) { try { prev.cancel(); } catch { /* 已结束或已销毁 */ } }
+    const a = el.animate(frames, options);
+    el[key] = a;
+    a.addEventListener('finish', () => { if (el[key] === a) el[key] = null; }, { once: true });
+    return a;
+  } catch { return null; }
+}
+window.qaAnimateOnce = qaAnimateOnce;
+
 const STATUS_LABEL = { waiting: '等待中', done: '已发言', noreply: '未回复', running: '运行中', error: '出错', aborted: '中止' };
 
 // ── 启动 loading 壳：页面先渲染，等服务可用后自动隐藏 ──
 const loadingOverlay = $('#loading-overlay');
+/* 2026-12-10 a11y：启动遮罩期间把背景导航/主舞台设为 inert，避免 Tab 跑到遮罩后面。
+   顶栏的窗口控制（#win-controls）刻意不锁 —— 启动卡住时用户仍能最小化/关闭。 */
+const __qaBootInert = [$('#tabs'), $('.stage'), $('#bigpage')].filter(Boolean);
+for (const el of __qaBootInert) {
+  try { el.inert = true; } catch { /* 老 Chromium 不支持 inert 时忽略 */ }
+}
+try { loadingOverlay?.focus({ preventScroll: true }); } catch { /* ignore */ }
+
+/** 启动遮罩的焦点范围：遮罩内控件 + 顶栏窗口控制（保留关闭/最小化能力）。 */
+function qaBootFocusables() {
+  const list = [];
+  if (loadingOverlay) {
+    loadingOverlay.querySelectorAll('button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')
+      .forEach((el) => list.push(el));
+  }
+  document.querySelectorAll('#win-controls .win-btn:not([disabled])').forEach((el) => list.push(el));
+  return list.filter((el) => !el.hidden && el.getClientRects().length > 0);
+}
+
+/** Tab 在「启动遮罩 + 窗口控制」内循环，不进入背后的页面（R-04）。 */
+function qaBootTrapKeydown(e) {
+  if (e.key !== 'Tab' || !loadingOverlay || !loadingOverlay.isConnected) return;
+  const list = qaBootFocusables();
+  if (!list.length) return;
+  const idx = list.indexOf(document.activeElement);
+  if (e.shiftKey) {
+    if (idx <= 0) {
+      e.preventDefault();
+      try { list[list.length - 1].focus(); } catch { /* ignore */ }
+    }
+  } else if (idx === -1 || idx === list.length - 1) {
+    e.preventDefault();
+    try { list[0].focus(); } catch { /* ignore */ }
+  }
+}
+document.addEventListener('keydown', qaBootTrapKeydown, true);
 const loadingStatus = $('#loading-status');
 const loadingLogs = $('#loading-logs');
 let appReady = false;
@@ -1204,12 +1603,51 @@ if (loadingLogsToggle && loadingLogs) {
 }
 
 function hideLoading() {
+  const firstReady = !appReady;
   appReady = true;
+  /* 2026-12-10 a11y：解除启动期间对背景导航/主舞台的 inert；
+     首次就绪后把焦点交还主界面（有弹窗时让弹窗自己管焦点）。 */
+  for (const el of __qaBootInert) {
+    try { el.inert = false; } catch { /* ignore */ }
+  }
+  // 启动焦点陷阱只在遮罩存在期间生效（R-04）。
+  document.removeEventListener('keydown', qaBootTrapKeydown, true);
   failureLogEl = null;   // R125-P0-3：自愈后卡片已收起，断开日志引用
   if (loadingOverlay) {
-    loadingOverlay.style.transition = 'opacity .25s ease';
-    loadingOverlay.style.opacity = '0';
-    setTimeout(() => { loadingOverlay?.remove(); }, 300);
+    // 2026-12-09 审查修复（两处）：
+    //   ① **先放行点击**。.loading-overlay 是 position:fixed + z-index:999、没有
+    //      pointer-events:none，旧实现在淡出的 250ms + 50ms 空档里仍完全拦截点击 ——
+    //      用户看到界面已经可用，点了却没反应。opacity:0 不影响命中测试，必须显式关。
+    //   ② 整屏 opacity 换成「遮罩硬切 + 卡片淡出」。旧实现给整个遮罩（覆盖整个视口
+    //      约 1.4MP）播 250ms opacity，软件渲染下每帧要混合整屏，而此刻 loadSessions /
+    //      loadMemoryView / connectSSE / renderSideNav 全在并发 —— 首启掉帧的主要来源。
+    //      遮罩底色与页面底色同源（--layer-0 / --page-bg），硬切不刺眼；只让居中的
+    //      .loading-card 淡出，面积小一个数量级。
+    loadingOverlay.style.pointerEvents = 'none';
+    const card = loadingOverlay.querySelector('.loading-card');
+    // 2026-12-09 复核：真正做「遮罩硬切 + 卡片淡出」。
+    //   上一版虽然写了同样的注释，实际仍给整屏遮罩挂了 `transition: opacity .2s`，
+    //   软件渲染下这 200ms 依旧每帧在 CPU 上混合整个视口（≈1.4MP），与注释矛盾。
+    //   遮罩里只有一层与页面同源的底色，直接透明化不会闪；卡片自己 160ms 淡出，
+    //   180ms 后整体移除（比卡片多留 20ms，避免最后一帧被硬切）。
+    // 2026-12-12 修：补 fill:'forwards'。.loading-card 自身没有 opacity 声明，
+    //   没有 fill 时 160ms 一结束卡片就弹回 opacity:1，而遮罩要 180ms 才移除 ——
+    //   中间那 20ms（1~2 帧）卡片是全不透明的，正是注释想避免的"最后一帧被硬切"。
+    if (card && typeof card.animate === 'function') {
+      try { card.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 160, easing: 'ease', fill: 'forwards' }); } catch { /* 不支持 WAAPI 就直接消失 */ }
+      loadingOverlay.style.background = 'transparent';
+      setTimeout(() => { loadingOverlay?.remove(); }, 180);
+    } else {
+      // 不支持 WAAPI：没有可淡出的卡片，直接移除，不再做整屏 opacity。
+      loadingOverlay.remove();
+    }
+  }
+  if (firstReady) {
+    setTimeout(() => {
+      if (document.querySelector('.modal-overlay:not(.closing), .model-modal-overlay:not(.closing)')) return;
+      const target = document.querySelector('#tabs .nav-item.active') || document.querySelector('#launch-btn');
+      try { target?.focus({ preventScroll: true }); } catch { /* ignore */ }
+    }, 0);
   }
 }
 
@@ -1480,7 +1918,10 @@ async function resumePause({ skipBacklog = false } = {}) {
   }
 }
 
-function switchTab(name) {
+function switchTab(name, opts) {
+  // 「左侧栏切子页」可以传 { animate: false }：只换内容、不播整页 4px 位移。
+  // 顶部一级页签仍保留入场；子页切换右侧会显得像“跳一下”，这里单独关掉。
+  const animatePage = !(opts && opts.animate === false);
   // 离开设置页（无论去哪）前，先把防抖窗口内还没落盘的改动立即保存。
   // 必须在页签切换、任何 loadXxx 触发**之前**做：等切走之后表单 DOM 还在
   // （只是视图隐藏）其实也能读，但"正在输入的最后一个字段"可能只过了
@@ -1515,23 +1956,66 @@ function switchTab(name) {
   // 2026-11-16 审查修复：原先给 body 加 .switching，CSS 用
   // `body.switching .view:not(.active) *` 命中全部 14 个非活动视图的后代，
   // 一次切页两次大范围样式重算。改为只给"正要离开的那一个 view"加 .leaving。
-  $$('.view').forEach((v) => {
-    if (v.classList.contains('active') && v.id !== `view-${name}`) {
-      v.classList.add('leaving');
-      clearTimeout(v.__leaveTimer);
-      v.__leaveTimer = setTimeout(() => v.classList.remove('leaving'), 110);
-    }
-  });
+  // ⚠️ 2026-12-09 审查复核：**这条守卫实际是空转的**，已整段删除。
+  //   下面那个循环（`v.classList.toggle('active', on)`）与它同处一个同步块，
+  //   立刻就把旧 view 的 .active 摘掉 → display:none。display:none 的子树没有
+  //   transition 可关，`.view.leaving * { transition:none !important }` 什么都不做，
+  //   只留下一个无效 class 和一个 110ms 定时器。
+  //   若将来真要做「旧页先播退场再隐藏」，需要改成异步两段式（播完再摘 .active），
+  //   不能靠这里加 class 实现 —— 届时 CSS 侧的 .view.leaving 规则也需一并恢复。
   $$('.view').forEach((v) => {
     const on = v.id === `view-${name}`;
-    v.classList.toggle('active', on);
     if (on) {
-      /* 重触发入场动画：CSS 动画只在类名"重新加上"时播放，
-         先移除再强制 reflow 后加回，切换页签才有平滑入场。 */
-      v.style.animation = 'none';
-      void v.offsetWidth;   // reflow
-      v.style.animation = '';
+      v.classList.toggle('no-page-anim', !animatePage);
+      // 只给左侧子页切换加内容块淡入；顶层页签切换只用整页 2px 位移，
+      // 不再做内容块透明度动画 —— 软件渲染下从 0/45% 起步都会看成“底下闪一下”。
+      // 用量页是顶层页签，自然不再挂 qa-sub-enter，保留它自己的图表动画。
+      // 2026-12-09 审查修复：挂起窗口从 1200ms 缩到 400ms。
+      //   动画本身只有 150ms（qaSubBlockIn / qaSubBlockSoft）+ 最多 126ms 错峰延迟
+      //   ≈ 280ms 就全部播完。旧实现把 class 留 1200ms，意味着这 1.2 秒内**任何**
+      //   异步渲染（SSE 刷新 / loadModulePage 回包 / renderSettings 重建 / 轮询）
+      //   新插入的 .mcard / .mk-card / .set-card / .cx-card 都会自动重播一遍淡入，
+      //   用户看到的就是"内容出现后又闪一下"。400ms 足够覆盖整段动画，又把误触发
+      //   窗口压到原来的三分之一。
+      if (!animatePage) {
+        v.classList.add('qa-sub-enter');
+        clearTimeout(v.__qaSubEnterTimer);
+        v.__qaSubEnterTimer = setTimeout(function () { v.classList.remove('qa-sub-enter'); }, 400);
+      }
+      // 2026-12-08：技能 / 插件 / 人设页的卡片再单独走一次错峰淡入。
+      // qa-cards-enter 只负责卡片，页面头 / 内容块仍由 qa-sub-enter 的
+      // qaSubBlockIn 负责；卡片延迟 14ms/张，封顶 126ms。
+      var hasModuleCards = !!v.querySelector('.mcard');
+      if (hasModuleCards) {
+        v.classList.add('qa-cards-enter');
+        var subCards = v.querySelectorAll('.mcard');
+        for (var sci = 0; sci < subCards.length; sci++) {
+          subCards[sci].style.animationDelay = Math.min(sci * 14, 126) + 'ms';
+        }
+        clearTimeout(v.__qaCardsTimer);
+        v.__qaCardsTimer = setTimeout(function () { v.classList.remove('qa-cards-enter'); }, 400);
+      } else if (v.id === 'view-skills' || v.id === 'view-plugins' || v.id === 'view-personas') {
+        // 首次进入时卡片还没异步建出来：记一个短窗口，等 06 / 19 渲染完再补动画。
+        v.__qaCardsEnterAt = Date.now();
+      }
+    } else {
+      v.classList.remove('no-page-anim');
+      v.classList.remove('qa-sub-enter');
+      v.classList.remove('qa-cards-enter');
+      clearTimeout(v.__qaSubEnterTimer);
+      clearTimeout(v.__qaCardsTimer);
+      v.__qaCardsEnterAt = 0;
     }
+    v.classList.toggle('active', on);
+    /* 切到不同视图时，.active 是新加上的，CSS 动画会自然播放，不需要
+       `style.animation='none' + void offsetWidth + 复位` 那套强制回流。
+       2026-12-06 晚：那一步在大页面上每次切页都要同步布局一次，快速连点
+       顶部栏时会明显卡；只在“本来就是当前视图”时才需要重启动画。
+       ⚠️ 2026-12-09 审查复核：这条分支恰恰是**最不需要动画**的场景 ——
+       `state.tab === name` 只在"重复点当前页签"时成立，此时画面本来就没有任何变化，
+       却每次都付一次强制同步布局 + 把整页 pageInLively 从头重播（观感是反复跳 2px）。
+       重复点当前页签应该什么都不做（按下反馈由 .btn / .nav-item 自己的 :active 承担）。
+       故整段删除：既省掉同步 reflow，也不再有重复点时的动画重启。 */
   });
   state.tab = name;
   if (state.quoteMode && name !== 'chats') exitQuoteMode();   // 离开存档页自动退出金句勾选
@@ -1558,10 +2042,17 @@ function switchTab(name) {
   if (name === 'settings' && !(state.chats || []).length) {
     api('/api/chats').then((d) => { state.chats = d.chats || []; }).catch(() => {});
   }
-  if (name === 'memory') loadMemoryView();
+  // 切回记忆页用 quiet：数据没变就不整块重建列表（与会话/存档页同口径，
+  // 避免入场动画重播、hover/点击中的条目被换掉）。数据变更路径（整理完成/
+  // 删除成员等）仍走全量 loadMemoryView()，不受影响。
+  if (name === 'memory') loadMemoryView({ quiet: true });
   if (name === 'usage') loadUsageView({ force: true });
-  if (name === 'skills') loadModulePage('skill');
-  if (name === 'plugins') loadModulePage('plugin');
+  // 2026-12-07：切页用 quiet —— 数据/筛选/搜索指纹没变就不整块重建顶部
+  // （标题、按钮、状态筛选、来源、卡片），避免 innerHTML 重建叠加 .view.active
+  // 入场动画时顶部"跳一下"。与会话/存档/记忆页同口径；用户主动刷新、装完模块
+  // 走的是 rescan/fresh 分支，不受 quiet 影响。
+  if (name === 'skills') loadModulePage('skill', { quiet: true });
+  if (name === 'plugins') loadModulePage('plugin', { quiet: true });
   // 2026-10-22：已安装的人设页（左栏「下载 → 已安装 → 人设」）
   if (name === 'personas') loadPersonasPage();
   if (name === 'harness') loadHarnessPage();
@@ -1580,6 +2071,27 @@ function switchTab(name) {
     });
   }
 }
+
+// 2026-12-08：首次进入技能 / 插件页时，卡片是在 switchTab 之后异步渲染的，
+// switchTab 只能在“已有卡片”时立即错峰。这里给 06 一个补播入口：模块页
+// 渲染完卡片后调用，若还在切页后的 1.2s 窗口内，就补 qa-cards-enter + 延迟。
+window.__qaModuleCardsEnter = function (root) {
+  try {
+    var view = root && root.closest ? root.closest('.view') : null;
+    if (!view || !view.__qaCardsEnterAt) return;
+    // 2026-12-09：窗口与 switchTab 侧统一收窄到 400ms（动画 150ms + 错峰 126ms + 余量）。
+    if (Date.now() - view.__qaCardsEnterAt > 400) { view.__qaCardsEnterAt = 0; return; }
+    var cards = view.querySelectorAll('.mcard');
+    if (!cards.length) return;
+    view.__qaCardsEnterAt = 0;
+    view.classList.add('qa-cards-enter');
+    for (var i = 0; i < cards.length; i++) {
+      cards[i].style.animationDelay = Math.min(i * 14, 126) + 'ms';
+    }
+    clearTimeout(view.__qaCardsTimer);
+    view.__qaCardsTimer = setTimeout(function () { view.classList.remove('qa-cards-enter'); }, 400);
+  } catch (e) { /* 忽略 */ }
+};
 
 // ── 自定义下拉框（美化原生 <select>）──
 // 原生 select 的弹出列表是操作系统渲染的，改不了样式、也没法做过渡动画。
@@ -1601,10 +2113,14 @@ function enhanceOneSelect(sel) {
   const head = document.createElement('button');
   head.type = 'button';
   head.className = 'sel-head';
+  // 自绘下拉的语义：屏幕阅读器至少要能听出「这是个下拉、当前是否展开」。
+  head.setAttribute('aria-haspopup', 'listbox');
+  head.setAttribute('aria-expanded', 'false');
   const CHEV = '<svg class="sel-arrow" viewBox="0 0 12 12" aria-hidden="true"><path class="ln" d="M2.5 4.5 6 8l3.5-3.5"/></svg>';
   head.innerHTML = '<span class="sel-label"></span>' + CHEV;
   const menu = document.createElement('span');
   menu.className = 'sel-menu';
+  menu.setAttribute('role', 'listbox');
   wrap.appendChild(head);
   sel.after(wrap);
   // ⚠️（r107）菜单 portal 到 body：脱离 .sel 祖先的 backdrop-filter / overflow /
@@ -1617,7 +2133,15 @@ function enhanceOneSelect(sel) {
   menu._selWrap = wrap;
 
   const label = () => (sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : '');
-  const syncHead = () => { head.firstElementChild.textContent = label(); };
+  const syncHead = () => {
+    head.firstElementChild.textContent = label();
+    // 空 select（没有任何 option）以前仍然能点开，弹出一个 10px 的空菜单；
+    // 桌宠未启用时「已有 API 配置 / AI 模型」就是这种状态。空 / disabled
+    // 一律标记出来，点开逻辑里直接拒绝。
+    const blocked = !!sel.disabled || sel.options.length === 0;
+    wrap.classList.toggle('sel-disabled', blocked);
+    head.setAttribute('aria-disabled', blocked ? 'true' : 'false');
+  };
   // 缓存菜单渲染快照：打开时先比较 options；内容没变就绝不重建 innerHTML。
   // 原先每次点击都把整个选项列表（有些下拉有上百项）销毁并重新创建，随后又
   // 立刻读取几何信息触发布局 —— 弹出瞬间主线程忙着重建 DOM，动画第一帧就掉了。
@@ -1634,7 +2158,9 @@ function enhanceOneSelect(sel) {
     }
     if (!changed) return;
     menu.innerHTML = [...options].map((o, i) =>
-      '<span class="sel-opt' + (i === sel.selectedIndex ? ' selected' : '') + '" data-i="' + i + '">' + esc(o.text) + '</span>'
+      '<span class="sel-opt' + (i === sel.selectedIndex ? ' selected' : '') + (o.disabled ? ' disabled' : '')
+        + '" role="option" aria-selected="' + (i === sel.selectedIndex ? 'true' : 'false') + '" data-i="' + i
+        + '" aria-disabled="' + (o.disabled ? 'true' : 'false') + '">' + esc(o.text) + '</span>'
     ).join('');
     menuSnapshot = Array.from(options, (o) => ({ value: o.value, text: o.text, disabled: o.disabled }));
     menuSelectedIndex = sel.selectedIndex;
@@ -1648,6 +2174,7 @@ function enhanceOneSelect(sel) {
     anySelOpen = false;
     wrap.classList.remove('open');
     menu.classList.remove('open');
+    head.setAttribute('aria-expanded', 'false');
     // ⚠️ 菜单已 portal 到 body 且用 position:fixed 定位。收起动画期间若把
     //    position/left/width/top/bottom/zIndex 清回 CSS 的 absolute，菜单会瞬间
     //    跳到视口左上角（body 是 absolute 的包含块），造成肉眼可见的"收回跳帧"。
@@ -1665,11 +2192,22 @@ function enhanceOneSelect(sel) {
     const n = sel.options.length;
     if (!n) return;
     const i = sel.selectedIndex;
+    const usable = (idx) => idx >= 0 && idx < n && !sel.options[idx].disabled;
+    const first = () => { for (let j = 0; j < n; j++) if (usable(j)) return j; return null; };
+    const last = () => { for (let j = n - 1; j >= 0; j--) if (usable(j)) return j; return null; };
+    const step = (from, dir) => {
+      let j = from;
+      for (;;) {
+        j += dir;
+        if (j < 0 || j >= n) return null;
+        if (usable(j)) return j;
+      }
+    };
     let next = null;
-    if (e.key === 'ArrowDown') next = Math.min(n - 1, i + 1);
-    else if (e.key === 'ArrowUp') next = Math.max(0, i - 1);
-    else if (e.key === 'Home') next = 0;
-    else if (e.key === 'End') next = n - 1;
+    if (e.key === 'ArrowDown') next = i < 0 ? first() : step(i, 1);
+    else if (e.key === 'ArrowUp') next = i < 0 ? last() : step(i, -1);
+    else if (e.key === 'Home') next = first();
+    else if (e.key === 'End') next = last();
     if (next === null) return;
     e.preventDefault();
     if (next !== i) {
@@ -1679,7 +2217,8 @@ function enhanceOneSelect(sel) {
     }
   });
   head.addEventListener('click', () => {
-    if (sel.disabled) return;
+    // 空 select 以前会弹出一个 10px 的空菜单；直接不响应。
+    if (sel.disabled || !sel.options.length) return;
     // 展开前重同步：options 可能被代码重建过（如搜索服务商下拉动态填充）
     syncMenu(); syncHead();
     // 先关掉别的开着的下拉，避免菜单叠菜单（走各自的 close 以清干净内联定位）
@@ -1729,7 +2268,14 @@ function enhanceOneSelect(sel) {
       // ⚠️ 横向刻意不取整：hr.left/width 常为小数（如 210.4px），round 后菜单
       //    会比触发按钮窄最多 0.5px、左缘偏移 —— 人眼对竖边对齐敏感，就是之前
       //    反馈的"左右像素偏移"。交浏览器做亚像素定位。top/bottom 仍取整。
-      menu.style.left = hr.left + 'px';
+      // 横向兜底：触发条贴近右边缘时，菜单不要整块伸出视口。
+      // 正常情况下仍保持与 head 同宽同左缘；只有放不下才向左收。
+      let menuLeft = hr.left;
+      const MENU_GAP = 8;
+      if (menuLeft + hr.width > window.innerWidth - MENU_GAP) {
+        menuLeft = Math.max(MENU_GAP, window.innerWidth - MENU_GAP - hr.width);
+      }
+      menu.style.left = menuLeft + 'px';
       menu.style.width = hr.width + 'px';
       menu.style.right = 'auto';
       // ⚠️ 层号不要写死数字 —— 读 0.5 段的层号令牌（见 style.css）。
@@ -1768,6 +2314,7 @@ function enhanceOneSelect(sel) {
       // 旧的 ".sel.open .sel-menu" 后代选择器不再命中。
       menu.classList.add('open');
       wrap.classList.add('open');
+      head.setAttribute('aria-expanded', 'true');
       anySelOpen = true;
     }
   });
@@ -1775,6 +2322,7 @@ function enhanceOneSelect(sel) {
     const opt = e.target.closest('.sel-opt');
     if (!opt || sel.disabled) return;
     const i = Number(opt.dataset.i);
+    if (!Number.isFinite(i) || !sel.options[i] || sel.options[i].disabled) return;
     if (i !== sel.selectedIndex) {
       sel.selectedIndex = i;
       syncHead(); syncMenu();
@@ -1785,6 +2333,15 @@ function enhanceOneSelect(sel) {
   });
   // 代码改 value 后手动 dispatch 的 change 也同步显示
   sel.addEventListener('change', () => { syncHead(); syncMenu(); });
+  // 2026-12-09：原生 select 被代码异步填 options 时（桌宠的
+  // dpFillOptions、搜索服务商下拉等）没有 change 事件，自绘 head 会一直
+  // 停在空标签 / “未选择”并保持 sel-disabled。这里盯住 select 的
+  // childList / selected / disabled，填完自动刷新标签和菜单快照。
+  try {
+    const mo = new MutationObserver(() => { syncHead(); syncMenu(); });
+    mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ['selected', 'disabled'] });
+    wrap._selObserver = mo;
+  } catch { /* 老浏览器没有 MutationObserver 时退回 change 路径 */ }
   // 点外面 / Esc 收起（全局监听只挂一次）
   if (!window.__selOutsideBound) {
     window.__selOutsideBound = true;
@@ -1804,7 +2361,16 @@ function enhanceOneSelect(sel) {
       anySelOpen = false;
     };
     document.addEventListener('click', (e) => {
-      if (!e.target.closest('.sel')) closeAll();
+      // .sel-menu 已 portal 到 body，不在 .sel 子树里。只看 .sel 会把
+      // 「点菜单里的禁用项 / 菜单空白处」也当成点外面，导致菜单被提前收起；
+      // 禁用项本来应该保持展开让用户继续选。
+      if (!e.target.closest('.sel, .sel-menu')) closeAll();
+    });
+    // Tab 到别的控件 / 弹窗把焦点拉走时也收起，避免菜单孤零零挂在页面上。
+    document.addEventListener('focusin', (e) => {
+      if (!anySelOpen) return;
+      if (e.target && e.target.closest && e.target.closest('.sel, .sel-menu')) return;
+      closeAll();
     });
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape') return;
@@ -1970,4 +2536,135 @@ function startSelectEnhancer() {
     e.preventDefault();
     try { el.focus(); el.select?.(); } catch { /* 焦点失败不影响页面 */ }
   }, true);
+
+  /* ── 折叠面板 <details.collapsible>：高度展开 / 收起 ─────────────
+     原生 details 的开关只做 display 切换，高度瞬间到位；内容虽然有一层
+     pageIn 淡入，但整块面板是“啪”地展开的。这里拦截 summary 点击，手动
+     开合并给 .coll-body 加 qa-coll-expanding / qa-collapsing 类；真正的
+     高度动画是 CSS 的 max-height keyframes（见 02-shell.css），不依赖
+     height transition 的起点采样 —— Chromium 130 会把同一任务里的
+     0→h 合并成一次样式变更，transition 可能根本不启动。 */
+  (function bindCollapseExpand() {
+    if (window.__qaCollapseExpandBound) return;
+    window.__qaCollapseExpandBound = true;
+    const DUR = 320;                 // 比 CSS 的 300ms 多留一帧
+    const MAX_ANIM_HEIGHT = 900;     // 超长 JSON 直接原生展开，避免逐帧重排大内容
+
+    const bodyOf = (d) => d.querySelector(':scope > .coll-body');
+    const finish = (d, body, collapse) => {
+      if (collapse) d.open = false;
+      d.classList.remove('qa-coll-expanding', 'qa-collapsing');
+      body.style.removeProperty('--qa-coll-h');
+      d.__qaCollapseTimer = 0;
+      d.__qaCollapseBusy = false;
+    };
+
+    document.addEventListener('click', (e) => {
+      const summary = e.target && e.target.closest ? e.target.closest('summary') : null;
+      if (!summary) return;
+      const d = summary.parentElement;
+      if (!d || !d.classList || !d.classList.contains('collapsible')) return;
+      // summary 里的链接 / 按钮有自己的动作，不拦截
+      if (e.target.closest('button, a, input, select, textarea')) return;
+      const body = bodyOf(d);
+      if (!body) return;             // 结构异常时交给原生开关
+      e.preventDefault();
+      if (d.__qaCollapseTimer || d.__qaCollapseBusy) return;   // 动画中连点：忽略
+      if (d.open) {
+        const h = Math.round(body.getBoundingClientRect().height);
+        if (!h) { d.open = false; return; }
+        if (h > MAX_ANIM_HEIGHT) { d.open = false; return; }   // 超长内容：直接收
+        d.__qaCollapseBusy = true;
+        body.style.setProperty('--qa-coll-h', h + 'px');
+        d.classList.remove('qa-coll-expanding');
+        d.classList.add('qa-collapsing');
+        d.__qaCollapseTimer = setTimeout(function () { finish(d, body, true); }, DUR);
+      } else {
+        d.open = true;
+        d.classList.remove('qa-collapsing');
+        const h = Math.round(body.getBoundingClientRect().height);
+        if (!h) return;
+        if (h > MAX_ANIM_HEIGHT) return;   // 超长内容：原生展开（不逐帧改高度）
+        d.__qaCollapseBusy = true;
+        body.style.setProperty('--qa-coll-h', h + 'px');
+        d.classList.add('qa-coll-expanding');
+        d.__qaCollapseTimer = setTimeout(function () { finish(d, body, false); }, DUR);
+      }
+    }, true);
+  })();
+
+  /* ── 其它折叠面板 <details>：展开 / 收起高度动画 ─────────────
+     站内只有会话详情用 .collapsible（.coll-body + qaColl*）。更新报告的
+     「历史版本」、连接页四个折叠区、用量「数值表」、桌宠「最近观察记录」、
+     自检「改前 / 改后原文」等仍是原生 details —— 高度瞬间切换，点开像
+     “啪”地撕开一页，这是用户反复能抓到的“这里没做动画”。
+     这里统一补一段高度动画：拦截 summary 点击，按当前 / 目标高度给 details
+     挂 qa-det-expanding / qa-det-collapsing，由 CSS keyframes 直接动 height
+     （与 qaColl 同思路，不依赖 transition 的起点采样）。超过 860px 的超长
+     内容仍交给原生开关，避免软件渲染下逐帧重排整屏。 */
+  (function bindDetailsHeightAnim() {
+    if (window.__qaDetailsAnimBound) return;
+    window.__qaDetailsAnimBound = true;
+    const OPEN_MS = 220;
+    const CLOSE_MS = 180;
+    const MAX_ANIM_HEIGHT = 860;
+
+    const summaryOf = (d) => d.querySelector(':scope > summary');
+
+    // 收起后的高度：summary 高度 + details 自身的边框 / 内边距。
+    const closedHeightOf = (d) => {
+      const s = summaryOf(d);
+      if (!s) return 0;
+      const cs = getComputedStyle(d);
+      const ss = getComputedStyle(s);
+      return s.getBoundingClientRect().height
+        + (parseFloat(cs.borderTopWidth) || 0)
+        + (parseFloat(cs.borderBottomWidth) || 0)
+        + (parseFloat(cs.paddingTop) || 0)
+        + (parseFloat(cs.paddingBottom) || 0)
+        + (parseFloat(ss.marginTop) || 0)
+        + (parseFloat(ss.marginBottom) || 0);
+    };
+
+    const start = (d, from, to, cls, ms, collapse) => {
+      d.__qaDetBusy = true;
+      d.style.setProperty('--qa-det-from', Math.round(from) + 'px');
+      d.style.setProperty('--qa-det-to', Math.round(to) + 'px');
+      d.classList.remove('qa-det-expanding', 'qa-det-collapsing');
+      void d.offsetHeight;              // 让重复展开能重新起跑动画
+      d.classList.add(cls);
+      d.__qaDetTimer = setTimeout(function () {
+        d.classList.remove('qa-det-expanding', 'qa-det-collapsing');
+        d.style.removeProperty('--qa-det-from');
+        d.style.removeProperty('--qa-det-to');
+        if (collapse) d.open = false;
+        d.__qaDetBusy = false;
+        d.__qaDetTimer = 0;
+      }, ms + 40);
+    };
+
+    document.addEventListener('click', function (e) {
+      const summary = e.target && e.target.closest ? e.target.closest('summary') : null;
+      if (!summary) return;
+      const d = summary.parentElement;
+      if (!d || d.tagName !== 'DETAILS' || d.classList.contains('collapsible')) return;
+      // summary 内的按钮 / 链接 / 表单控件有自己的动作，不拦截
+      if (e.target.closest('button, a, input, select, textarea, label')) return;
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+      if (d.__qaDetBusy) { e.preventDefault(); return; }
+
+      const closedH = closedHeightOf(d);
+      e.preventDefault();
+      if (!d.open) {
+        d.open = true;
+        const openH = d.getBoundingClientRect().height;
+        if (openH <= closedH + 1 || openH > MAX_ANIM_HEIGHT) return;
+        start(d, closedH, openH, 'qa-det-expanding', OPEN_MS, false);
+      } else {
+        const openH = d.getBoundingClientRect().height;
+        if (openH > MAX_ANIM_HEIGHT) { d.open = false; return; }
+        start(d, openH, closedH, 'qa-det-collapsing', CLOSE_MS, true);
+      }
+    }, true);
+  })();
 })();

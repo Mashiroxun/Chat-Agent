@@ -24,6 +24,7 @@ const state = {
   typing: false,
   busy: false,
   error: '',
+  errorAt: 0,      // 上次失败提示的时刻：快照轮询成功不能立刻把它抹掉（保留 8 秒）
   name: '对话',
   rendered: '',
   pending: [],     // 待发送的附件：[{path, name, size}]
@@ -200,7 +201,12 @@ async function refresh() {
   state.chatName = String(snap.chatName || '');
   state.notice = String(snap.notice || '');
   if (snap.greeting) state.name = String(snap.greeting);
-  state.error = '';
+  // 快照读取成功 ≠ 上一次发送成功：发送失败/模型回复失败的提示要保留 8 秒，
+  // 否则 8 秒轮询一回包就把原因擦掉，只剩输入框里的草稿（与 dev-chat.js 同口径）。
+  if (state.error && (!state.errorAt || Date.now() - state.errorAt > 8000)) {
+    state.error = '';
+    state.errorAt = 0;
+  }
   // busy 以主进程为准（窗口可能在回复中途被打开），本地正在发的那一轮不能被快照盖掉
   state.typing = snap.busy === true || state.busy;
   if (signatureOf() !== state.rendered) render();
@@ -212,10 +218,15 @@ async function send() {
   const text = input.value.trim();
   const files = state.pending.slice(0, 8);
   if (!text && !files.length) return;
+  // 2026-12-13（U1）：记下发送时的草稿。等待回复期间用户可能继续输入/改附件，
+  // 成功回包只能清掉"发送时那份"，不能把新写的 second 一起抹掉。
+  const draftAtSend = input.value;
+  const filesAtSend = files.map((f) => String(f.path || '')).join('\n');
 
   state.busy = true;
   state.typing = true;
   state.error = '';
+  state.errorAt = 0;
   render();
 
   // 2026-11-16 审查修复（交互问题·中4）：输入框与待发附件**只有发送成功才清空**。
@@ -237,19 +248,33 @@ async function send() {
     }
     if (result && result.ok === false) {
       state.error = result.error || '回复失败';
+      state.errorAt = Date.now();
     } else if (result) {
       sentOk = true;
+      // 模型调用失败但消息已入库：提示原因，输入框照常清空（否则重发会产生重复消息）
+      if (result.warning) {
+        state.error = String(result.warning).slice(0, 300);
+        state.errorAt = Date.now();
+      }
     } else {
       // 桥返回空值属于异常：按失败处理，宁可保留草稿也不清空
       state.error = '回复失败：未收到响应';
+      state.errorAt = Date.now();
     }
   } catch (error) {
     state.error = `回复失败：${error?.message || error}`;
+    state.errorAt = Date.now();
   } finally {
     if (sentOk) {
-      input.value = '';
-      state.pending = [];
-      fitInput();
+      // 只在输入框仍是发送时那份时才清空；用户等待期间新写的 second 保留。
+      if (input.value === draftAtSend) {
+        input.value = '';
+        fitInput();
+      }
+      // 附件同理：发送期间没有新增/删除才清空待发条。
+      if (state.pending.map((f) => String(f.path || '')).join('\n') === filesAtSend) {
+        state.pending = [];
+      }
     } else if (state.error) {
       // 内容还在输入框/附件条里，明确告诉用户不用重打一遍
       state.error += '（内容已保留，可直接重试）';

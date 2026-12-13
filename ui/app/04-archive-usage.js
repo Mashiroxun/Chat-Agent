@@ -2,8 +2,30 @@
 'use strict';
 // ── 存档视图 ──
 async function loadChats({ quiet = false, refreshMessages = true } = {}) {
+  // chat-update 合批之外的二次合并：15 秒轮询 / session-end / 切页都可能在
+  // 同一个 chat-update 刷新在途时再叫一次。quiet 刷新短时间只保留一次补拉，
+  // 避免连续全量 /api/chats；补拉在在途请求收尾时立即发出。
+  // 20 秒上限：若在途请求挂死，不能让 quiet 刷新永久饿死（下一次调用会重新发起）。
+  const now = Date.now();
+  const since = Number(state.chatsLoadSince) || 0;
+  const age = since > 0 ? now - since : Infinity;
+  if (quiet && state.chatsLoadInFlight
+    && age >= 0 && age < 20000) {
+    state.chatsQueued = true;
+    if (refreshMessages) state.chatsQueuedRefresh = true;
+    return;
+  }
+  // 请求代际：chat-update / 15 秒轮询 / 标记已读等会并发调用本函数。
+  // 旧响应（尤其是 SSE 触发的刷新与轮询交错时）不得覆盖新快照。
+  // 与 loadChatMessages 的 state.chatMsgSeq 同款，但这里只用于整表列表。
+  const seq = (state.chatsLoadSeq = (state.chatsLoadSeq || 0) + 1);
+  state.chatsLoadInFlight = true;
+  state.chatsLoadSince = now;
   try {
     const data = await api('/api/chats');
+    // 等待期间已有更新的一轮发出：本次响应已过期，不能写 state / DOM，
+    // 也不能把旧签名写回 state.chatsSig（否则下一轮签名短路会误判）。
+    if (seq !== state.chatsLoadSeq) return;
     const next = data.chats || [];
     // 2026-11-04（R174）：签名短路（与 02-sse-sessions.js 的 loadSessions BUG-13 同款）。
     // 以前 quiet 只用来压 console.error，列表照样整块重绘 —— 切回存档页时
@@ -26,7 +48,25 @@ async function loadChats({ quiet = false, refreshMessages = true } = {}) {
       // 直接调用等于每条消息拉一遍 5000 条；防抖 + 飞行合并后最多 1.25 次/秒。
       scheduleChatMessagesRefresh(state.currentChatKey);
     }
-  } catch (e) { if (!quiet) console.error(e); }
+  } catch (e) {
+    // 过期请求的失败同样不能影响最新一轮（它可能已经成功）。
+    if (seq !== state.chatsLoadSeq) return;
+    if (!quiet) console.error(e);
+  } finally {
+    // 只有最新一轮负责清在途标记并补发被合并的 quiet 刷新。
+    // 旧请求若也清标记，会把仍在飞的新请求状态搞乱。
+    if (seq === state.chatsLoadSeq) {
+      state.chatsLoadInFlight = false;
+      state.chatsLoadSince = 0;
+      if (state.chatsQueued) {
+        const refresh = !!state.chatsQueuedRefresh;
+        state.chatsQueued = false;
+        state.chatsQueuedRefresh = false;
+        // 不 await：保持当前调用方原有的完成时序；补拉自己有成对 catch/代际。
+        loadChats({ quiet: true, refreshMessages: refresh });
+      }
+    }
+  }
 }
 
 /**
@@ -92,8 +132,12 @@ function bindChatFilter() {
   input.value = String(state.chatQuery || '');
   const only = $('#chat-unread-only');
   if (only) only.checked = !!state.chatUnreadOnly;
+  const clear = $('#chat-q-clear');
+  const syncClear = () => { if (clear) clear.hidden = !input.value; };
+  syncClear();
   input.addEventListener('input', () => {
     state.chatQuery = input.value;
+    syncClear();
     renderChatList();
   });
   input.addEventListener('keydown', (e) => {
@@ -101,7 +145,15 @@ function bindChatFilter() {
     e.stopPropagation();   // 只清搜索，不触发全局 Esc
     input.value = '';
     state.chatQuery = '';
+    syncClear();
     renderChatList();
+  });
+  if (clear) clear.addEventListener('click', () => {
+    input.value = '';
+    state.chatQuery = '';
+    syncClear();
+    renderChatList();
+    try { input.focus(); } catch { /* ignore */ }
   });
   if (only) only.addEventListener('change', () => {
     state.chatUnreadOnly = !!only.checked;
@@ -567,7 +619,7 @@ function renderChatMessages() {
     const btn = e.currentTarget;
     const input = $('#test-send-text');
     const text = input.value.trim();
-    if (!text) { qaAlert('先输入要发送的内容'); return; }
+    if (!text) { qaFieldError(input, '先输入要发送的内容，再点发送'); return; }
     qaBtnBusy(btn, true);
     try {
       await api(`/api/chats/${key.replace(':', '_')}/test-send`, {
@@ -1003,6 +1055,52 @@ function usageMetric() {
   return USAGE_METRICS.some(([k]) => k === m) ? m : 'runs';
 }
 
+/* 指标 / 时间范围的滑动胶囊：按当前 .btn-primary 的 offsetLeft/Width 定位。
+   与顶栏一级页签同一套手感；首次定位不播，切选项时 200ms 滑过去。 */
+function syncUsageSegInd(seg, animate) {
+  if (!seg) return;
+  const ind = seg.querySelector('.usage-seg-ind');
+  if (!ind) return;
+  const active = seg.querySelector('.btn-primary');
+  if (!active) { ind.style.opacity = '0'; return; }
+  ind.style.opacity = '1';
+  const apply = () => {
+    ind.style.width = active.offsetWidth + 'px';
+    ind.style.transform = 'translateX(' + active.offsetLeft + 'px)';
+  };
+  // 2026-12-09 审查修复：与 14-chrome 的 syncTopIndicator 同一处理 —— 摘 no-anim
+  // 从「单次 rAF」改成「读一次计算样式再摘」。窗口隐藏时 Chromium 停发 rAF，旧写法
+  // 会让 no-anim（transition:none）一直挂着；同帧内再走 animate=true 分支还会让胶囊
+  // 没有起始态而瞬移。
+  if (!animate) {
+    ind.classList.add('no-anim');
+    apply();
+    try { void getComputedStyle(ind).transform; } catch (e) { /* 忽略 */ }
+    ind.classList.remove('no-anim');
+  } else {
+    ind.classList.remove('no-anim');
+    apply();
+  }
+}
+
+function syncUsageSegs(box, animate) {
+  if (!box) return;
+  box.querySelectorAll('[data-usage-seg]').forEach((seg) => syncUsageSegInd(seg, animate));
+}
+
+/* 控制条宽度 / 字号变化后重新对齐胶囊（换行、窗口缩放、字体加载）。 */
+function observeUsageSegs(box) {
+  const ctrl = box && box.querySelector('.usage-ctrl');
+  if (!ctrl || ctrl.__usageSegRO) return;
+  if (typeof ResizeObserver !== 'function') return;
+  try {
+    const ro = new ResizeObserver(() => syncUsageSegs(box, false));
+    ro.observe(ctrl);
+    ctrl.querySelectorAll('.usage-seg').forEach((seg) => ro.observe(seg));
+    ctrl.__usageSegRO = ro;
+  } catch { /* 旧环境忽略 */ }
+}
+
 /** 取某项在当前指标下的数值 */
 function metricOf(item, metric = usageMetric()) {
   if (!item) return 0;
@@ -1366,7 +1464,18 @@ function reconcileBarBlock(host, data, opts = {}) {
     phBy.forEach((el, key) => { if (!phKept.has(key)) el.remove(); });
   }
   // FLIP · Invert + Play：行序/行数变化时，旧行平移滑到新位置
+  // 2026-12-09 审查修复（两处）：
+  //   ① 旧实现逐行「读 rect → 写 style → 读 rect → 写 style」，读后必写、写后必读，
+  //      6 行 × 3 张图最多 36 次强制同步布局（layout thrashing）。现在拆成两段：
+  //      先把所有 rect 读完（这一段不写任何 style），再统一播放。
+  //   ② 旧实现每行留一个 520ms 兜底定时器，而 clear() 会把 transition / transform
+  //      一起清空 —— 快速切范围 / 切指标时两次调用间隔常小于 520ms，**上一轮的定时器
+  //      会在新一轮动画播放途中把新动画的状态清掉** → 行突然跳位（并发触发的元凶）。
+  //      改用 WAAPI：不污染 inline style、随元素销毁即止，且每行只保留一个引用，
+  //      重入时先 cancel 旧的，不存在跨轮次残留状态。
   if (!reduce) {
+    const moves = [];
+    // ① 批量读：整段不写 style，浏览器只需一次布局
     barsBox.querySelectorAll(':scope > .uc-bar-row').forEach((el) => {
       const f = first.get(el.dataset.barKey ?? '');
       if (!f) return;                                       // 新行走 ucBarGrow 入场
@@ -1378,15 +1487,21 @@ function reconcileBarBlock(host, data, opts = {}) {
       const dx = f.left - l.left;
       const dy = f.top - l.top;
       if (!dx && !dy) return;
-      el.style.transition = 'none';
-      el.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
-      el.getBoundingClientRect();                           // 强制 reflow
-      el.style.transition = 'transform .45s cubic-bezier(.22, .85, .28, 1)';
-      el.style.transform = '';
-      const clear = () => { el.style.transition = ''; el.style.transform = ''; el.removeEventListener('transitionend', clear); };
-      el.addEventListener('transitionend', clear);
-      setTimeout(clear, 520);
+      moves.push({ el, dx, dy });
     });
+    // ② 批量播：一次性把「旧位置 → 新位置」交给合成器
+    for (let mi = 0; mi < moves.length; mi++) {
+      const el = moves[mi].el, dx = moves[mi].dx, dy = moves[mi].dy;
+      try {
+        if (el.__qaFlip) { try { el.__qaFlip.cancel(); } catch { /* 已结束 */ } }
+        const a = el.animate(
+          [{ transform: `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)` }, { transform: 'none' }],
+          { duration: 450, easing: 'cubic-bezier(.22, .85, .28, 1)' }
+        );
+        el.__qaFlip = a;
+        a.addEventListener('finish', () => { if (el.__qaFlip === a) el.__qaFlip = null; }, { once: true });
+      } catch { /* WAAPI 不可用时行留在原位 */ }
+    }
   }
 }
 
@@ -1455,7 +1570,7 @@ function renderUsageCharts(stats, box) {
   const daysStamp = `${width}|${metric}|${stats?.computedAt || ''}`;
   const dayEl = box.querySelector('[data-chart="days"]');
   if (dayEl && dayEl.dataset.sig !== daysStamp) {
-    dayEl.innerHTML = days.length ? usageLineChart(days, metric, width, 232) : '<div class="uc-empty muted">这段时间没有记录</div>';
+    dayEl.innerHTML = days.length ? usageLineChart(days, metric, width, 300) : '<div class="uc-empty muted">这段时间没有记录</div>';
     dayEl.dataset.sig = daysStamp;
   }
   // R218（用户：「超出的群聊可以先收起来」）：左侧面板高度统一成 --usage-panel-h(360) 后，
@@ -1515,6 +1630,7 @@ function bindUsageDimObserver() {
   if (!box || typeof MutationObserver === 'undefined') return;
   usageDimObserverBound = true;
   new MutationObserver(() => {
+    if (box.dataset.udim === 'plugins' && state.tab === 'usage') loadPluginUsage(usageRange);
     const args = state.usageRenderArgs;
     if (!args || !args.stats || state.tab !== 'usage') return;
     renderChatsBars(args.stats, box);
@@ -1528,19 +1644,20 @@ function usageHeroSpark(points, metric) {
   const list = points || [];
   const n = list.length;
   if (n < 2) return '';
-  const W = 1000, H = 44, pad = 3;
+  const W = 1000, H = 44, padY = 6;
   const vals = list.map((p) => Math.max(0, metricOf(p, metric)));
   const max = Math.max(...vals, 0);
   const min = Math.min(...vals, 0);
   const span = (max - min) || 1;
+  // 横向保持从最左到最右铺满：这条线是 Hero 的“横跨全宽”情绪线，不能缩进。
+  // 只在上下留出线宽的安全边距；末端不再画会贴在卡片边缘、被裁掉一半的圆点。
   const X = (i) => (W * i) / (n - 1);
-  const Y = (v) => H - pad - ((H - pad * 2) * (v - min)) / span;
+  const Y = (v) => H - padY - ((H - padY * 2) * (v - min)) / span;
   const line = vals.map((v, i) => `${i ? 'L' : 'M'}${X(i).toFixed(1)},${Y(v).toFixed(1)}`).join(' ');
   const area = `${line} L${W.toFixed(1)},${H} L0,${H} Z`;
   return `<svg class="uh-spark-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" focusable="false">`
     + `<path class="hs-area" d="${area}"/>`
     + `<path class="hs-line" d="${line}" pathLength="1" vector-effect="non-scaling-stroke"/>`
-    + `<circle class="hs-last" cx="${X(n - 1).toFixed(1)}" cy="${Y(vals[n - 1]).toFixed(1)}" r="3.2"/>`
     + `</svg>`;
 }
 function renderHeroSpark(stats, box) {
@@ -2008,11 +2125,20 @@ function renderUsageInsights(stats, box) {
 }
 
 let usageSeenOnce = false;        // 是否渲染过一次用量页：入场动画只在首次播放
+/* 2026-12-08：范围按钮点击后如果触发整页重建（首次切某范围会先换骨架），
+   焦点会掉回 body。记下本次想保留的范围，重建完成时还给新按钮（3s 内有效）。 */
+let usageFocusRange = '';
+let usageFocusRangeAt = 0;
 function renderUsagePage(stats, st, prices) {
   const box = $('#usage-page');
   if (!box) return;
   // 首次进入播入场动画；之后切页重建 DOM 不再重播（见 04-usage.css 的 [data-fresh] 段）——
   // 否则每次切页都"整页浮现"，数据明明还在却像刚加载完，被感知为慢。
+  // 2026-12-08：重建整页（首次切某个范围 / 刷新）会换掉控制条节点；记住
+  // 点击前的范围/指标，重建完成后把焦点还给新按钮，键盘用户不会掉回 body。
+  const focusRange = document.activeElement?.dataset?.range || '';
+  const focusMetric = document.activeElement?.dataset?.metric || '';
+  const pendingRange = usageFocusRange && (Date.now() - usageFocusRangeAt < 3000) ? usageFocusRange : '';
   box.dataset.fresh = usageSeenOnce ? '0' : '1';
   usageSeenOnce = true;
 
@@ -2031,10 +2157,16 @@ function renderUsagePage(stats, st, prices) {
         <div class="usage-ctrl">
           <span class="usage-metrics" title="选择三张图表显示的指标">
             <span class="usage-metrics-label">图表</span>
-            ${USAGE_METRICS.map(([k, label]) => `<button class="btn btn-small" data-metric="${k}">${label}</button>`).join('')}
+            <span class="usage-seg" data-usage-seg="metric" role="group" aria-label="图表指标">
+              <span class="usage-seg-ind" aria-hidden="true"></span>
+              ${USAGE_METRICS.map(([k, label]) => `<button class="btn btn-small" data-metric="${k}">${label}</button>`).join('')}
+            </span>
           </span>
           <span class="usage-sep"></span>
-          ${USAGE_RANGES.map(([v, label]) => `<button class="btn btn-small" data-range="${v}">${label}</button>`).join('')}
+          <span class="usage-seg usage-seg--range" data-usage-seg="range" role="group" aria-label="时间范围">
+            <span class="usage-seg-ind" aria-hidden="true"></span>
+            ${USAGE_RANGES.map(([v, label]) => `<button class="btn btn-small" data-range="${v}">${label}</button>`).join('')}
+          </span>
           <button class="btn btn-small" id="usage-refresh-btn" title="立即重算（跳过 3 小时缓存）">刷新</button>
           <span class="usage-fresh" id="usage-updated"></span>
         </div>
@@ -2166,6 +2298,10 @@ function renderUsagePage(stats, st, prices) {
            数据来自 /api/usage/plugins（src/plugin-usage.js），数值为估算值
            （字符 / 2.5，与 llm.js 的 LCP 日志同口径）。 -->
       <div data-block="plugins" class="usage-sec">
+        <!-- 2026-12-04（第二批 B1）：插件统计是独立慢接口，切范围时顶部区间标签
+             先变、下方数字要等第二次请求才换。加一条块内状态行，明确"当前显示
+             的是哪个范围 / 是否在更新 / 失败后点哪重试"，避免拿旧数字当新口径读。 -->
+        <div data-plugin-status class="usage-plugin-status muted" role="status" aria-live="polite" hidden></div>
         <div class="usage-sec-head">
           <h3 class="usage-h3">按插件</h3>
           <!-- 段落头右侧：先给一句计量（几个插件、几个在用），再放本块专属的排序切换。
@@ -2210,7 +2346,10 @@ function renderUsagePage(stats, st, prices) {
 
   $$('#usage-page [data-range]').forEach((el) => {
     el.addEventListener('click', () => {
-      usageRange = el.dataset.range;
+      const wantRange = el.dataset.range;
+      usageRange = wantRange;
+      usageFocusRange = wantRange;
+      usageFocusRangeAt = Date.now();
       // 2026-11-17（用户反馈「第一次切近30天要卡一下才切过去」）：
       // 冷缓存时 loadUsageView 要等 /api/usage/stats + /api/status 回来才走到
       // updateUsagePage 里的按钮高亮，用户点下去那一刻没有任何反馈 —— 看着就是
@@ -2218,24 +2357,40 @@ function renderUsagePage(stats, st, prices) {
       // 同一套 btn-primary），数据随后原地填入。热缓存时 updateUsagePage 也会再
       // 设一次，classList.toggle 幂等，不冲突。只动按钮，不碰数据渲染。
       $$('#usage-page [data-range]').forEach((b) => {
-        b.classList.toggle('btn-primary', b.dataset.range === String(usageRange));
+        const on = b.dataset.range === String(usageRange);
+        b.classList.toggle('btn-primary', on);
+        b.setAttribute('aria-pressed', String(on));
       });
+      // 先让白色胶囊滑到新范围，再等数据回来；不要等接口回来才动高亮。
+      try { syncUsageSegs($('#usage-page'), true); } catch { /* 非致命 */ }
       // R226：inPlace —— 切范围原地更新数值层，不重建 DOM、不重播入场动画
-      loadUsageView({ force: true, keepContent: true, inPlace: true });
+      // 2026-12-08：原地更新仍会替换部分控制条节点，键盘焦点会掉回 body；
+      // 数据回来（或失败）后把焦点还给新选中的范围按钮。
+      Promise.resolve(loadUsageView({ force: true, keepContent: true, inPlace: true }))
+        .catch(() => {})
+        .finally(() => {
+          const next = [...document.querySelectorAll('#usage-page [data-range]')]
+            .find((b) => b.dataset.range === String(wantRange));
+          next?.focus({ preventScroll: true });
+        });
     });
   });
   // P0-03：刷新点击即进入"重算中"态（防抖 + 反馈），成功/失败都恢复按钮
   const refreshBtn = $('#usage-refresh-btn');
   refreshBtn?.addEventListener('click', () => {
     if (refreshBtn.disabled) return;
-    refreshBtn.disabled = true;
-    refreshBtn.textContent = '重算中…';
+    // 2026-12-12（P2-8）：原来写的是 refreshBtn.textContent = '重算中…' —— 「刷新」
+    // 两个字换成四个字，按钮（nowrap 自适应宽）瞬间变宽，同一行的范围胶囊被推着
+    // 横跳一下。改走 01-base.css:759 的加载态契约：原文案 + spinner，宽度不变。
+    // 「正在重算」的文字提示由 #usage-updated 旁的「· 更新中…」承担
+    // （04-usage.css:2745，由 loadUsageView 挂的 usage-switching 类点亮）。
+    qaBtnBusy(refreshBtn, true);
     // R230：带 keepContent+inPlace —— 强制加载也走原地更新，不再整页重建：
-    // ①「重算中…」按钮节点不会被 renderUsagePage 重建冲掉，反馈终能显示；
+    // ① 按钮节点不会被 renderUsagePage 重建冲掉，spinner 终能显示；
     // ② 命中缓存时不再 renderUsagePage 两次，且不丢「展开全部」等前端状态；
     // ③ 仍然 hard=true（服务端跳过 3h 缓存重算），数据照常是最新的。
     Promise.resolve(loadUsageView({ force: true, hard: true, keepContent: true, inPlace: true }))
-      .finally(() => { refreshBtn.disabled = false; refreshBtn.textContent = '刷新'; });
+      .finally(() => { qaBtnBusy(refreshBtn, false); });
   });
 
   // 图表指标切换：只重画图，不重新请求接口（数据没变）
@@ -2322,6 +2477,18 @@ function renderUsagePage(stats, st, prices) {
   if (state.pluginUsage && pluginUsageRange === usageRange) {
     try { renderPluginUsage(state.pluginUsage); } catch (e) { /* 恢复失败不阻塞主页 */ }
   }
+
+  // 重建后把焦点还给新控制条按钮（见函数顶部的 focusRange / focusMetric / pendingRange）。
+  const wantRange = focusRange || pendingRange;
+  const active = document.activeElement;
+  const canRestore = !!focusRange || !!focusMetric || active === document.body || !active?.isConnected;
+  if ((wantRange || focusMetric) && canRestore) {
+    const next = wantRange
+      ? [...box.querySelectorAll('[data-range]')].find((b) => b.dataset.range === wantRange)
+      : [...box.querySelectorAll('[data-metric]')].find((b) => b.dataset.metric === focusMetric);
+    next?.focus({ preventScroll: true });
+    if (pendingRange) usageFocusRange = '';
+  }
 }
 
 /** 只更新数值与表格行，不碰骨架。 */
@@ -2375,6 +2542,23 @@ function updateUsagePage(stats, st, prices) {
     };
     requestAnimationFrame(step);
   };
+  // 副标题（“今日 N 次会话运行”“输出 …”“命中 … / 输入 …”）只在文字真正变化时
+  // 轻淡入，避免范围切换 / 轮询刷新时小字无声跳变。只动 opacity，不触发布局。
+  const setSub = (field, v) => {
+    const el = box.querySelector(`[data-field="${field}"]`);
+    if (!el) return;
+    const s = String(v);
+    if (el.textContent === s) return;
+    el.textContent = s;
+    if (reducedMotion()) return;
+    // 2026-12-09：改走 qaAnimateOnce —— 快速切范围时同一字段可能连着变两次，
+    // 旧实现会叠两段淡入；统一入口先取消上一段。
+    qaAnimateOnce(
+      el,
+      [{ opacity: .52 }, { opacity: 1 }],
+      { duration: 150, easing: 'cubic-bezier(.33, 1, .68, 1)' }
+    );
+  };
 
   // 价格口径说明（不再显示"当前模型" —— 全天可能换过多个模型）
   const today = st?.usage || {};
@@ -2384,7 +2568,7 @@ function updateUsagePage(stats, st, prices) {
   //   大字 runs      = LLM 调用次数（本页统计，一个会话多轮就是多次）
   //   /api/status 的 usage.runs = 会话运行次数（每完成一个会话 +1）
   // 现在把口径写进文案，避免"看起来自相矛盾"。
-  set('runs-sub', `今日 ${today.runs ?? 0} 次会话运行`);
+  setSub('runs-sub', `今日 ${today.runs ?? 0} 次会话运行`);
   // 搜索次数：只列数量，不参与成本计算（搜索通常是资源包或免费的）
   const searches = Number(stats?.searchCount) || 0;
   // ⚠️ fmtTok 是 toLocaleString，浮点中间值会短暂显示 3 位小数（1,234.567），
@@ -2394,18 +2578,52 @@ function updateUsagePage(stats, st, prices) {
   {
     const nSearch = Number(stats?.toolCounts?.web_search) || 0;
     const nFetch = Number(stats?.toolCounts?.web_fetch) || 0;
-    set('search-sub', searches
+    setSub('search-sub', searches
       ? `搜索 ${nSearch} · 抓网页 ${nFetch}`
       : '本区间没有联网');
   }
   tweenField('prompt', t.promptTokens, (v) => fmtTok(Math.round(v)));
-  set('prompt-sub', `输出 ${fmtTok(t.completionTokens)}`);
+  setSub('prompt-sub', `输出 ${fmtTok(t.completionTokens)}`);
   // P1-06（2026-11-14）：区间内没有任何调用时，命中率是"无数据"而不是"缓存很差"
   // ——曾经 fmtRate(0) 显示红色的 0.0%，把新装首次使用 / 「今日」无调用吓一跳。
   // 没调用时显示 '—'（环形也走灰色 none 档，见下方 tone）。
   const hasRuns = (Number(t.runs) || 0) > 0;
-  set('rate', hasRuns ? fmtRate(t.cacheHitRate) : '—');
-  set('rate-sub', `命中 ${fmtTok(t.cachedTokens)} / 输入 ${fmtTok(t.promptTokens)}`);
+  // 圆环中心的大百分比也跟圆环一起滚到新值：此前圆环 0.65s 长出来，
+  // 中间的 93.1% 却是瞬间跳变，切换范围时容易看成“数字先到、弧后到”。
+  const setRateValue = (rateValue, show) => {
+    const el = box.querySelector('[data-field="rate"]');
+    if (!el) return;
+    if (!show) {
+      el.textContent = '—';
+      el.dataset.rateV = '0';
+      el.dataset.run = '';
+      return;
+    }
+    const target = Math.max(0, Math.min(100, (Number(rateValue) || 0) * 100));
+    const from = Number(el.dataset.rateV ?? target);
+    el.dataset.rateV = String(target);
+    const txt = (v) => `${v.toFixed(1)}%`;
+    if (reducedMotion() || from === target) {
+      const s = txt(target);
+      if (el.textContent !== s) el.textContent = s;
+      return;
+    }
+    const run = String(Number(el.dataset.run || 0) + 1);
+    el.dataset.run = run;
+    const t0 = performance.now();
+    const DUR = 480;
+    const ease = (p) => 1 - Math.pow(1 - p, 3);
+    const step = (now) => {
+      if (el.dataset.run !== run) return;
+      const p = Math.min(1, (now - t0) / DUR);
+      const s = txt(from + (target - from) * ease(p));
+      if (el.textContent !== s) el.textContent = s;
+      if (p < 1) requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  };
+  setRateValue(t.cacheHitRate, hasRuns);
+  setSub('rate-sub', `命中 ${fmtTok(t.cachedTokens)} / 输入 ${fmtTok(t.promptTokens)}`);
   // P1-05：这行分母是命中率唯一的口径说明（CSS 截断已改为换行），补 title 双保险
   const rateSubEl = box.querySelector('[data-field="rate-sub"]');
   if (rateSubEl) {
@@ -2433,7 +2651,7 @@ function updateUsagePage(stats, st, prices) {
     const bits = [];
     if (dayCount >= 2 && totalCost > 0) bits.push(`日均 ${fmtYuan(totalCost / dayCount)} · 共 ${dayCount} 天`);
     if (noPriceHint) bits.push(noPriceHint);
-    set('cost-sub', bits.join(' · ') || '按当前区间累计估算');
+    setSub('cost-sub', bits.join(' · ') || '按当前区间累计估算');
   }
   const rate = Number(t.cacheHitRate);
   const ratePct = Number.isFinite(rate) ? Math.max(0, Math.min(100, rate * 100)) : 0;
@@ -2465,7 +2683,9 @@ function updateUsagePage(stats, st, prices) {
 
   // 范围按钮高亮
   $$('#usage-page [data-range]').forEach((el) => {
-    el.classList.toggle('btn-primary', el.dataset.range === String(usageRange));
+    const on = el.dataset.range === String(usageRange);
+    el.classList.toggle('btn-primary', on);
+    el.setAttribute('aria-pressed', String(on));
   });
 
   // 统计新鲜度：服务端把统计结果缓存住了（默认 3 小时一次），所以这页的数字
@@ -2585,8 +2805,18 @@ function updateUsagePage(stats, st, prices) {
 
   // 图表指标按钮高亮
   $$('#usage-page [data-metric]').forEach((el) => {
-    el.classList.toggle('btn-primary', el.dataset.metric === usageMetric());
+    const on = el.dataset.metric === usageMetric();
+    el.classList.toggle('btn-primary', on);
+    el.setAttribute('aria-pressed', String(on));
   });
+  // 指标 / 范围两段胶囊：首次直接落位，之后切选项 200ms 滑动；
+  // 控制条宽度变化（换行 / 字体 / 窗口）由 ResizeObserver 重新对齐。
+  try {
+    const segPrimed = box.dataset.segPrimed === '1';
+    box.dataset.segPrimed = '1';
+    syncUsageSegs(box, segPrimed);
+    observeUsageSegs(box);
+  } catch { /* 非致命 */ }
 
   // 四个维度块的段落计量 + 摘要行（「按插件」那块由 renderPluginUsage 自己填）
   fillUsageSectionSummaries(stats, box);
@@ -2646,14 +2876,31 @@ function fillUsageSectionSummaries(stats, box) {
   const setMeta = (k, txt) => {
     const el = box.querySelector(`[data-meta="${k}"]`);
     if (!el) return;
-    if (el.textContent !== txt) el.textContent = txt;
+    if (el.textContent !== txt) {
+      el.textContent = txt;
+      if (txt && !reducedMotion()) {
+        // 2026-12-09：改走 qaAnimateOnce（快速切范围时同一字段可能连着变两次）。
+        qaAnimateOnce(el, [{ opacity: .5 }, { opacity: 1 }], { duration: 150, easing: 'cubic-bezier(.33, 1, .68, 1)' });
+      }
+    }
     // 计量文字可能为空（没有记录时）——空着比写"0 个"更诚实，也少一行噪声
     el.style.display = txt ? '' : 'none';
   };
   const setSum = (k, html) => {
     const el = box.querySelector(`[data-sum="${k}"]`);
     if (!el) return;
-    if (el.innerHTML !== html) el.innerHTML = html;
+    if (el.innerHTML !== html) {
+      el.innerHTML = html;
+      // 右栏结论只在真正换内容时淡一下；轮询值没变不会重播。
+      if (html && !reducedMotion()) {
+        // 2026-12-09：改走 qaAnimateOnce（快速切范围时同一字段可能连着变两次）。
+        qaAnimateOnce(
+          el,
+          [{ opacity: .55 }, { opacity: 1 }],
+          { duration: 160, easing: 'cubic-bezier(.33, 1, .68, 1)' }
+        );
+      }
+    }
     el.style.display = html ? '' : 'none';
   };
   // 会话/模型名可能很长，摘要行里截断，完整名字在表格里
@@ -2780,6 +3027,11 @@ function fillUsageSectionSummaries(stats, box) {
  * 3. 竞态防护：请求期间用户可能切走或改了时间范围，回来时丢弃过期结果
  */
 let usageLoadToken = 0;          // 每次加载递增，用于丢弃过期结果
+// 2026-12-09：首次打开用量页时，本地接口通常 15~30ms 就返回；旧实现先
+// innerHTML 骨架、再在同一两帧内换成正式页 —— 骨架只亮了 17ms，看起来就是
+// 一次灰白闪屏（用户反馈的“切过去闪一下”）。这里把骨架延后 90ms：接口快就
+// 完全不画骨架，慢才显示。只影响首进/无缓存路径，原地更新和范围切换不变。
+let usageSkeletonTimer = 0;
 // R226（2026-11-14，用户反馈「上面切换的时候下侧会闪烁」）：按范围缓存最近几次
 // 加载成功的数据（range → {stats, st, prices}，LRU 上限 6）。用途有二：
 //   ① 切回用量页时立即画出旧内容，避免"黑一下"（原 usageLastData 只存 1 个范围，
@@ -2795,18 +3047,21 @@ function usageDataCachePut(range, data) {
   }
 }
 
-// ── 近 30 天预热（2026-11-20）──────────────────────────────────────────
+// ── 近 30 天 / 今日预热（2026-11-20；2026-12-07 补今日）──────────────
 // 用户反馈：打开软件后第一次点「近 30 天」会先卡一下才切过去。
 // 原因：用量页默认只加载「近 7 天」；近 30 天是冷缓存，点下去要等后端现场
 // 汇总 30 天（本机实测 ~300ms，启动期主进程忙时更久）。页面稳定后空闲预热一次，
 // 点击时就能命中 usageDataCache 立即切换（后台仍会拉最新数据）。
-// 只预热 30 天：今日很便宜，全部可能很贵，不值得在用户没点之前先算。
-let usagePrefetchAt = 0;                         // 失败也节流 60s，避免每次切页都重算
+// 2026-12-07：用户重启后第一次点「今日」也会卡一下（之后正常）。今日统计很便宜，
+// 直接在初始 7 天加载完成后 setTimeout(0) 预取，不等 idle；近 30 天仍走 idle。
+// 「全部」可能很贵，仍不预热。
+const usagePrefetchAt = Object.create(null);      // 每个 range 失败也节流 60s
 function prefetchUsageRange(range) {
   if (!range || range === usageRange || usageDataCache.has(range)) return;
   const now = Date.now();
-  if (usagePrefetchAt && now - usagePrefetchAt < 60_000) return;
-  usagePrefetchAt = now;
+  const last = usagePrefetchAt[range] || 0;
+  if (last && now - last < 60_000) return;
+  usagePrefetchAt[range] = now;
   Promise.all([
     api(usageStatsUrl(range, false), { timeoutMs: 15000 }),
     api('/api/status', { timeoutMs: 15000 })
@@ -2866,9 +3121,27 @@ let pluginUsageAt = 0;
 let pluginUsageRange = '';
 
 let pluginUsageToken = 0;                        // P1-16：竞态防护令牌
+
+// 2026-12-04（第二批 B1）：块内状态行。rangeLabel 与顶部区间按钮口径一致。
+function pluginStatus(text, tone = 'muted') {
+  const el = $('#usage-page [data-plugin-status]');
+  if (!el) return;
+  if (!text) { el.hidden = true; el.textContent = ''; return; }
+  el.hidden = false;
+  el.textContent = text;
+  el.className = `usage-plugin-status ${tone === 'err' ? 'forge-error' : 'muted'}`;
+}
+const pluginRangeLabel = (range) => ({
+  today: '今日', '7d': '近 7 天', '30d': '近 30 天', all: '全部'
+}[String(range)] || String(range || '当前范围'));
+
 async function loadPluginUsage(range, { force = false } = {}) {
   if (!force && pluginUsageRange === range && Date.now() - pluginUsageAt < 30000) return;
   const token = ++pluginUsageToken;
+  // 只在"确实要换范围"时标注；首次加载 pluginUsageRange 为空则不打扰
+  if (pluginUsageRange && pluginUsageRange !== range) {
+    pluginStatus(`正在更新「${pluginRangeLabel(range)}」的插件数据… 下方暂时仍是「${pluginRangeLabel(pluginUsageRange)}」的数字`);
+  }
   try {
     const r = await api(`/api/usage/plugins?range=${encodeURIComponent(range)}`, { timeoutMs: 20000 });
     // P1-16（2026-11-14）：曾经回包即渲染，无任何守卫 —— 快速切范围时，慢的旧
@@ -2881,6 +3154,11 @@ async function loadPluginUsage(range, { force = false } = {}) {
     pluginUsageRange = range;
     state.pluginUsage = r;
     renderPluginUsage(r);
+    // 2026-12-04（第二批 B1）：数据到齐，撤掉"正在更新"标注（短暂显示已更新）
+    pluginStatus(`✓ 插件数据已更新至「${pluginRangeLabel(range)}」`);
+    setTimeout(() => {
+      if (pluginUsageToken === token) pluginStatus('');
+    }, 2600);
   } catch (e) {
     // ⚠️ 2026-11-20 修（P1）：失败分支原来没有守卫 —— 旧范围（如 7 天）的请求
     //    超时后，会把当前已经渲染好的新范围（30 天）插件表整块替换成错误文案，
@@ -2890,10 +3168,15 @@ async function loadPluginUsage(range, { force = false } = {}) {
     // 2026-10-20：原文案让用户"重启 QQ Agent 后重试"—— 代价太重，而且这里失败
     // 多半是后端一时没响应（接口本身存在，上面刚成功过）。页面上就有「刷新」，
     // 它走的是 force=true，会把插件统计一起重拉，指过去就够了。
+    // 2026-12-04（第二批 B1）：原来的失败提示只写进 [data-table="plugins"] tbody，
+    //   而该表在 <details> 默认折叠里 —— 用户面对空白/旧图，根本看不到可操作提示。
+    //   现在把可操作提示放到块顶状态行（视线所在），折叠表格保留细节供展开查看。
+    const errText = `插件统计暂时拿不到（${String(e?.message || '后端未响应')}）—— 点上方「刷新」重试。`;
+    pluginStatus(`⚠️ ${errText}`, 'err');
     const tb = $('#usage-page [data-table="plugins"] tbody');
     if (tb) {
       tb.innerHTML = '<tr><td colspan="8" class="muted" style="text-align:center;padding:18px">'
-        + `插件统计暂时拿不到（${esc(String(e?.message || '后端未响应'))}）—— 点上方「刷新」重试。`
+        + esc(errText)
         + '</td></tr>';
     }
   }
@@ -3277,6 +3560,13 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
   // ── 强制加载（页签进入 / 切时间范围 / 点刷新）──
   const token = ++usageLoadToken;
   const range = usageRange;
+  if (usageSkeletonTimer) { clearTimeout(usageSkeletonTimer); usageSkeletonTimer = 0; }
+  // 2026-12-07：重启后第一次点「今日」卡 —— 今日统计在此之前从未加载，
+  // 第一次点击要等后端汇总 + 布局切换。这里在当前范围请求发出的同时就
+  // 并行预热今日（今日统计便宜），用户点过去时前端缓存通常已经就绪。
+  if (range !== 'today' && state.tab === 'usage') {
+    try { prefetchUsageRange('today'); } catch { /* 预热失败不影响主加载 */ }
+  }
 
   // R226（2026-11-14，用户反馈「上面切换的时候下侧会闪烁」，两轮修复）：
   //   第一轮：切范围不再闪骨架屏 —— 保留旧内容淡示"切换中"。
@@ -3287,8 +3577,11 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
   //   全在里面），原地更新只有真实变化的部分会动。
   // inPlace 判据：页面上有**非骨架**的用量内容（骨架里没有可填充的字段节点，
   // 直接 update 会扑空）；首进页面（骨架或空）仍走原来的骨架→重建流程。
+  // 自动判断是否原地更新：页面上已有非骨架内容时，切回用量页 / 刷新都不再
+  // 重建整页 DOM（图表/表格/事件监听全部保留，只改数值）。首进页面仍走骨架。
+  // opts_inPlace 保留给调用方兼容；实际只要页面已渲染就原地更新。
   const cached = usageDataCache.get(range) || null;
-  const inPlace = !!opts_inPlace && !!box.querySelector('.usage-hero:not(.skeleton)');
+  const inPlace = !!box.querySelector('.usage-hero:not(.skeleton)');
   // R231：骨架阶段也要先定维度。正式页面的 data-udim 由 14-chrome.js 的
   // applyUsageDim 在 updateUsagePage（数据回来后）才写入，而 index.html 里
   // #usage-page 初始没有这个属性 —— 骨架时不设，R231 给底部占位加的
@@ -3303,7 +3596,15 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
   } else if (inPlace) {
     box.classList.add('usage-switching');
   } else {
-    box.innerHTML = renderUsageSkeleton();
+    // 首进且无缓存：延后 90ms 再画骨架。本地接口常在 15~30ms 返回，
+    // 直接画会只亮一两帧再被正式页替换，产生一次灰白闪屏；90ms 后仍未
+    // 返回才显示，慢加载的用户仍能马上看到布局占位。
+    usageSkeletonTimer = setTimeout(function () {
+      usageSkeletonTimer = 0;
+      if (token !== usageLoadToken || state.tab !== 'usage' || usageRange !== range) return;
+      if (box.querySelector('.usage-hero:not(.skeleton)')) return;
+      box.innerHTML = renderUsageSkeleton();
+    }, 90);
   }
 
   try {
@@ -3313,8 +3614,20 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
     ]);
     const prices = state.modelPrices || {};   // 启动时已加载，无需再请求
     // 竞态：期间用户切走了页签、或又点了别的时间范围 → 这次结果作废
+    // token 不匹配 = 已经有更新的加载接管了 box，usage-switching 交给那次加载去清，
+    // 这里不能动（清了会让新加载的"更新中…"提示闪没）。
     if (token !== usageLoadToken) return;
-    if (state.tab !== 'usage' || usageRange !== range) return;
+    if (usageSkeletonTimer) { clearTimeout(usageSkeletonTimer); usageSkeletonTimer = 0; }
+    if (state.tab !== 'usage' || usageRange !== range) {
+      // 2026-12-12 修（P2）：token 还握在自己手里，但用户已经切走页签 —— 这次加载
+      // 不会再有第二次机会走到下面的 remove，'更新中…' 脉冲会一直留在 #usage-page
+      // 上（04-usage.css:2745 是 infinite 动画）。用户下次回到用量页时，若命中缓存
+      // 走原地更新，整段请求时间里都会挂着这句假提示，直到那次加载回来才消失。
+      // 强制加载分支每次都 ++usageLoadToken，所以能走到这一行说明没有更新的加载
+      // 在途，这个 class 就是本次调用自己加的（3593 行），自己收掉。
+      box.classList.remove('usage-switching');
+      return;
+    }
 
     state.usageStats = stats;
     usageDataCachePut(range, { stats, st, prices });
@@ -3333,11 +3646,15 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
       //    所以这里只能"直接调用"，不能再赋值（赋 undefined 会把页面清空）。
       renderUsagePage(stats, st, prices);
     }
-    // 范围变了 → 插件统计也要重算（force：点刷新/切范围必须拿到新数）
-    loadPluginUsage(range, { force: true });
+    // 只有用户正在看「按插件」时才拉这个慢接口；默认按天/按会话/按模型
+    // 不必为了一个隐藏块扫全部会话。切到按插件时由 bindUsageDimObserver 补拉。
+    if (box.dataset.udim === 'plugins') {
+      loadPluginUsage(range, { force: hard || !!opts_inPlace });
+    }
 
     // 页面已经稳定 → 空闲时预热「近 30 天」，消掉第一次点击的冷启动等待。
-    // 用 requestIdleCallback 让 7 天的主内容/图表先画完；没有该 API 就退 600ms。
+    // 今日已在本次强制加载开始时并行预热，这里只处理 30 天；用
+    // requestIdleCallback 让 7 天的主内容/图表先画完，没有该 API 就退 600ms。
     if (range !== '30' && !usageDataCache.has('30') && state.tab === 'usage') {
       const idle = typeof window.requestIdleCallback === 'function'
         ? (fn) => window.requestIdleCallback(fn, { timeout: 2000 })
@@ -3345,11 +3662,12 @@ async function loadUsageView({ force = false, hard = false, keepContent = false,
       idle(() => prefetchUsageRange('30'));
     }
   } catch (e) {
+    if (usageSkeletonTimer) { clearTimeout(usageSkeletonTimer); usageSkeletonTimer = 0; }
     if (token !== usageLoadToken) return;
     // R226：切范围时旧内容还在页面上 —— 拿掉"切换中"淡示即可，别用错误页覆盖
     // （用户至少能看到上一次的数字）。P0-03：但不能完全无声 —— 挂非阻断横幅，
     // 写明当前看到的是几点的旧数据，并给重试入口。
-    if (keepContent || cached) {
+    if (keepContent || cached || inPlace) {
       box.classList.remove('usage-switching');
       showUsageErrNote(`用量统计刷新失败：${String(e?.message || '后端未响应')}。`);
       return;

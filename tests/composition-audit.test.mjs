@@ -60,6 +60,16 @@ test('干净源码不产生任何能力需求', () => {
   assert.equal(caps.size, 0);
 });
 
+test('提示词字符串里的 import(...) 只是文案，不计能力', () => {
+  const caps = scanCapabilities('export const prompt = "请使用 import(\'node:fs\') 读取文件";');
+  assert.ok(!caps.has('fs.read'), '字符串里的 import 不能触发 fs.read');
+  assert.ok(!caps.has('code.dynamic-specifier'), '字符串里的动态 import 文案不能触发 fail-closed');
+  // 同一段里真正写出 import 仍要识别（不能为了去误报把真调用一起放过）
+  const real = scanCapabilities('const fs = await import("node:fs"); const p = "import(\'x\')";');
+  assert.ok(real.has('fs.read'));
+  assert.ok(!real.has('code.dynamic-specifier'));
+});
+
 // ── 端到端：真的建一个层，看是否被拒 ────────────────────────────────
 function makeTempLayer({ manifest, source }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'composition-audit-'));

@@ -17,6 +17,8 @@ import { dayKeyOf, hourKeyOf, formatWhen, safeName } from './util.js';
 // · 缓存里的数组调用方一律 filter/slice/sort 生成新数组，不就地改，安全。
 const ARCHIVE_CACHE_MAX = 8;
 const ARCHIVE_CACHE_TTL_MS = 120000;
+/** 缓存总消息条数上限；单个归档最多 batchMax 条，超限按 LRU 淘汰旧会话。 */
+const ARCHIVE_CACHE_MAX_MESSAGES = 200000;
 
 function archiveFile(messagesDir, chatKey) {
   return path.join(messagesDir, `${safeName(chatKey)}.json`);
@@ -45,12 +47,35 @@ export class ArchiveReader {
     this.batchMax = batchMax;
     // 2026-11-25：解析结果缓存，chatKey → { size, mtimeMs, msgs, at }
     this._cache = new Map();
+    /** 当前缓存里的消息总条数（不是字节；用于给 8 个档案再加一道总量上限）。 */
+    this._cacheMessages = 0;
+  }
+
+  /** 清掉 TTL 已过的条目；不仅“访问到的那一个”，而是整张缓存。 */
+  #pruneCache(now = Date.now()) {
+    for (const [key, hit] of this._cache) {
+      if (!withinWindow(hit.at, ARCHIVE_CACHE_TTL_MS, now)) {
+        this._cache.delete(key);
+        this._cacheMessages -= Number(hit?.msgs?.length) || 0;
+      }
+    }
+  }
+
+  /** 按插入/LRU 顺序淘汰最旧的一条（调用方保证 cache 非空）。 */
+  #evictOldest() {
+    const key = this._cache.keys().next().value;
+    if (key === undefined) return false;
+    const hit = this._cache.get(key);
+    this._cache.delete(key);
+    this._cacheMessages -= Number(hit?.msgs?.length) || 0;
+    return true;
   }
 
   #all(chatKey) {
     // 归档要的是"最近的记录"，所以走 tail 读法（取文件末尾一批）。
     // 巩固走的是另一条路（按 id 分页往前推），见 consolidate.js 的 loadMessages 注释。
     // 2026-11-25：整档解析结果加有界缓存，翻页不再重复读盘+parse（见文件头注释）。
+    this.#pruneCache();
     let st = null;
     try { st = fs.statSync(archiveFile(this.messagesDir, chatKey)); } catch { /* 读不到交给 loadMessages 兜底 */ }
     if (st) {
@@ -66,11 +91,14 @@ export class ArchiveReader {
     }
     const msgs = loadMessages(this.messagesDir, chatKey, { batchMax: this.batchMax, tail: true });
     if (st) {
+      const old = this._cache.get(chatKey);
+      if (old) this._cacheMessages -= Number(old?.msgs?.length) || 0;
       this._cache.delete(chatKey);
       this._cache.set(chatKey, { size: st.size, mtimeMs: st.mtimeMs, msgs, at: Date.now() });
-      while (this._cache.size > ARCHIVE_CACHE_MAX) {
-        this._cache.delete(this._cache.keys().next().value);
-      }
+      this._cacheMessages += Number(msgs.length) || 0;
+      // 条目数 + 总消息数双上限；当前这条即使自己就超过总上限也保留（否则永远缓存不上）。
+      while (this._cache.size > ARCHIVE_CACHE_MAX && this._cache.size > 1) this.#evictOldest();
+      while (this._cacheMessages > ARCHIVE_CACHE_MAX_MESSAGES && this._cache.size > 1) this.#evictOldest();
     }
     return msgs;
   }

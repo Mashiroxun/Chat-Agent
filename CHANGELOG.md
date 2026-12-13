@@ -4,6 +4,478 @@
 
 ---
 
+## 外部交接单 39 项修复（2026-12-13，不升版本号）
+
+按 ChatGPT 6.3 Astra 的《QQAgent-0.4.9.7-修复交接单》逐项复现并修复。修复前附录 A/B **18 通过 / 34 失败**，修复后 **52 / 52 通过**；附录 C 窗口测试 **6 / 6 通过**。详细映射见 `docs/impl/QQAgent-0.4.9.7-交接单修复-20261213.md`。
+
+- **数据安全**：M1–M6 迁移/回滚（编号复用、EBUSY 读失败不再覆盖新消息/新印象、manifest 持久化后才改目标、分页不重复）；F1–F2 修复工单回滚保留手改、写后回读失败仍可回退；M5 累计统计回滚保留导入后新增（10 → 15）。
+- **并发与发送**：C1 配置版本先读体再比较；R 提醒在取消/暂停/停止后不再入队；A1–A4 尝试级预算、取消原因传播、无关配置不重排主动话题；O1 null 回执不当成功；K1 关键词部分失败明确报告。
+- **桌宠与插件数据**：P1/P2 身份隔离与删除失效；U1/U2 发送期间新草稿不丢；D1–D4 一次 EBUSY 不再把有效统计/表情/隐藏名单/桌宠状态回退。
+- **其他**：S1/S2 时间解析、K2 计算器嵌套负底数、L1–L3 用量账本、V1 图片尺寸、E1/E2 示例、W1 批处理无 BOM + 读取兼容、B3 发布预检相对路径。
+- **待查证 4 项**：T1 背景图先保存再删旧图；T2 去掉重复 components/模型键；T3 隔离目录回滚失败带路径可重试；T4 帮助面板文字降级检查部分送达。
+- **首页更新报告**：0.4.9.7 从 229 → 241 条，`date` 更新为 2026-12-13，12 组交接单修复已置顶；两份 stage-report 测试同步。
+- **测试**：新增 `tests/handoff-regression-20261213.test.mjs`、`tests/handoff-project-20261213.test.mjs`、`tests/handoff-static-20261213.test.mjs`、`tests/handoff-extra-20261213.test.mjs`；全量 **2635 项 / 2634 通过 / 1 跳过 / 0 失败**；8 个内置模块基线已重算。
+- **发布预检**：门禁 A 已能正常跑完（相对路径修复）；6 条测试样例 PII/密钥提示已改为占位号段清零，预检扫描只剩 `data/` 运行时数据一项（打包命令必须排除）。未打包、未升版本。
+
+---
+
+## 市场保滚动 + 记忆整理跨会话两处回归修复（2026-12-13，不升版本号）
+
+复核 12-12 其他代理的改动时发现两处回归：
+
+- **市场分批渲染破坏安装后的滚动保持**（`ui/app/16-market.js`）：12-12 为首次进市场不卡顿，把 402 张卡片改成「先铺 40 张 + requestIdleCallback 补其余」。但安装 / 待确认 / 安装失败 / 草稿同步 / 模块状态刷新这五条路径原本都会保存并恢复 `scrollTop` —— 重画瞬间只有 40 张，内容高度骤降，浏览器把位置夹回顶部，之后再补卡也回不到原处（CDP 实测 5000 → 860 → 2118）。现在 `renderMarketList(kind, { keepScrollTop })` 会先同步补到原视口附近再写回；正常首进 / 筛选仍走分批。
+- **记忆整理 SSE 误操作当前会话按钮**（`ui/app/02-sse-sessions.js`）：`memory-update` 事件带的是它自己的 `chatKey`，旧实现无条件操作 `#mem-consolidate-btn` / `#mem-consolidate-status`。A 群开始整理会把 B 群的按钮锁死并挂 spinner；A 群结束又会把 B 群仍在整理中的按钮解锁，用户能再点一次（后端 409）。现在详情控件只在 `chatKey` 等于 `state.currentMemoryChatKey` 时操作，列表徽标仍按事件更新。
+- **更新报告**：0.4.9.7 从 227 → 229 条，两条插在 12-12 修复之后；两份 stage-report 测试计数同步。
+- **测试**：新增 `tests/market-scroll-keep-20261213.test.mjs`（3 项）与 `tests/memory-consolidate-sse-20261213.test.mjs`（3 项）；全量 **2573 项 / 2572 通过 / 1 跳过 / 0 失败**。
+- **实测**：CDP 在 617 张卡的市场里把列表滚到 3000px，强制重画并传入 `keepScrollTop`，重画前后保持同一位置且补卡完成后不漂移；记忆整理没有双账号环境，用源码契约测试锁定。
+
+---
+
+## P3-18 牌堆落位动画被 SSE/轮询截断修复（2026-12-12，不升版本号）
+
+用户授权修完剩余 bug（暂不发布 0.4.9.7，A-1 发版门禁排除）。
+
+- **根因**：`ui/app/21-account-switch.js` 的 `fireArrive()` 在开头就清 `pendingArrive=false`；落位动画播放期间（600ms 内）若 SSE/轮询让账号列表签名变化触发 `renderStack` 重建，旧代码无条件 `remove('qa-acc-arrive')` 掐断动画，而 `pendingArrive` 已 false → 不补播 → 动画永久丢失。
+- **为何不照抄 qoder 方案**：qoder 曾引入"窗口内每次重建都重播"又自行回滚——高频推送时会反复重播抖动。
+- **修复**：实测确认"父级 class 保留时，innerHTML 重建的新子层会从 0 重播动画"。据此改为：动画正在播时重建**不摘 class**，让新 layer 自然重播，并用 `arriveReplays` 限制**窗口内至多补播一次**，之后照旧摘；补播时重挂 600ms 清理定时器防 class 永久残留。`playArrivalAnimation` 每次落位重置计数。
+- **验证**：`tests/account-switch-arrive-20261211.test.mjs` 加 P3-18 契约断言；Edge 无头模拟实测"首播→第1次重建补播→第2次重建不补播→终态无残留"。全量 2567/2567 通过。
+
+---
+
+## 复核 qoder（MiniMax-M4）UI 修复 + 补卡片错峰（2026-12-12，不升版本号）
+
+用户要求复核 qoder 本轮用 MiniMax-M4 做的 UI 动画/交互修复。解析其会话日志（84 次 Edit / 24 文件），两名只读代理分别复核 CSS / JS：
+
+- **总体质量良好**：CSS 21 处、JS 59 处修改绝大部分已落地且逻辑正确；3 处高风险点（settle 豁免 / 遮罩 fill / usage 竞态）判断成立；P2-8 按钮 loading 改造覆盖完整。全量测试 2566/2566 通过。与我今晚的改动无冲突共存。
+- **补一处 qoder 遗漏**：`ui/10-motion-polish.css` 里 qoder 让第 9 张起的卡片也淡入，但没给 `animation-delay` —— 配合我做的市场分批渲染（首屏 40 张），后 32 张会在 t=0 同时亮起。补 4 档错峰 delay（140/154/168/180ms，保持高特异性以免被 animation 简写重置），并修正矛盾注释；`tests/ui-logic-guards.test.mjs` 加 3 条断言。
+- **发现一处待用户决定**：`ui/app/21-account-switch.js` 的 P3-18（牌堆落位动画被 SSE/轮询截断）修复被 qoder 在 17:46 自己逐条回滚。很可能是其后续审查判定"窗口内每次重播会抖动"而主动放弃——不盲目重做，若要修需带冷却（窗口内最多重播一次 / 300ms 冷却），属产品取舍。
+- 复核报告：`audit-20261211/qoder修复复核-{CSS,JS,汇总}-20261212.md`。
+
+---
+
+## 未修 bug 盘点收尾：D4B-1 文案 + 三条低风险加固（2026-12-12，不升版本号）
+
+用户问"还剩多少没修"。只读盘点 40+ 份历史审计报告并逐条验证当前源码（`audit-20261211/未修bug盘点-20261212.md`）：确认缺陷级未修只剩 A-1 发版门禁（P1，需用户决定 git 操作）和 D4B-1 文案（P3）——后者此前被误记为"已改"。本轮补齐：
+
+- **D4B-1**（`ui/app/10-feedback.js:58`）：文案"右键单击成员，或点名字旁的 ⊘"改为只提 ⊘ 按钮（该文件确实无 `contextmenu` 实现）。新增 `tests/blocklist-caption-20261212.test.mjs`。
+- **低风险加固三条**（`tests/lowrisk-hardening-20261212.test.mjs`）：
+  - `src/routes/providers.js` timeoutMs 补上限 120000（原先只钳下限，极大值让 `AbortSignal.timeout` 抛 RangeError 或 clamp 到 1ms 秒失败）；
+  - `src/routes/sessions.js` userIds 加 `.slice(0, 30)`（与 verify 端点一致，避免大数组同步循环卡事件循环）；
+  - `src/reply-rescue.js:67` 列表正则加 `m` 标志（两行正文时第二行的列表标记原本漏拦）。
+- **验证**：全量 2566 项 / 2566 通过 / 0 失败。
+- **仍需用户决定**：A-1 发版门禁（工作区 0.4.9.7 vs HEAD 0.4.9.5 / tag v0.4.9.5）——涉及 commit/tag 不可逆操作，用户此前说暂不发布。其余 11 条为产品口径待确认或无害观察项，不建议动。
+
+---
+
+## D4A-1 日志级别原型链污染修复（2026-12-12，不升版本号）
+
+第四轮审计发现的 P2：`/api/logs/level` 未校验 level，`logger.setLevel` 用 `LEVELS[level] != null` 判断，原型链键（`constructor` / `__proto__` / `toString` 等）会通过，把 `this.level` 赋成函数/对象 → 落盘判据 `lv >= this.level` 恒 false → 磁盘日志被静默全关，而 `getLevel()` 兜底回 `'info'`、接口仍报 `ok:true`。
+
+- **修复两层，缺一不可**（`src/logger.js` + `src/routes/system.js`）：
+  - `setLevel` 改用 `Object.hasOwn(LEVELS, level) && Number.isInteger(LEVELS[level])` 白名单；
+  - 路由层对 `debug/info/warn/error` 四档做白名单，非法值返回 400 —— 只改第一层仍会回 `ok:true` 谎报成功。
+- **测试**：新增 `tests/logs-level-guard-20261212.test.mjs`（3 项：原型链键不改级别且落盘判据有效、源码白名单写法、路由层 400 且顺序正确）。
+- **说明**：此条此前在报告中标注"尚未修复"，现补齐。触发需控制台令牌、重启自愈，故定级 P2 不变。
+
+---
+
+## 首次切「扩展」页卡一下 — 市场列表分批渲染（2026-12-12，不升版本号）
+
+用户反馈首次启动时点顶栏「扩展」会小卡一下。顶栏「扩展」的落地页其实是**技能市场**，首次进入要一次性构建 402 张市场卡片（实测 /plugins 402 条），每张约 15 个子节点 —— 大 DOM 构建 + 布局阻塞了切页。
+
+- **根因**：`renderMarketList`（`ui/app/16-market.js`）用 `list.map(cardHtml).join('')` 一次构建全部卡片再 `innerHTML` 插入。首次数据回包后与切页动画撞在同一帧。
+- **修复**：单卡 HTML 抽成 `cardHtml()`；列表 > 40 条时先同步铺首屏 40 张 + "正在显示更多"占位，剩余按 60 张一批用 `requestIdleCallback`（带 `setTimeout` 兜底）在主线程空闲时补；用 `__mkBatchToken` 让筛选/搜索/重画时旧批次自动作废，不往新列表塞旧卡。
+- **实测**（CDP + mock 402 条）：首屏 40 张、600ms 后补齐 402 张；重画同步耗时 1.2ms。
+- **测试**：`tests/ui-logic-guards.test.mjs` 缓存断言改 `fullHtml` + 加 token / requestIdleCallback 断言；全量 2558 项 / 2555 通过 / 0 失败 / 3 跳过。
+
+---
+
+## 首次启动顶栏切换卡手 — 性能优化（2026-12-12，不升版本号）
+
+用户反馈首次启动时顶部导航栏切换仍有轻微卡手感。用 CDP 对真实页面做了 CPU profile + Performance 指标实测，定位到三处开销并修复：
+
+- **顶栏胶囊重复量布局**（主因，CPU profile 独占 ~48% 样本）：`syncTopIndicator` 每次切页都读 `active.offsetLeft/offsetTop/offsetWidth/offsetHeight`。这些坐标只依赖按钮布局、切换时按钮本身不动。改为按按钮缓存坐标，只在首次 / resize 时重测；并去掉每次都写但恒为 0/32 的 top/height（写了白触发 layout）。
+- **左栏高亮条强制重排**：`moveSideNavInd` 摘 no-anim 时用 `void ind.offsetHeight`（逼浏览器算完整布局），改用 `getComputedStyle(ind).transform`（只算这一个元素的样式）。
+- **首页更新报告历史节点过多**:切回会话页要重新布局的子树里有 1400+ 节点来自折叠的历史版本（17 个旧版本）。改成懒渲染——首次展开「历史版本」时才注入节点。实测会话页 DOM 从 **1843 节点降到 442**（-76%）。
+- **验证**：CDP 实测切页 layout 从 20 次 ~100ms 降至同等量级但节点更少；相关测试 + 全量 2558 项 / 2555 通过 / 0 失败 / 3 跳过。
+- **说明**：剩余的切页耗时主要是浏览器把 view 从 display:none 切回时重新布局的固有成本（headless 无 GPU 下 ~17ms；真实 Electron 有 GPU 合成会更快）。已消除 JS 侧可避免的重复布局，这是不重构 view 切换机制前提下的主要收益。
+
+---
+
+## 顶栏切换时选中文字短暂消失修复（2026-12-12，不升版本号）
+
+用户反馈：点顶部导航栏切换页面时，新选中页签的文字会"丢一下"。
+
+- **根因**：顶栏选中项现在是白色胶囊滑动（`top-tab-ind`，200ms 到位）+ 蓝色文字（`--sel-text-on-white`）。但激活文字色只走 `--dur-instant`（50ms）就从白变蓝 —— 中间 150ms 是"蓝字 + 还没滑到位的蓝底"，等于看不见。此前的色彩规则假设选中项自带白底，胶囊改造把白底拿走后没同步调整文字时序。
+- **修复**（`ui/10-motion-polish.css`）：加 `topTabTextIn` 关键帧，0~55% 保持白字（蓝底上清晰）、55~100% 过渡到蓝字（白胶囊上清晰），200ms `forwards` 与胶囊滑动同步。用 Edge 无头渲染定格动画 30% / 100% 两帧验证：中途白字可见、到位后蓝字可见。
+- **测试**：`tests/ui-logic-guards.test.mjs` 加三条断言锁定动画存在、终态保持、前半段白字；相关测试 94/94、全量 2558 项 / 2555 通过 / 0 失败 / 3 跳过。
+
+---
+
+## 会话设置右栏整片空白修复 + 更新报告补入（2026-12-12，不升版本号）
+
+用户截图反馈：会话设置页右栏只有标题和底部「群成员屏蔽名单」可见，中间四张卡（白名单 / 人设 / 响应档位 / 指令禁言）整片空白。
+
+- **根因**：`animateSetupPane()`（`ui/app/14-chrome.js`）给每张卡预置 `style.opacity='0'` 再做淡入，只在两段 WAAPI 动画的 `finish` 事件里清内联样式。一旦动画被 `qaAnimateOnce` 的 `prev.cancel()` 掐断、或页面切到后台被节流，`finish` 永不到来 → 卡片永久透明；`__qaEntered` 标记又阻止再次动画。同类问题此前已在会话选择页（`15-chat-chrome.js`）修过，会话设置页漏了。
+- **修复**：移植会话选择页的成熟清理机制——`settled` 标志 + `finish`/`cancel`/超时（delay+650）/`visibilitychange` 四路兜底，任一到达都清内联；视口判断加 `rect.width/height` 非零检查（display:none 的卡不压透明）；对老版本留下的永久透明卡加自愈（重建时强制清 inline）。
+- **更新报告**：`STAGE_CHANGELOG` 的 0.4.9.7 从 225 → 226 条，新条目紧跟四轮审查修复之后；两份 stage-report 测试计数同步。
+- **测试**：`tests/ui-logic-guards.test.mjs` 断言从锁死旧变量名改为验证 cancel/超时/自愈四路清理；相关 UI 测试 73/73、更新报告测试通过；全量 2558 项 / 2555 通过 / 0 失败 / 3 跳过。
+
+---
+
+## 首页更新报告补入四轮审查修复（2026-12-11 深夜，不升版本号）
+
+用户要求把 12-11 深夜四轮交叉审查已落地的修复补进首页「更新报告」。`STAGE_CHANGELOG` 的 0.4.9.7 仍是单条，`date` 保持 2026-12-11，条目数 216 → 225，新增 9 条插在多账号 14 条之后（前 14 / 末 3 条位置不变）：
+
+- **第一轮修复**：重新生成控制台令牌的落盘契约（区分配置 / 令牌文件失败，不再谎报成功）；同文本自回显误吞群友消息；切号卡顿两处（隐藏窗口全速轮询、切号三源 force 刷新合并）。
+- **第二轮修复**：手动缓存单价填 0 被吞导致成本系统性高估；禁用扩展后 `/api/plugin-tool` 仍可执行；协议端 stop 后 3 秒假报运行中、期间启动误判 alreadyRunning。
+- **第三轮修复**：self-fix 后置校验不剥 BOM 导致工单永久回滚；多屏下桌宠选屏失败 / 误导性权限报错（降级 P3，根因按 Electron 33 契约改写）。
+- **第四轮**：屏蔽名单文案承诺右键功能但无实现（P3，文案已改）；D4A-1 日志级别原型链污染（P2，**尚未修复**，不写入面向用户的报告）。
+- **测试**：`tests/stage-report-20261207.test.mjs` 计数 216 → 225、新增 9 条置顶断言；`tests/stage-report-homepage-20261127.test.mjs` 上限注释同步。全量测试见三轮修复报告。
+- **未写入项**：第四轮的 D4A-1（日志级别特殊值可静默关闭磁盘日志）与 A-1 发版门禁（工作区 0.4.9.7 但 HEAD/tag 未就绪）尚未修复，故不写进面向用户的「已修复」报告。
+
+---
+
+## 首页更新报告补入多账号与 12-11 修复（2026-12-11，不升版本号）
+
+用户要求把 12-11 落地的多账号与相关修复补进首页「更新报告」。`STAGE_CHANGELOG` 的 0.4.9.7 仍是单条，`date` 由 2026-12-10 更新为 2026-12-11，条目数 202 → 216，新增 14 条置顶：
+
+- **多账号支持**：主账号之外可添加独立账号，每个号有独立数据目录、端口和协议端；人设 / 群 / 记忆 / 聊天记录 / 表情 / 用量互不串；同一时刻只显示一个窗口、一个任务栏项、一个托盘图标；首页左上角头像牌堆切换，默认单账号。
+- **设置 → 账号**：账号列表（添加 / 切换 / 启动 / 停止 / 重命名 / 移除 / 随程序启动）+ 当前账号连接设置合并到一页；原「连接 QQ」菜单并入，旧深链映射到 `accounts`。
+- **修复**：子账号 `onebot.self` 字段读错导致「QQ 未登录」；注册表读失败 / 损坏被当空表导致账号丢失；反复添加运行中的空壳账号；停止 / 移除 / 切号竞态与确认；账号页连接设置假保存；右栏「有 N 次处理但全空」；跨账号控制台导航与令牌隔离；切号快路径窗口 / 任务栏 / 托盘状态；账号窗口不透明度污染主窗口；退出时后台账号优雅落盘。
+- **测试**：`tests/stage-report-20261207.test.mjs` 计数 202 → 216、日期 12-10 → 12-11、置顶 14 条断言；`tests/stage-report-homepage-20261127.test.mjs` 上限 210 → 240（0.4.9.7 合法条目已超过 0.4.9.6 的 210 条，旧阈值失去区分度）。全量 **2543 项 / 2542 通过 / 1 跳过 / 0 失败**。
+- **说明**：12-10 那条末尾的「未写入项：顶部多账号切换胶囊仍是未完成 POC」已过时 —— 本轮多账号已完成并写入报告。
+
+---
+
+## 首页更新报告补齐 12-10 遗漏改动（2026-12-11，不升版本号）
+
+按用户要求对账首页「更新报告」与 12-10 当天实际落盘的改动。第一轮只按 CHANGELOG 有记录的条目补了 3 条，用户指出遗漏后改为**从代码注释与回归测试反查**，确认共十条用户可感知的变化此前没有写进 `STAGE_CHANGELOG` 的 0.4.9.7 条目，现已全部置顶补入，`date` 由 2026-12-09 更新为 2026-12-10，计数 192 → 202：
+
+- **多开端点隔离**：第二个实例被自动接到主实例的协议端 / WebUI，导致同一条消息处理两遍、「一键接入」踢掉主实例机器人。已按 profile 偏移端口（`src/app.js` + `src/protocol-detect.js` + `src/profile.js` + `src/protocol-webui.js` + `src/protocol-onboard.js` + `electron/main.js` + `ui/app/03-connection.js`）。
+- **自然风格回归**（`src/prompt.js` + `src/personas.js` + `src/app.js` + `plugins/sticker/lib/stickers.js`）：同一人短时重复拍一拍只存档不重复唤醒；有备注 / 标签的收藏表情优先、同一张每天 2~3 次上限；人设基座去掉「陈述 + 补一句」的两分句公式。
+- **减少动态效果下的加载圈**（`ui/01-base.css`）：`@media (prefers-reduced-motion: reduce)` 通配符把动画压到 1ms / 1 次，原先只恢复 `.btn-spin` / `.loading-spinner`，其余加载态与自动回复运行指示被冻结成静止圆环易误判卡死；已补齐 7 项恢复列表。
+- **配色回退**（`ui/01-base.css` + `ui/05-dialogs.css` + `ui/11-a11y-fixes.css`）：按用户偏好顶栏 / 主按钮恢复原版亮蓝 + 白字，悬停蒙层、版本徽章、选中文字、输入框边框、卡片小字统一；强调色拆成填充 / 文字 / 选中条三种角色，淡色语义底的文字用专用 token。
+- **可访问性一整套**（`ui/app/00-core.js` + `ui/11-a11y-fixes.css` + `ui/index.html` + `ui/app/01-boot.js` / `06-settings-render.js` / `08-modals.js` / `09-community.js`）：启动遮罩加 dialog 语义 / Tab 焦点陷阱 / 背景 inert；全站 label→控件关联、字段级错误 + `aria-invalid` / `aria-describedby`、读屏播报；拖拽柄可聚焦并用上下方向键排序；关闭按钮名称与「最小化到托盘」行为一致。回归 `tests/a11y-fixes-20261210.test.mjs`。
+- **重复错误提示与群发加载态**（`ui/app/09-community.js` + `ui/app/08-modals.js` + `ui/app/10-feedback.js`）：字段级错误出现时清空状态行，同一条错误不再弹两遍；群发拉取期间按钮立即进入可见加载态、最长 10 秒超时。
+- **图片加载失败静音**（`ui/error-boot.js`）：头像 / 表情等 `<img>` 超时或 CDN 失败不再弹红色「界面错误」条，只记 debug。回归 `tests/error-boot-image-noise-20261210.test.mjs`。
+- **切模型缓存预热**（`src/cache-warm.js` + `src/prompt.js`）：模型 / 端点变化后清掉旧 `lastRealBody` 并重新预热；识图 / 联网开关移到系统提示末尾独立段，不再击穿平台硬约束头部。回归 `tests/cache-warm-model-switch-20261210.test.mjs`。
+- **OpenCode Claude 缓存命中**（`src/api-protocols.js` + `src/llm.js`）：OpenCode Go 的 Claude 改走原生 Anthropic Messages 端点 + system 上的 `cache_control`，实测第二次读到 3991/4045 tok（原 OpenAI 兼容端点 cache_read 恒 0）；不再传该模型已弃用的 `temperature`。回归 `tests/claude-cache-routing-20261210.test.mjs`。
+- **入场动画统一**（`ui/app/14-chrome.js` + `ui/app/15-chat-chrome.js` + `ui/03-workspace.css`）：会话选择 / 会话设置右栏、设置页首次渲染照抄左栏 `qaSideCascade`（25px / 340ms / 轻微过冲、20ms 错峰封顶 160ms），先写内联起始态再挂 WAAPI 避免先亮一帧；只给视口内最多 12 张播。
+- **测试**：`tests/stage-report-20261207.test.mjs` 计数 192 → 202、日期 12-09 → 12-10、置顶区十条断言；全量 5/5 通过。
+- **未写入项**：顶部多账号切换胶囊（`ui/app/21-account-switch.js` 等）仍是未完成 POC —— `ui/index.html` 没有 `#qa-account-switch` 挂载点，界面不可见，故不写进面向用户的报告。
+
+---
+
+## 多开（QQ_AGENT_PROFILE）端点隔离修复（2026-12-10，不升版本号）
+
+同一台机器同时跑多个机器人账号时（`QQ_AGENT_PROFILE=2 / 3…`），第二个实例会被自动接到**第一个实例的协议端**上，两个实例连同一个 OneBot，同一条消息被处理两遍。本轮把这条链路封死，并让协议端控制台端口一起跟着实例走。
+
+- **自动填充不再跨实例（`src/app.js` + `src/protocol-detect.js`）**：协议端探测按「端口在监听」排序，而主实例的 3001 几乎总是开着、多开实例自己的端口反而没开 —— 旧逻辑据此判定"地址填错了"，把 `wsUrl` 改写成主实例的端点（实测 `data-2/config.json` 落盘成 `ws://127.0.0.1:3001`，而非默认 3201）。现在多开实例只接受**自己偏移后端口**上的探测结果（新增纯函数 `isOwnProtocolEndpoint`），探测到别处就整体跳过，地址与令牌都不动；主实例（offset=0）走原逻辑，行为零变化。
+- **用户手选目录时不受守卫限制**：连接页「选择文件夹 → 自动读取协议端配置」传了 `dir`，那是用户亲手点选、意图明确，守卫只防"启动时自动扫描按端口排序选错"，不拦显式表态 —— 否则 #2 的用户选了自己那份协议端目录，却因为端口不是 3201 被拒，变成"选了却不让配"。
+- **放弃原因如实入日志**：跳过时不再落进「探测到协议端配置，与当前设置一致」这条，而是明说「多开实例只使用自己偏移后的端口 3201，本次探测到的是 3001（可能是主实例的协议端），已跳过自动填充」—— 否则用户只会看到 #2 一直连不上、却不知道为什么。
+- **协议端控制台端口跟着 profile 偏移（`src/profile.js` + `src/protocol-webui.js` + `src/protocol-onboard.js` + `electron/main.js` + `ui/app/03-connection.js`）**：WebUI 端口原先处处写死 5099，多开时 #2 的「一键接入」会登录 #1 的协议端，而注入前有「先卸掉别的号」的既有逻辑（否则两个 OneBot 抢 3001）—— 于是 #2 点一次接入就把 #1 正在用的机器人踢下线。现在统一走 `webuiPort()`（5099 + offset：#2 → 5299、#3 → 5399），桌面端「打开控制台」的 SnowLuma / NapCat 两个地址都跟着偏移；`/api/protocol/onboard` 的返回体新增 `webuiPort`，网页版「复制控制台地址」也用它，不再复制出主实例的 5099。宁可 #2 连不上（提示去协议端改端口），也不能误操作另一个实例。
+- **测试**：新增 `tests/multi-instance-endpoint-20261210.test.mjs`（12 项：判定逻辑、三个实例的端口偏移、主实例零回归、`dir` 放行、四处调用点契约）；全量 **2440 项 / 2440 通过 / 0 失败**；发布预检门禁 A/B/C/D 全过（静态求值图通往 `config.js` / `instance-lock.js` / `logger.js` 的路径数仍为 0）。
+- **实测**：`QQ_AGENT_PROFILE=2 node src/server.js` 与主实例并存，端口 3410 / 协议端 3201 / WebUI 5299，启动时落盘 `wsUrl` 保持 3201、令牌未被污染；随后带 `dir` 调用 `/api/protocol/autofill` 显式指定主实例的协议端目录，返回 `applied: true` 并改写成 3001 —— 两条路径都按预期分流。
+
+---
+
+## 会话选择右栏：6px 上浮改横向卡片入场（2026-12-09 晚，不升版本号）
+
+会话选择里切左侧聊天对象时，右侧卡片列表原本整体 6px 上浮；切存档 / 记忆时右侧详情也上浮 6px —— 和会话设置那次是同一类「上跳」。
+
+- **会话卡改为逐卡横向入场（`ui/app/15-chat-chrome.js`）**：每张 `.bp-card` 从右侧 10px、35% 不透明度滑入，14ms 一张、200ms 播完；外层 `#cc-cards` 的 `transform` 恒为 `none`，不再整块上浮。只给视口内最多 12 张卡片播动画（当前会话可能有 50 张卡，全部同时做透明度/位移动画在软件渲染下会无谓掉帧）。
+- **左栏选中蓝条改为滑动（`ui/app/15-chat-chrome.js` + `ui/app/14-chrome.js` + `ui/07-connect.css`）**：会话选择左栏原来每行 `.bp-row.on::before` 各自弹一下；现在改成独立 `.cc-ind`，按 `transform` 180ms 从上一行滑到新行，和设置左栏 `.settings-menu-ind` / 二级导航 `.sn-ind` 同一套形状与节奏。同一轮把会话选择顶部「会话 / 存档 / 记忆」和会话设置左栏的会话 / 技能 / 插件也改成同样的滑动条（`.cc-nav-ind` / `.setup-ind`）。切页 / 筛选后重新对齐，选中项被筛掉时隐藏。
+- **筛选 chip 改成滑动胶囊（`ui/02-shell.css` + `ui/app/15-chat-chrome.js`）**：会话 / 存档 / 记忆的 `.filter-chip` 原来选中即换底色；现在和模块页 `.mod-flt` 一样由独立 `.cc-flt-ind` 在 180ms 内滑到新 chip，并同步宽度。切会话 / 存档 / 记忆时重新对齐。
+- **存档 / 记忆详情改为横向轻推**：`#session-detail` 从右侧 10px 回到原位，160ms，opacity 始终 1，不再有垂直位移。
+- 两处主动画仍打 `__qaKeep`，`settleEntranceAnimations` 不会提前推到终态；快速连点由 `qaAnimateOnce` 取消上一段。
+- **测试**：`tests/ui-logic-guards.test.mjs` 反向锁定「右栏不要再 6px 上浮」、新增横向动画 / 蓝条滑动 / 筛选胶囊断言；报告计数 189 → 192。全量 **2400 项 / 2399 通过 / 1 跳过 / 0 失败**。
+
+---
+
+## 群发消息：群聊 / 私聊分栏（2026-12-09 晚，不升版本号）
+
+群发弹窗原来把群聊和私聊混在一张长列表里，再用「全选群 / 全选私聊」两颗大按钮区分；目标一多就分不清自己在选哪类。
+
+- **两个按钮切换（`ui/app/10-feedback.js`）**：顶部改为「群聊（N）/ 私聊（N）」，复用 `.seg .seg--full`；两份列表都留在 DOM 里，切 tab 即时显示，没有重新拉取 / 空白的延迟；两个 tab 各自记住自己的滚动位置（群聊滚到一半切私聊，私聊仍从顶部开始；切回来恢复群聊位置）。拉列表期间加了防连点标志与 10 秒超时，连点不会在异步窗口里叠出两个遮罩，接口挂死也不会把入口锁死。
+- **目标行改成卡片**：复用「添加会话 / 白名单选择」的 `.bp-row.bp-add-item.pick-card` —— 头像 + 名称 + 群号/QQ + 右侧圆形勾选标记，不再是纯文字 `pick-item`；真实值仍是隐藏 checkbox，头像失败落首字。
+- **勾选跨类型保留**：在群聊里勾几个、切到私聊再勾几个，`已选 N 个` 统计的是全部目标；确认 / 发送仍按全部已勾选目标走。
+- **全选作用域**：「全选本类」只勾当前 tab，「全不选」清空群 + 私聊全部勾选。
+- **弹窗高度固定（`ui/03-workspace.css`）**：`#bc-targets` 固定 `min(38vh, 420px)`，群聊 15 行 ↔ 私聊 12 行切换时弹窗恒 733px / 列表恒 420px，不再 823↔721px 跳一下；确认阶段隐藏类型按钮，点「返回修改」恢复。
+- **测试**：新增 `tests/broadcast-tabs-20261209.test.mjs`（2/2）；全量 **2400 项 / 2399 通过 / 1 跳过 / 0 失败**。
+
+---
+
+## 添加会话：类型改按钮、列表自动拉取（2026-12-09 晚，不升版本号）
+
+添加会话弹窗的「类型」原来是一个下拉框，但本质上只有「群聊 / 私聊」两种，点开下拉再选一次是多余的一步；列表也要用户先点「拉取」才出现。
+
+- **两个并排按钮（`ui/app/14-chrome.js` + `ui/05-dialogs.css`）**：`.seg .seg--full` 复用已有的分段控件样式，铺满整行、与 34px 输入框等高；选中按钮用 `--accent-soft` + `--accent-hi`，并带 `role="group"` / `aria-pressed`。
+- **打开 / 切类型自动拉取**：弹窗打开时自动请求群列表；点「私聊」自动请求好友列表，不用再先点按钮。拉取抽成 `loadPickList()`，右侧按钮退化为「刷新」；首次加载期间显示「正在拉取…」，已有列表点刷新时保留旧行与已勾选项。切类型时**保留旧列表占位**（实测弹窗高度恒 693px、pick 区恒 385px），不再清空塌成一行；刷新按钮锁 `min-width: 72px`，输入框宽度也不再被「拉取中…」挤窄。
+- **切类型联动**：点「私聊」时 ID 标签变「QQ 号」、占位变「只填数字，如 10001」；切回「群聊」全部还原，并清空输入 / 旧列表，避免群号和 QQ 号串用。
+- **提示文案**：改成「打开后会自动拉取机器人已加入的群 / 好友，也可以手动填号」。
+- **打开页面就预取（`ui/app/14-chrome.js`）**：进入「会话设置」时并行请求群 / 好友列表并缓存 2 分钟；点 + 后切「私聊」命中缓存，实测 16ms 内列表就换好，不再等接口 300ms。缓存失效时仍走原来的加载逻辑。
+- **测试**：`tests/add-chat-picker-20261128.test.mjs` 补自动拉取 / 刷新按钮 / 加载提示 / 预取断言（共 10/10）；全量 **2400 项 / 2399 通过 / 1 跳过 / 0 失败**。
+
+---
+
+## 会话设置闪烁 / 上跳修复（2026-12-09 晚，不升版本号）
+
+用户实测反馈「点会话设置就开始闪，还莫名其妙往上跳」。在运行中的控制台逐帧采样确认是三处叠在一起的问题，均已修掉：
+
+- **会话设置右栏淡入 + 上浮（`ui/app/14-chrome.js`）**：每次点左栏的会话 / 技能 / 插件，`#bp-setup-scroll`（实测 1175px 高）都会从 `opacity 0` 淡入并 `translateY(6px) → none`（160ms）。整块从透明淡入会明显闪，整体位移又像“右边往上跳”。现在改成**和插件页 `.mcard` 同一套的逐张卡片入场**，但力度加强：每张 `.su-card`（技能 / 插件 / 人设则是 `.mcard`）从透明 + 10px 下方升起，16ms 一张、200ms 播完，`cubic-bezier(.34, 1.3, .64, 1)` 带一点回弹；外层面板和标题不动，不再整块位移。
+- **右侧标题行高漂移（`ui/06-stage.css` / `ui/app/14-chrome.js`）**：群名带 kaomoji（✧⁺⸜(●˙▾˙●)⸝⁺✧ 之类）时 `.su-name` 行盒 21↔23px，切换左侧聊天会让下面整排卡片上下偏移 2px。现在固定 `line-height: 22px` + 单行省略，完整名字放进 `title`；实测三个会话的 `.su-head` 都是 62px、首卡 top 都是 136px。
+- **全屏页打开 / 返回整页上浮（`ui/app/14-chrome.js`）**：`.bp-body` 打开时从 6px 下方上浮 180ms；关闭时主界面 `.view.active` 又从 6px 下方上浮一次。两个方向都是整页位移，用户看到的就是“莫名往上跳”。现在全屏页与主界面直接切换，位移只留给各页自己的列表动画。
+- **左栏入场保留原手感（`ui/app/06-settings-render.js`）**：中途试过把 `qaSideCascade` 的淡入起点从 `opacity 0` 抬到 62%，想消除“先空白”的观感，但用户反馈逐项弹出的手感被削平了 —— 已恢复原来的 0 → 1 错峰淡入 + -25px 滑入。真正造成闪烁的是右栏整块淡入（上面第一条），已单独删除。
+- **左栏被整条重建（`ui/app/14-chrome.js`）**：点会话 / 切技能插件原本都会 `renderSetupNav()` 重建 `innerHTML` —— 会话多时左栏 `scrollTop` 归零（列表甩回顶部），打开后 800ms 内还会把级联入场从头重播。现在点会话只调 `syncSetupNavSelection()` 移动 `.on` / `aria-current`，不重建；其余必须重建的路径也保存并恢复 `left.scrollTop`。
+- **右栏滚动归属（`ui/app/14-chrome.js`）**：`renderSetupPane` 原来对所有重画都恢复 `box.scrollTop`，切到另一个会话时新设置会停在上一份的中间。现在只有 `dataset.setupKey` 相同（同一个会话的 SSE / 开关刷新）才保留滚动；切会话或从技能 / 插件切回来都从顶部开始。
+- **测试**：`tests/ui-logic-guards.test.mjs` 反向锁定“全屏页 / 右栏不要再整块上浮”、新增横向动画与滚动归属断言；`tests/stage-report-20261207.test.mjs` 更新报告计数到 191。全量 **2400 项 / 2399 通过 / 1 跳过 / 0 失败**。
+
+---
+
+## 弹窗退场 / 重复播放收敛与提示补位（2026-12-09 晚，不升版本号）
+
+这轮把「同一个元素上反复起播动画」和「退场动画被内部子动画冒泡掐断」两类问题集中收口：在运行中的控制台里逐项复现（连点页签、连续弹提示、勾完复选框立刻 Esc、启动完成瞬间点击），确认旧实现实际叠了几段 `Animation`、退场动画是否真的播完，再统一改到一个入口。首页「更新报告」的 0.4.9.7 单条从 179 项补到 183 项（4 条置顶）。
+
+- **统一「单元素单动画」入口（`ui/app/00-core.js` 新增 `qaAnimateOnce`）**：项目里散落着十余处裸 `el.animate(...)`，每次调用都新建 `Animation` 且从不取消上一段。同一元素上叠着多个 `translateY(6px) → none` 时，后创建的生效，但每次触发都从 6px 重新起播 —— 快速连点 / 快速切页时画面反复「下沉再上来」。现在 `qaAnimateOnce(el, frames, options, key)` 保存引用、重入先 `cancel()`、`finish` 后清引用；`ui/app/01-boot.js`（今日速览数字）、`04-archive-usage.js`（副标题 / 摘要）、`14-chrome.js`（会话设置右栏、全屏页开合、首页提示条、真实头像、在线圆点）、`15-chat-chrome.js`（右栏 incoming）全部改走该入口。`ui/app/widget.js` 不加载 00-core，就地实现同语义的 `animateOnce`（避免 ReferenceError 被 try/catch 吞掉后抖动反馈静默失效）。
+- **弹窗 / 新手引导退场不再被内部动画掐断（`ui/app/08-modals.js` / `06-settings-render.js` / `18-onboarding.js`）**：`animationend` 会冒泡，旧监听挂在弹窗主体 / 遮罩上，内部 `.checkbox-row` 的 `checkPop`、`.member-table tr` 的 `itemIn`、`.collapsible` 的 `pageIn` 一结束就提前触发 `finish()` → 遮罩被移除，`popOut` / `fadeOut` 一帧都没播（「有时有淡出、有时砰地消失」）。现在监听只认遮罩自己的动画（`e.target === layer`），并去掉 `once`（冒泡事件曾把监听器消耗掉），保留 400ms 兜底。
+- **整屏遮罩淡出收到 110ms（`ui/01-base.css` + `ui/03-workspace.css`）**：新增 `--dur-overlay: 110ms`，只用于 `.model-modal-overlay` / `.modal-overlay` 的 `fadeIn/fadeOut`。遮罩是 `position:fixed; inset:50px 0 0 0`（约 1.2MP），软件渲染下 opacity 每帧都要在 CPU 上混合整个视口；面板 `popIn/popOut` 面积小，仍用原档位。`--dur-base` 有 80 处引用，不动它。
+- **重复点当前页签不再强制重播整页动画（`ui/app/00-core.js`）**：旧分支在 `state.tab === name` 时执行 `style.animation='none' + void offsetWidth + 复位`，每次都付一次同步 reflow 并把 `pageInLively` 从头重播（重复点观感是反复跳 2px）。重复点当前页签本就没有画面变化，按下反馈由按钮自己的 `:active` 承担，故整段删除。
+- **提示消息溢出删除也走 FLIP（`ui/app/09-dialogs.js`）**：超过 3 条时 `box.firstElementChild.remove()` 是硬移除，下面几条直接跳一格；现在与手动点掉 / 自动消失统一走 `flipStack()`。同时把循环里的「读 `getBoundingClientRect` → 写 `animate`」拆成「批量读旧位置 → 批量移除 → 批量读新位置 → 批量播」，避免 layout thrashing。
+- **启动加载遮罩不再挡住已可用的界面（`ui/app/00-core.js`）**：`hideLoading()` 先设 `pointer-events:none`，再把整屏 250ms opacity 换成「遮罩硬切 + 居中 `.loading-card` 160ms 淡出」；遮罩底色与页面同源，硬切不刺眼，首启掉帧的主要来源（1.4MP 逐帧混合）一并去掉。
+- **去掉多余 `will-change`（`ui/03-workspace.css` / `ui/06-stage.css`）**：`autoSpin` / `autoPulseRing` / `slPulseRing` 都是 infinite 动画，浏览器运行时自动提层，显式 `will-change` 冗余；软件渲染下常驻合成层是固定开销。`.dot-wait` 的 `will-change` 与旁边「不要用 will-change 做提前优化」的注释自相矛盾，一并删除。混沌主题（`data-theme='?'`）的几处常驻层保持原样（主题本身刻意高开销）。
+- **测试**：`tests/ui-logic-guards.test.mjs` 同步 4 条静态契约（重复点页签反向断言、头像 / 在线圆点改走 `qaAnimateOnce`、toast FLIP 取 `moves[i].dy`）；`tests/stage-report-20261207.test.mjs` 更新报告计数 179 → 183。全量 **2397 项 / 2396 通过 / 1 跳过 / 0 失败**（跳过项：本机无 git 的重命名端到端用例）。
+
+---
+
+## 首开用量页闪屏 / 空下拉框样式统一（2026-12-09，不升版本号）
+
+这轮专门复测「闪烁」与控件风格，用 `PerformanceObserver` 记录页面切换时的 layout-shift，用 `MutationObserver` 记录骨架节点从插入到移除的毫秒数，再逐页比对按钮 / 下拉 / 卡片 / 标签的 computed style。首页「更新报告」的 0.4.9.7 单条补到 179 项，日期更新为 2026-12-09。
+
+- **用量页首开骨架闪屏（`ui/app/04-archive-usage.js`）**：冷启动第一次点「用量」时，旧实现先 `innerHTML = renderUsageSkeleton()`，本地接口实测 **17ms** 返回后立刻换成正式页 —— 骨架只亮一两帧，视觉上就是一次灰白闪屏。现在骨架延后 90ms 再画：接口在 90ms 内返回就完全不画骨架；接口慢时仍在 90ms 后显示占位，不会黑屏。定时器在请求成功 / 失败 / 新加载开始时都会清掉，并再次校验 `usageLoadToken / state.tab / usageRange`，切走后不会补画。回归 `tests/ui-flicker-20261209.test.mjs`。
+- **空下拉框高度与占位（`ui/03-workspace.css`）**：`.sel-head .sel-label` 为空时只有 28px 高，有值时 35px；桌宠「屏幕陪伴」里「已有 API 配置 / AI 模型」两个没有可选项的下拉并排，看起来像两条坏掉的空框。现在空 label 统一显示弱化的「未选择」，高度与有值状态一致（35px）。
+- **卡片圆角 / 筛选 chip 统一**：用量页的 Hero、主面板、归因双栏从 14px 收到 10px，与设置 / 技能 / 插件 / 市场 / 连接的卡片同一档；会话选择 / 存档 / 记忆左栏的 `.filter-chip` 从 22px / 11px / 左右 8px 提到 26px / 11.5px / 左右 10px，与技能 / 插件 / 人设页的 `.mod-flt` 同一档。
+- **切换存档 / 记忆时左栏列表不再上下跳**：筛选栏右侧原来有一个 `#cc-filter-count`（「共 6 个聊天 / 匹配 …」）。三种模式下文本长度不同，会话模式 4 个 chip + 长计数会把它挤到第二行，筛栏从 32px 变高，下面列表整体上移/下移。现在删除这个计数标签及对应更新代码，筛选栏固定 32px；浏览器实测 会话 / 存档 / 记忆 的 `#cc-search-wrap` 都是 80px、`.cc-filter` 都是 32px、列表起点一致。
+- **自绘下拉审计（`ui/app/00-core.js` + `ui/03-workspace.css`）**：逐页打开所有下拉后修掉 6 个问题 —— ① 空 select（0 个 option）仍会弹一个 10px 空菜单（桌宠未启用时的「已有 API 配置 / AI 模型」）；② 原生 `option disabled` 被渲染成普通项，能点中、方向键也能选中；③ 点菜单内部 / 禁用项会被全局 click 当成点外面，菜单提前收起；④ 代码异步填 options 后触发条标签不刷新，一直显示「未选择」并保持 `sel-disabled` 外观；⑤ 触发条贴近视口右缘时菜单整块伸出屏幕；⑥ Tab 到别的控件时菜单仍挂在页面上。现在空 / disabled 拒绝交互，menu 内点击不误关，MutationObserver 监听 `childList / selected / disabled` 自动同步，菜单横向放不下时向左收口，焦点离开下拉 / 菜单即收起；并补齐 `aria-haspopup=listbox` / `aria-expanded` / `role=listbox` / `role=option` / `aria-selected`，方向键跳过 disabled。回归 `tests/select-menu-audit-20261209.test.mjs`（6/6）。
+- **测试**：新增 `tests/ui-flicker-20261209.test.mjs`（3/3）与 `tests/select-menu-audit-20261209.test.mjs`（6/6）；全量 **2397 项 / 2393 通过 / 4 跳过 / 0 失败**（跳过项：3 个午夜 ±45 分钟的时间边界用例 + 1 个本机无 git 的重命名端到端用例）。
+
+---
+
+## 折叠区补动画 / 卡片与列表拥挤修复 / OpenCode 缓存分片（2026-12-08，不升版本号）
+
+按用户「别再说动画都做完了，我自己一找就是一堆」的反馈做了一次逐页实测审计：不再凭印象，而是在运行中的控制台里逐个点开 / 悬停 / 切页，记录 `document.getAnimations()`、元素高度与文本宽度；随后又对「缓存命中 0%」做了日志对账。本轮只改**能复现、能量化**的问题，首页「更新报告」的 0.4.9.7 单条从 166 项补到 173 项（新增 7 条置顶）。
+
+- **帮助弹窗叠层 / 重复 id（`ui/app/06-settings-render.js`）**：`openHelpModalShell()` 没有互斥，快速连点或重复触发会 `append` 多个 `.modal-overlay`；浏览器里用程序化连点复现到 5 层遮罩，关闭只能关最上面一层，Esc 也只关一层。现在用 `activeHelpClose` 做互斥，新弹窗打开前先关旧的；同时把技能 / 插件页共用 `id="tools-help-btn"` 的重复 id 改成 `data-tools-help`，各页在自己作用域里绑定。回归 `tests/help-modal-stack-20261208.test.mjs`（2/2）。
+- **OpenCode 缓存 0%（`src/llm.js` + `src/cache-warm.js`）**：当天日志里 `deepseek-v4.1-flash` 145 次真实调用有 20 次 `cached=0`（13.8%），而同一时段的 sensenova `deepseek-flash` 315 次调用零 0%；0% 集中在两个群交替出现（22:54–22:57 为 15/31）。逐条对账证明**不是提示词变了**：0% / 98% 两次调用的 system prompt 字节相同，user prompt 前 6768 字符相同，`body-lcp` 断点只在末尾 339 tok；同一 `msgs` 哈希、同一 tools、同一 temperature 的 warm 与 real 之间也能 83%→0%。根因是 OpenCode Go 按 `x-opencode-session` 粘缓存分片，而旧实现**进程级一个 ID 给所有群共用**，两个群各 15k 的 prefix 在同一分片里互相驱逐。现在按 `chatKey` 派生稳定 ID（sha256，重启后不变），`cache-warm` 的调用前预热 / 形状预热带同一 chatKey；无会话的标题 / 记忆整理继续用独立兜底 ID。回归 `tests/opencode-session-affinity-20261208.test.mjs`（4/4）。
+- **普通 `<details>` 高度动画**（`ui/app/00-core.js` + `ui/02-shell.css`）：站内只有会话详情用 `.collapsible`（`qa-coll-body` + `qaColl*`）。更新报告「历史版本（16 个）」、连接页四个折叠区（协议端日志 / 端点令牌 / 应用日志 / 诊断）、用量「数值表」、桌宠「最近观察记录」、自检「改前 / 改后原文」「其余 6 类击穿」仍是原生 details —— 点开高度瞬间到位，其中前三类连内容都是直接出现。现在由 `bindDetailsHeightAnim()` 接管 summary 点击，写 `--qa-det-from` / `--qa-det-to` 并挂 `qa-det-expanding` / `qa-det-collapsing`；CSS 用 `qaDetOpen` 220ms / `qaDetClose` 180ms 直接动 height（同样避开 Chromium 130 的 0→h 合并问题）。实测：历史版本 30→721px、连接日志 38→337px、数值表 42→164px、自检改前/改后 17→70px 均逐帧展开，收起回到原高度；超过 860px 的超长内容仍原生开合，避免软件渲染逐帧重排整屏。
+- **模块卡标题被版本徽章挤成 5 个字**（`ui/04-usage.css`）：半宽卡信息区只有 172px，版本徽章（`v1.0.1`，约 52px）和状态（`生效中`，36px）与名称同处 `.mcard-title-line`，名称只剩约 70px —— 「知识库（梗库）」显示成「知识库（…」、「关键词自动回复」显示成「关键词自…」。现在版本 / 来源徽章绝对定位到信息区右下角（目录行右侧），标题行只留名称 + 状态；`.mcard-dir` / `.ps-global-note` 右侧留 64px 给徽章。实测技能、插件、人设三页当前所有卡名 `scrollWidth === clientWidth`，不再省略。
+- **记忆列表群名只剩 3 个字**（`ui/06-stage.css`）：`renderMemoryList` 每行都渲染红色「删除」，它和计数胶囊一起把 `.bp-rl` 挤到 45px，「战地五【9158】…」只显示「战地…」。现在删除按钮绝对定位到行尾，默认 `opacity:0; pointer-events:none`，行悬停 / 按钮键盘聚焦时才浮出并压住计数胶囊（胶囊同步淡出）；按钮不再参与行内排版，群名宽度回到 103px，无删除按钮的行回到 187px。破坏性操作默认收起，也顺带降低误点。
+- **桌宠角色库空提示条**（`ui/desktop-pet-panel.css`）：`#dp-model-note` 没有文字时仍画 `padding:10px 12px` + 背景 + 1px 描边，在「角色库 0 个」下面留下一条 22px 的空凹槽。新增 `.dp-inline-note:empty { display:none }`，动画提示 / 时间槽等同类空 note 一并收掉。
+- **两处悬停底色硬切**（`ui/06-stage.css` + `ui/05-dialogs.css`）：设置左栏快捷开关行 `.sq-row` 的 `transition-duration` 实测为 `0s`，弹窗关闭按钮 `.model-modal-close / .modal-x / .ut-close / .skset-x` 只过渡 `color / box-shadow`、`background-color` 不过渡。现在分别补 150ms 背景 / 文字过渡，鼠标扫过时不再「啪」地整行亮起。
+- **测试**：新增 `tests/ui-motion-gaps-20261208.test.mjs`（5/5）、`tests/opencode-session-affinity-20261208.test.mjs`（4/4）与 `tests/help-modal-stack-20261208.test.mjs`（2/2），锁定普通 details 动画、卡片徽章定位、记忆删除浮出、桌宠空 note、两处悬停过渡，OpenCode 会话头按聊天对象稳定、预热与真实调用共用 chatKey，以及帮助弹窗单实例 / 重复 id；全量 **2388 项 / 2387 通过 / 1 跳过 / 0 失败**（跳过的是本机无 git 的重命名端到端用例）。
+
+---
+
+## 控制台像素对齐 / 交互统一与补动画（2026-12-08，不升版本号）
+
+按用户逐张截图反馈继续收口控制台细节。首页「更新报告」的 0.4.9.7 仍是**单条**（日期更新为 2026-12-08），本轮 22 条用户可感知变化置顶，其余 12-07 条目按原顺序留在同一张卡片里 —— 不拆成两个同版本号条目，也不会让最新改动压在一百多条的末尾。
+
+- **用量页右栏与分栏**：右栏滚动条槽位常驻，四个视图内容到面板右侧统一 24px；按天右栏补回分栏线那 1px；按天栅格把外框 2px 算进比例，切维度时竖线和「4 天 / 4 个会话」小标签不再横移 1px。
+- **全站居中列**：用量 / 存档 / 记忆 / 设置 / 壁纸 / 连接 / 桌宠 / 市场 / 自检的 940 / 990 居中列全部用 `round(…, 1px)` 吸到整像素，窗口宽度为奇数时不再落在 x.5。
+- **能力与工具**：分类名 / 箭头独立成展开按钮，点名称不再误触整类开关；分类总开关保留原 switch 节点让 180ms 滑动跑完，再同步子开关；总开关只控制整类启停，不再自动展开列表；单个工具开关补可读名称。
+- **技能 / 插件 / 人设**：卡片开关先播完 180ms 滑动再重建列表，请求中不变暗；筛选条状态 / 来源各带标签、按钮改胶囊、状态实心 / 来源浅色描边，选中底色改成滑动指示条，切换时 180ms 从旧按钮滑到新按钮。
+- **技能 / 插件 / 人设卡片入场**：上一轮把 `.mcard` 的淡入改成 3px 轻托后几乎看不见，用户反馈“展开动画去哪了”；现在恢复错峰淡入，起始透明度 35%（不再从全透明开始，避免切到「扩展」时先空一帧），`switchTab` 按 DOM 顺序写 14ms 递增、封顶 126ms 的 `animationDelay`，所有卡片统一错峰出现；顶部「扩展」页签和左侧子页切进来都播一次，页面本身不位移。首次进入时卡片是异步渲染的，06 / 19 渲染完会通过 `window.__qaModuleCardsEnter` 在切页窗口内补播一次，平时刷新 / 筛选不重播。
+- **顶层页签闪烁修复**：上一轮给顶层页签（会话 / 用量 / 扩展 / 工具 / 设置）的内容块加了 150ms 透明度入场，用户实测切换时下方会“闪一下”——软件渲染下从 0/45% 起步都看成整块变暗再亮。现在**撤掉顶层页签的内容块淡入**，只保留原来的 2px 整页位移和组件自身动画（技能卡片 35% 起始错峰、用量图表入场、开关 / 图表 / 侧栏动画都保留）；设置页首次渲染的整页 `pageIn` 阶梯也改成 `qaStaggerRise`（3px 轻移，不再 0→1 淡入）。左侧子页（连接 / 自检 / 桌宠）仍用 `qaSubBlockSoft`（45% 起始 + 3px，150ms），因为这三页的内容体每次切换都会重建，完全从 0 开始会闪。用量页首次进入的大面板 `usageRise` 继续用 `usageRiseFlat`（4px 轻移 160ms），不再整块 opacity。
+- **会话选择右栏 incoming**：在会话选择里切换左侧聊天对象，或点左栏「会话 / 存档 / 记忆」时，右栏内容原来直接换掉，只有左栏高亮变。现在：`pickChat` 切聊天对象后 `#cc-cards` 6px 上浮 180ms（同进入全屏页 / 返回的 incoming）；`gotoPage` 切会话·存档·记忆后 `#session-detail` 同样 6px 上浮 180ms。左栏、会话头、状态条不动。两个主动画都标了 `__qaKeep`，`renderSessionDetail` 包裹层随后的 `settleEntranceAnimations` 不会再把它当成入场动画提前 `finish()`。
+- **全屏页返回动画**：会话选择 / 会话设置点「←」、Esc 或顶部页签时，原来 `closeBigPage` 直接把 `#bigpage.hidden = true`，整页瞬间消失。现在**隐藏全屏页后让主界面 incoming**：`.view.active` 用 WAAPI 180ms 从 `translateY(6px)` 上浮到 `none`，和进入全屏页时 `.bp-body` 的 6px 上浮是同一套语言；不再让全屏页整页下滑（16px 被反馈“突兀、和风格不符”，6px 下沉也被反馈“和进入不一样”）。顶层页签切走时打 `__ccSuppressBpRestore` 跳过 15 号的 `bpPrevSub` 还原，避免返回后又被顶回旧页。
+- **会话卡展开 / 收起动画**：会话选择里点卡头时，`.bs-cb` 原来是瞬间出现 / 消失（只有 `display` 切换），卡体高度直接跳。现在展开给卡加 `qa-card-opening`，卡体用 `qaCardOpen` height keyframes 280ms 从 0 展开到 `--qa-card-h`；收起用 `qaCardClose` 200ms 收回（一开始直接收被反馈“太快”，280ms 又反馈卡顿，200ms + contain 是折中）。动画期间 `.bs-cb` 用 `contain: layout paint` 隔离详情内部布局，只让外层卡高度变化，避免逐帧重排完整会话详情。**height 和 padding-bottom 一起收**：只用 `height: 0` 时 padding-bottom 21px 仍占高度，最后 `display:none` 会再跳 21px——用户报的“最后卡一下”就是这个；现在 padding-bottom 也动画到 0，卡体在 180ms 就已经落到卡头 38px，`collapsed` 时不再跳。超长卡体（测量高度 > 1600px）直接开合；卡体还在「加载中…」占位时按至少 360px 的目标展开，等详情落地不再二次跳动。收起时箭头立即转向。
+- **会话详情折叠面板高度动画**：`<details class="collapsible">` 里点「系统提示 / 本次输入 / 推理过程」原来只有内容 `pageIn` 淡入，整块高度是瞬间切换的，看起来没有展开动画。现在由 00-core 的点击委托手动开合，给 `.coll-body` 加 `qa-coll-expanding` / `qa-collapsing` 类，CSS 用 `max-height` keyframes 300ms 从 0 展开到实际高度（收起反向），并写入 `--qa-coll-h`；结束后清掉类 / 变量，恢复 `max-height` / 滚动。收起时 `qa-collapsing` 让箭头立即转回，不等高度动画结束。**不用 height transition**：Chromium 130 会把同一任务里的 0→h 合并成一次样式变更，transition 可能根本不启动——之前 app 里看着像没动画就是这个原因。超长 JSON（高度 > 900px）直接原生开合，避免逐帧重排。
+- **连接 / 自检 / 桌宠三页统一**：内容列同宽同起点、页头标题顶端对齐；桌宠去掉外层大卡，副标题与标题同行，分段选择器改成和自检一样的下划线页签。
+- **补动画**：连接折叠详情展开 150ms 入场；自检切子页签的内容体和说明行淡入；桌宠状态条 / 错误条 / 保存条跟随页面入场，状态值只有真正变化时才淡入（轮询不变不闪）。
+- **键盘焦点**：技能 / 插件 / 人设的筛选按钮与开关、自检页签、用量时间范围在整页重建后会把焦点还给新选中的控件；自检对话输入框重绘后保留焦点和光标位置，键盘用户不再掉回页面空白。
+- **会话选择右栏居中**：`.detail-pane` 在「会话选择」全屏页里和左侧聊天列表并排，之前被整页居中规则套了固定左边距（实测左 340 / 右 41）；现在不参与吸整像素规则，保持 `margin-inline:auto`，在列表右侧剩余空间里左右对称（1697 窗口下 190.5 / 190.5）。
+- **会话选择空卡体**：最新一条默认展开时，详情接口慢一点、列表又刚好整块重建，`healEmptyBody` 里的「加载中…」占位会被 5 秒补拉节流挡掉，卡体只剩 21px 空白 —— 用户看到的就是「默认展开、里面什么都没有，那一条却变宽」。现在空卡体每轮重建都先补占位（节流只挡接口重试，不挡占位）；卡体里还没有真详情时先清掉 02 的 `lastDetailFp` 强制补渲一次，接口失败则保留「加载失败…」；`06-stage.css` 再用 `.bs-cb:empty { display:none }` 兜底，不再出现无内容却比别的卡高出一截的条目。
+- **会话详情对齐**：右栏「该聊天的 N 次处理」小标题复用了左栏列表的 7px 缩进，比状态条 / 聊天头 / 会话卡左缩 7px；现在标题拉回卡片左边缘（`06-stage.css` 只作用于 `.bp-mode-chat .detail-pane`）。
+- **测试**：全量 **2377 项 / 2376 通过 / 1 跳过 / 0 失败**（跳过的是本机无 git 的重命名端到端用例）。
+
+---
+
+## 页面切换重建收敛与更新报告补齐（2026-12-07，不升版本号）
+
+按截图反馈收敛三处「切页时多画一次」的动效问题，并把用户可感知的变化补进首页「更新报告」的 0.4.9.7 条目（`date` 改 2026-12-07，条目追加在**末尾**以触发关闭指纹重弹）。
+
+- **记忆页（`ui/app/05-memory-settings.js` + `ui/app/00-core.js`）**：`loadMemoryView` 增加 `quiet` 参数并计算 `memorySig = JSON.stringify([memoryFiles, chats, consolidating])`；`switchTab('memory')` 传 `quiet:true`，签名未变时跳过 `renderMemoryList()` 整块重建，配置 / 整理状态 / 详情仍照常刷新。回归测试 `tests/memory-switch-quiet-20261207.test.mjs`（6/6）。
+- **左栏切子项（`ui/app/14-chrome.js`）**：初版只给 `ext` 组加了 `updateExtNavHighlightOnly`，同日复查补上 `sessions`（会话 / 存档 / 记忆）与 `ops`（连接 / 自检 / 桌宠）—— 这三组左栏条目都是固定的，切子项时只换高亮。现泛化为 `updateNavHighlightOnly(name, group)`：只要现有 DOM 的 `data-sub` 序列与 `group.navSubs || group.subs` 逐项一致（且多于一项），就就地切 `.on` / `aria-current` 并短路，不再 `innerHTML` 整栏重建、不再重播 `qaSideCascade` 逐项弹入；跨组、首次渲染、结构变化仍走原逻辑；单元素组（壁纸 / 设置）不短路；`usage` 左栏走 `data-usage-dim` + `applyUsageDim`，不受影响。回归测试 `tests/chrome-ext-nav-quiet-20261207.test.mjs`（8/8，含 DOM stub 行为验证）。
+- **市场左侧栏动效（`ui/app/14-chrome.js` + `ui/10-motion-polish.css`）**：左栏新增独立 `.sn-ind` 滑动选中条（transform 180ms 滑到新项），选中项图标 200ms 轻弹；`moveSideNavInd()` 在同一分区切子项、用量维度切换时更新，跨组重建时直接定位。子页切换时右侧不再整页位移，改为首屏前 8 张卡片 170ms 错峰淡入；市场 / 人设 shell 与列表增加内容指纹短路（`16-market.js` / `17-persona-market.js`），同一份数据只铺一次，重复回包不会再替换卡片、重播入场而闪烁；市场卡片悬停时左侧 `.mk-tile` 放大 6% 并倾斜 -2°，已安装卡不歪。
+- **其他左侧栏内容入场（`ui/10-motion-polish.css` + `ui/app/14-chrome.js`）**：连接 / 自检 / 桌宠 / 存档 / 记忆的内容块加 `qaSubBlockIn` 150ms 淡入上移；用量页切「按天 / 按会话 / 按模型 / 按插件」时不再给整块 `[data-block]` 加淡入（大列表会看成闪一下），只保留左栏选中条滑动 + 图表自身的数据动画；只动内容块，不动整页。设置页切分区时滚回本分区顶部（`settingsSec` 记录），只让 `.set-card` 140ms 错峰淡入、不移动表单外框，同分区保存 / SSE 重绘仍保留滚动。
+- **顶栏页签与零碎交互（`ui/app/14-chrome.js` + `ui/10-motion-polish.css`）**：顶栏新增 `.top-tab-ind` 白色滑动胶囊，由 `syncTopIndicator()` 按当前 `.active` 的 `offsetLeft/Width` 定位，切页 200ms 滑到新页签；首次定位与 `resize` / `ResizeObserver` 重对齐不播动画，胶囊 `pointer-events:none`、不挡点击，选中项保留 `aria-current`。会话首页左栏 `.idwrap` / `.side-actions` 切回时走 `qaSideCascade` 逐项弹入；头像旁刷新按钮点一下图标转 520ms；真实 QQ 头像首次 `load` 时 200ms 淡入放大；关闭首页提示条 140ms 淡出后再隐藏；列表 / 市场的搜索清空按钮从无到有时 120ms 淡入；「开始对话」启动等待时按钮底部用 `qaLaunchRun` 做 2px 高光扫过，不再只靠整体变暗。
+- **提示与浮层补位（`ui/app/09-dialogs.js` + `ui/10-motion-polish.css`）**：`qaToast` 消失时先记下同栈其余项的 `getBoundingClientRect().top`，移除后按差值 `translateY` 反向补偿再归零（FLIP 180ms），剩下的提示不再往上跳一格。消息右键 `.qa-msg-menu`、设置搜索 `.set-search-panel`、更新报告旧版本 `.sr-body` 各加 120~150ms 的落位淡入。`syncIdentity` 在在线状态真正翻转时给左侧状态圆点 260ms 轻弹（首次取得状态不播）。
+- **用量页布局与动效（`ui/04-usage.css` + `ui/app/04-archive-usage.js` + `ui/app/01-boot.js`）**：看板宽度从 940 放宽到 1080（`--usage-max-w`，仅用量页）；趋势折线 232→300，底部不再留约 90px 空白。指标 / 时间范围改成两段 `.usage-seg` 胶囊，选中项由 `.usage-seg-ind` 200ms 滑动定位；首次落位不播，`ResizeObserver` 跟随控制条换行 / 字体变化重新对齐，按钮补 `aria-pressed`。切范围时删除整块 `.usage-switching` 的 72% 透明度（大面积混合在软件渲染下会闪），改成 `#usage-updated::after` 的「· 更新中…」0.9s 轻呼吸；命中率中心数字改用 `setRateValue()` 与圆环同步 480ms 滚动。右栏 `.usage-side` 在桌面媒体查询里锁 `height/max-height:100%`，按模型 / 按插件时不再撑出 460 外框。顶部速览改为左「今日」右「搜索」，值变化 150ms 淡入；`uc-sum` 重绘 280ms 淡入，折线点 hover 的填充色走 100ms 过渡，`details` 数值表展开内容 140ms 淡入。归因面板 `.usage-attrib` 在按天视图是 `display:none`，首次显示时 CSS 动画会从 0% 重播整块 `usageRise`，正是用户反馈「从按天切过去右侧闪一下」的根因；现在用 `#usage-page[data-fresh="1"] .usage-attrib.usage-card-panel { animation:none }` 按住整块淡入，内部条形 / 数字仍保留局部动画；按天块在归因视图里同样会 `display:none`，切回来也会重播，`[data-block="days"].usage-card-panel` 一并按住。Hero 迷你趋势线保持从最左铺到最右（用户明确希望蓝线碰到卡片右边缘），只在上下留 `padY=6` 的安全边距；去掉 `.hs-line` 的 `stroke-dashoffset` 描边动画（软件渲染最后一帧偶尔重画不到末端，导致右侧一小段先出现又消失），末端会被 viewBox 裁掉一半的圆点也一并去掉。`.uh-spark:empty` 不再 `display:none`，今日 / 24h 没有按天数据时保留 46px 高度，Hero 在四个范围里固定 218px，估算成本栏不再跟随今日缩矮。2026-12-07 再补：重启后第一次点「今日」会卡，原因是今日统计此前从未预热；现在强制加载开始时与近 7 天并行预取今日（`prefetchUsageRange('today')`，每个范围独立 60s 节流），近 30 天仍在页面稳定后空闲预热；`tests/usage-prefetch.test.mjs` 同步覆盖今日 / 30 天两条预热路径。点「全部」时折线图偶尔闪一下：切范围会重建整张 SVG，旧的 `.uc-area` 淡入 / `.uc-line` 描边 / `.uc-dot` 渐显在密集数据下会先消失再浮现；现在这些入场动画全部去掉（`animation:none` / `stroke-dasharray:none`），Hero 迷你趋势线的 `.hs-area` 也同步去掉淡入，图表重建即终态。细节动效补齐：用量 KPI 副标题 / 段落 meta 在文字真正变化时 150ms 轻淡入（`setSub` / `setMeta`），可点击用量表格行 hover 120ms 过渡，手动「重算中…」按钮 0.9s 呼吸；市场 `.mk-btn-done` / `.mk-btn-draft` 状态切换时 220ms 轻弹。其他界面补：连接「检测中…」与自检「扫描中…」按钮用 `.btn.is-busy` 0.9s 轻呼吸，全屏页左栏 `.bp-nav.on .bp-nav-ico` 200ms 轻弹，自检页签 `.doctor-sub` 补 `border-bottom-color` 过渡。2026-12-07 再补：插件 / 已安装模块 `.mcard` 入场改为**所有卡片统一 3px 轻托起**（`qaSubCardRise`），不再只前 8 张从 `opacity:0` 淡入、后几张直接出现，看起来像展开到一半。能力与工具：`.tool-category-body` 改为常驻 DOM + `grid-template-rows: 0fr ↔ 1fr` 180ms 高度过渡，箭头旋转，折叠时 `inert`，点头部不再 `refreshToolCategory` 重建整块；右侧 `.tools-preview-card` 在桌面宽度吸顶，展开多个分类时预览保持可见。点击语义修正：原来分类名和分类开关在同一个 `<label>` 里，点名称想展开会误触整类开关；现在分类名 / 箭头是独立 `<button class="tool-category-expand">`，右侧 switch 只负责整类启停，按钮带 `aria-expanded` / `aria-controls`，单个工具开关补 `aria-label`。分类总开关点击动画：旧实现瞬间 `refreshToolCategory` 把 switch 节点替换成终态，看不到 180ms 滑动；现在先切展开类 / 保留原 switch 节点让 CSS 过渡跑完，220ms 后再重建分类块同步子开关与依赖态。总开关只控制整类启停，不再自动把分类列表展开；展开只由分类名 / 箭头按钮控制。用量页右栏滚动条：按会话 / 按模型 / 按插件时 `.usage-side` 用 `margin-right:-24px` 扩到 `.usage-main` 内边，并加 `scrollbar-gutter: stable` 常驻滚动槽位；`padding-right` 取 `calc(24px - var(--scrollbar-w))`，内容到面板右侧始终 24px（旧版是 24px + 滚动条 10px，右边看起来空一条）。按天右栏补 1px 左内边距（分栏线归属不同），四个视图的读数落在同一条 x 上；右栏宽度不再随滚动条出现/消失跳 10px。顺带把 `.usage-wrap` / `.usage-strip-inner` 的居中改成 `round(…, 1px)`，内容宽度为奇数时整页不再落在半像素上、跟别的页对不齐。按天的栅格再把外框 2px 算进比例（`calc((100% + 2px) * 1.65 / 2.65)`），中间分栏线和「4 天 / 4 个会话」小标签在按天 / 按会话之间不再横移 1px。同一套 `round(…, 1px)` 居中算法推广到存档 / 记忆（`.detail-pane`）、设置 / 壁纸（`.settings-pane`）、连接（`.auto-page.cx-page`）、桌宠（`.dp-wrap`）、市场（`.market-page > *`）与自检页的 `.usage-wrap`：这些 990 / 940 宽的列不再停在 x.5。技能 / 插件 / 人设卡片开关切换后原实现立刻 `rerender()`，switch 节点被换成终态、看不到 180ms 滑动；现在按点击起算补足 200ms 再重建，请求中的 switch 也保持 `opacity:1`，不被 disabled 的 .45 压暗。筛选条重做：状态 / 来源各带一个 11.5px 小标签，按钮从 `.btn` 改成 26px 胶囊（与存档 / 记忆页 `.filter-chip` 同一套手感），计数用 10.5px 等宽数字；状态是主筛选用实心强调色，来源是次筛选用 `color-mix(accent 13%)` 浅色描边，不再两个实心蓝胶囊抢视线，并补 `role="group"` / `aria-pressed`；整页重渲染会换掉胶囊节点，所以选中底色改成绝对定位的 `.mod-flt-ind`：切换前记住旧按钮相对分组的位置，重建后把指示条放到新按钮上，再用 WAAPI 180ms 从旧位置滑过去（只动小块的 left/width，不碰页面布局），不再只是瞬间换背景色。连接 / 自检 / 桌宠三页统一（2026-12-08）：连接页 `.snowluma-pane` 改成 8px 顶距 / 6px 横向内边距 + `scrollbar-gutter: stable both-edges`，和自检 / 桌宠的 `.usage-pane` 同宽同起点；桌宠去掉外层 `.snowluma-page-card` 的底/框/20×24 内边距，内容列回到同一条左边线，`h2` 字重 700→600、副标题改到标题同一行、标题顶端与另两页对齐（y≈58）；`.dp-nav` 从「深色底 + 等宽按钮 + 实心蓝选中块」的分段选择器改成和 `.doctor-subs` 完全相同的下划线页签（透明底、自然宽度、选中 `layer-1` 底 + 2px 强调色下划线），切页不再像换了一个产品。补动画：连接页 `.cx-fold[open] > .cx-fold-body` 走 `qaSubBlockIn` 150ms 入场；自检 `switchDoctorSub` 打一次 `subPulse`，内容体与说明行挂 `qa-doctor-switch` 淡入；桌宠 `.dp-status` / `.dp-alert` / `.dp-savebar` 也纳入 `qa-sub-enter` 入场，`dpRenderDynamic` 记住上一次状态值，只有真正变化的 `.dp-seg-v` / 问题行才挂 `qa-val-fade`（轮询值不变不播）。
+- **技能 / 插件页顶部（`ui/app/06-settings-render.js` + `ui/app/00-core.js`）**：新增 `moduleRenderSig()`（数据指纹 + 搜索词 + 生效 / 来源筛选 + 拖拽顺序）；`loadModulePage` 增加 `quiet`，缓存命中且签名未变、已有卡片时整页短路；工具注册表回包只回填数据，不再二次 `renderModulePage`（搜索时用最新注册表重算）；`renderModulePage` 写完 DOM 统一登记 `box.__moduleSig`，保证页内改搜索 / 筛选仍正常重画。`switchTab('skills'/'plugins')` 传 `quiet:true`。回归测试 `tests/module-switch-topjump-20261207.test.mjs`（7/7）。
+- **更新报告补齐**：`STAGE_CHANGELOG` 的 0.4.9.7 条目追加上述三项并把 `date` 从 2026-12-04 改为 2026-12-07；关闭标记用「条目数 + 首末条长度」指纹，末尾追加会触发一次重弹。顺带修正源码注释里「改完刷新界面即可，不用重新打包」的错误说法 —— 这是 JS 常量，必须重新打包才生效。
+- **回归测试**：新增 `tests/stage-report-20261207.test.mjs`（5/5），锁定日期、三项条目、末尾追加顺序（指纹变化）与注释修正；全量 **2372 项 / 2371 通过 / 1 跳过 / 0 失败**（跳过项为本机无 git 的重命名端到端用例）。
+
+---
+
+## 全模块深度审计与安全加固（2026-12-06，不升版本号）
+
+对 `src` / `ui` / `electron` / `src/routes` / `src/harness` / `plugins` / `skills` 做了一次逐文件深度体检（产品代码约 167k / 170k 行，98-99%），确认 207 条有代码证据的问题（23 P1 / 97 P2 / 87 P3）。本轮把 P1 与大部分 P2 落到代码，共修改 138 个产品文件、新增 5 个；用户能直接感知到的变化已按用户口径追加到首页「更新报告」的 0.4.9.7 条目（关闭标记含条目数/首末条长度指纹，追加后会重新出现一次）。随后又对全部改动做了一轮“修复是否引入新 bug”的回归复查，补掉慢启动误判、面板 iframe 参数顺序、错误页清账、修复工单详情竞态、导出损坏文件等回归，并重跑全量。
+
+- **插件安全闸**：补 `original-fs` / `electron` / `@electron/remote`；`scrubComments` 支持 CR / U+2028 / U+2029 行注释；`stripStringLiterals` 改用完整扫描器，正则与模板插值不再吞后续代码；相对 import 的 query/hash/反引号与 `#alias` 均纳入依赖链扫描；`.forge-origin.json` 大小写绕过在 loader / zip / module-import 三处同时封堵。
+- **插件权限边界**：manifest 自报 `qq_raw` 不再直接获得 `fullHostAccess`（仅内置 / trusted / forge 安装）；`api.capability` 对第三方 deny `llm.*` / `memory.*` / `desktop.pet.*` / `cache.*` 及禁言、视频抽帧等；hook/tool 上下文改为当前会话门面（`src/plugin-context.js`）。
+- **LLM 扩展点**：`llm.*` provider 仅 builtin/trusted/forge 可执行；传给 provider 的 `api` / `ctx.api` 为无 Key 只读副本；`endpoint-pick` 不再回退主 Key；`llm.response` 只允许 reasoning/usage 白名单，`message/tool_calls` 加工后强制还原；`_usedApi` 统一脱敏。
+- **UI 设置与密钥**：模型 / 搜索 / OneBot / 连接页密钥框不再把 `******` 当真实值；409 与远端配置更新会重拉表单而非旧 DOM 覆盖；慢路径重绘按脏字段恢复输入；重置时全局冻结并广播；`cacheWarm` 并入表单单一保存链，去掉独立 POST 造成的假 409 / 开关回弹。
+- **自检 / 自动修复**：doctor 通配符 ReDoS 改为非回溯匹配；`fix.prompt` 所有路径走 `resolveTarget` 白名单；data scope 仅 `plugin-data/<插件>/`；`plugin.json` 新增 `qq_raw`/`web_fetch` 或改 `entry/id` 直接 block；partial commit 记录 `written/hashAfter`，回滚只处理已写文件并校验 hash；vScan 扫沙箱，load/tests 超时判 fail。
+- **路由 / Electron**：协议端与便携版目录拒绝 UNC / 设备 / 盘符根；bundle inspect 先校验后留档并清理失败副本；forge adapt/upgrade 的第三方正文加不可信包裹；面板 token 只注入面板路径，@data 绑定真实导航；open-dir realpath、更新助手 staging 校验、桌宠 direct proxy、boot 失败日志单行化。
+- **数据与媒体**：usage 跨零点按会话结束日归并并迁移旧快照；自更新增加安装根更新锁、取消时等待解压退出；mem-layered 重建/水位/坏索引/IO 读失败/缓存上限；bundle 导出脱敏身份字段与 rkey/signature URL；video-reader / speech-to-text / B 站下载路径白名单；代理 URL userinfo 与短密码脱敏；节假日天数上限；壁纸失败回滚；reminders 非法条目过滤；sticker 表情库每日备份 + 主文件写 0 时自动恢复，转存失败不再落空 url 坏条目。
+- **界面**：主窗口加入防倒卖水印（`ui/08-watermark.css`，重复「倒卖死妈，请支持原作者」，`position:absolute` + `z-index:-1` 放在 `.app-shell` 最底层，按钮/卡片/弹窗不会压在水印下面；低透明度、`pointer-events:none`，只进 `index.html`，不进桌宠小窗 / landing 页，打印与截图保留；设置壁纸或本地背景图后自动隐藏）。另新增 `ui/09-click-feedback.css` 与 `ui/press-feedback.js`，补齐市场安装/管理、筛选条、设置下拉、帮助问号、用量条形行、更新报告折叠、自检子导航、大页面窗控等自绘控件的 `:active` 按下动画，并用全局 `pointerdown` 给任何 `cursor:pointer` 的自绘 div/span/label 兜底（拖动柄/表格外框除外）；「会话选择 / 会话设置」先播 100ms 按下态再切页，全屏页内容 200ms 上滑淡入，会话设置左栏换分区 180ms 入场。实测主窗口 15 个页签 3542/3542、模型弹窗 2857/2857 可点元素均触发 `.qa-pressed`。`ui/10-motion-polish.css` 再做一轮手感打磨：按钮/页签悬停轻抬、按下 70ms、松手 200ms 轻微回弹，页签入场 180ms、全屏页 180ms、设置分区 160ms。设置页左栏进一步对齐 PCL CE 的手感：进入设置时菜单项从左侧 25px 处按 22ms 错峰「弹」入，悬停底色从 80% 放大到 100%，按下缩到 98%，选中竖条 180ms 滑到新项。同一套逐项入场 / 悬停弹出 / 蓝条从中心长出已推广到主舞台二级导航（用量 / 扩展 / 工具 / 连接 / 桌宠）、「会话选择」「会话设置」全屏页左栏。针对本机软件光栅化，页面 / 全屏页不再做整页透明度混合和缩放，只保留 2~6px 位移；选中竖条改用 transform 位移，全局按下反馈不再缩放整行 / 大卡片；左栏入场 340ms / 22ms 错峰，改为一条连续缓动，不做两段式停顿；设置切分区只让卡片 140ms 错峰淡入、不移动表单外框，不再叠卡片阶梯；顶部栏点当前页签不再重复加载，切到不同视图不再每次强制回流；左侧栏切子页（技能/插件/人设市场等）不再播整页 4px 位移。
+- **同类自激/重复触发专项（2026-12-06 下午）**：主窗口错误页被当成加载成功导致 2 秒无限重载；`ERR_ABORTED` 取消导航又触发重试；看门狗终态框每 10 分钟叠框；网络自愈确认框每 5 分钟叠框；一键连接 launch/connect 各 30 次风暴；`self_id=0` / 空字段下机器人回显再次入库；撤回/禁言/拍一拍通知重放；LLM/工具失败重跑重复拍一拍/表情/提醒（`sideEffects` 已持久化）；media-download 同视频重复转发；random-image 默认冷却 0 时并发重复发图；image-generate 在工具护栏超时后二次发送；help-board + keyword-reply 同轮双回复；0 字节 node.exe/index.mjs；自动保存失败提示叠框与 3 秒无限重试；更新 toast 每小时重建。
+- **回归复查（2026-12-06 傍晚）**：主窗口改为在 `did-navigate`（主框架真正提交新文档）清掉没有后续 `did-finish-load` 的失败记录，错误页不会触发它，修复 `ERR_CONTENT_LENGTH_MISMATCH` 污染下一次成功加载；`will-frame-navigate` 参数顺序修正为 `(event,url,isInPlace,isMainFrame,fp,fr)`，面板 `@data` 的 frame id 不再错位成 `0:routingId`；一键连接 launch 后给慢启动 8 次（约 13 秒）宽限，connect 同阶段最多 3 次；修复工单列表清空时推进 `detailSeq`，晚到的旧详情不再写回已删除工单；自检报告导出校验 Content-Type，服务端只给 Markdown 时不再把 JSON 存成 `.docx`；日程「每隔一天」不再被解析成每天；`vScan` 按“文件 + 规则”计数比较，补丁在上方插行不再把原有告警误判成新增；`scanCapabilities` 不再把提示词字符串里的 `import('node:fs')` 文案当成真实 import（真静态/动态 import 仍识别）；sticker 转存失败不再落空 url 坏条目，旧坏条目重新收藏会自动补图，并新增每日备份/写 0 自动恢复。
+- **独立复核（2026-12-06 夜）**：对上述加固再做一轮"收窄是否过头 / 加固是否漏掉"的复核，修 9 处：
+  - `fix/checks.js` 的清单语义检查、`vScan` 集合比较、`vLoad` 入口筛选都先 `path.posix.normalize` —— `resolveTarget` 不 normalize 而 `path.join` 会折叠 `./`，所以 `./plugins/x/plugin.json` 原本能落地却匹配不上 `^plugins/` 锚定正则，**新增 `qq_raw` / 改 entry / 改 id 的 block 全部被绕过**（P1）。
+  - `vLoad` / `vTests` 的超时判定改为只认 `ETIMEDOUT`：`spawnSync` 在 ENOENT / EPERM 时 `status` 也是 null，旧写法把"node 路径错 / 被杀软拦"判成"入口挂起"并 fail，整笔工单误判失败。
+  - 清单读取容忍 UTF-8 BOM：`JSON.parse` 遇 BOM 抛错 → before 退化成 `{}` → 默认 entry 是 `index.js`，合法改 `dist/index.js` 反被判"修改了插件入口"。
+  - `vLoad` 按 `manifest.entry` 找入口，不再写死 `index.js`（否则 `entry: "dist/index.js"` 的插件改真实入口会得到"无需冒烟"的假绿）。
+  - `findGlobalTake` 放行 `if (process)` / `while (process)` / `Boolean(process)` / 同名形参 —— 这些只是读真值，旧实现判成"取走全局对象"，正常插件（Node 环境探测、UMD 包装）被整包拒绝。
+  - `@electron/remote` 补 `(?:\/.*)?`：`/main`、`/renderer` 才是官方入口，原来只拦根说明符。
+  - 给 provider 的 `api` 副本改深拷贝：`fallbackModels` 是数组，浅冻结挡不住 `push`，会污染主配置的备选模型链。
+  - `cleanSecretValue` 不再按 `******` 前缀剥离，只认"整串都是星号"= 保持不变 —— OneBot 令牌可以是任意字符串，`******abc` 原本被静默存成 `abc`。
+  - `rollback` 遇到 hash 冲突只跳过该文件、其余照常回滚（原来整笔拒绝，部分落地后用户改过任一文件就既回不去冲突项也回不去其余项）；全部冲突时明确回 `ok:false` 而不是假成功。
+  - 导出面板补一句"这是分享包、不能当完整备份"（脱敏不可还原）。
+  - `ui/app/14-chrome.js` 的 `openBigPageFromMini` 去掉 100ms 硬延迟：为了"先播按下态再切页"而 `setTimeout(...,100)`，超过点击即时响应的感知阈值，用户反馈「点了卡顿一下才出现」。改为 `requestAnimationFrame`（≈16ms）就切页，按下态移除延到入场动画之后，视觉上仍是"先按后换"。
+  - `src/plugin-loader.js` 新增 `hitInCode()`：模块 / `getBuiltinModule` / `process.exit` / `process.env` 四条规则要求匹配区间里至少有一个字符位于**代码上下文**。插件帮助文案里的 `"不要 import 'node:fs'"` 原本被当成真实导入、整包拒绝（装完直接加载失败），现在放行；真实 import / 退出进程 / 读 config.json 仍然拦下。`CREDENTIAL_RE` 保持原文匹配（它只匹配文件名，可能整段在字符串里，改了就漏检 `readFileSync('config.json')`）。
+  - `src/harness/doctor/doctor-tools.js` 的 `probeReDoS` 加一次超时重试：`vm` 的 `timeout` 是**墙钟**，机器负载高时正常正则也可能在 120ms 内跑不完，被误判成"指数级回溯"并拒绝执行（医生搜索对合法关键词报"会卡死进程"）。真 ReDoS 每条探针都会超时、仍拦得住；偶发调度延迟只超一次、重试放行。
+  - `src/store.js` 的 `densify` 不再原地改 id（改为逐项替换成新对象）：`session.trigger` 持有的是同一批消息对象的引用，原地改会让活会话的 trigger 悄悄变成新 id，随后 `remapTriggerIds` 再按"旧→新"表映射一次，在有 id 空洞时把新 id 当旧 id 再前移、与别的消息撞车（重试翻错消息）。回归测试 `tests/densify-remap-20261206.test.mjs`。
+  - `src/store.js` 的 `#trim` 优先保留未读：原来无脑从头部裁，未读被裁掉后既不会回复、也不在存档里（重试报"触发消息已无法定位"）。
+  - `src/store.js` 的 `requeueFailedSave` 放弃自动重试后仍登记 `savePending`：否则退出兜底 `flushPendingSaves` 扫不到它、LRU 淘汰后从磁盘重读旧内容，内存里那批消息消失。
+  - `src/routes/sessions.js` 的 densify 同步改为遍历全部会话摘要：`listSummaries()` 默认只给全局最新 100 个，多群时本群较早会话的 trigger 会保持旧 id 却已被整体下移。
+- **测试**：新增 `tests/*20261206*.test.mjs` 共 214 项（30 个文件，含复核轮 `audit-round21-20261206`）；全量 **2343 用例 / 2343 通过 / 0 失败**；`builtin-modules.json --check` 21 个模块 / 85 个文件一致；590 个 JS/MJS `node --check` 通过。
+- **仍保留的架构性风险**（已在审计报告注明）：插件面板同源 iframe 尚无 sandbox/独立 origin；web-search 自定义 POST 的 DNS rebinding TOCTOU；`send_image` 协议端二次拉取；入站去重仅内存；abort/超时后的 usage 可能少计；部分 P3 未改。
+
+---
+
+## 第十三轮审查修复（2026-12-05，不升版本号）
+
+本轮按「先备份、最小改动、全量回归」处理六条已确认缺陷，另加两条同类静默失败留痕；随后又由独立 QA 复核（含「把修复改坏看测试是否变红」的变异实验）追加修掉四条同一模式漏网的删除类缺陷：
+
+- **记忆：同一成员「旧名 + 哈希名」两份文件会互相遮蔽（`src/memory.js`）**：扫描成员目录时用文件名当键、取值却经 `loadMember()` 重新解析到 primary，导致同一人出现两条记录、旧文件里的印象既不上界面也不进提示词（磁盘文件仍在）。现在扫描直接读**自己扫到的那个文件**，并把旧名副本的内容按正文去重后并入 canonical 条目；`a_b` / `a b` 这两个不同的人仍各自独立，纯旧文件的升级路径行为不变。
+- **会话删除/清空失败不再报成功（`src/sessions.js` + `src/routes/sessions.js`）**：删文件遇到占用/只读原本被 `catch { /* ignore */ }` 吞掉、界面显示已删除，重启后条目又回来（索引会按磁盘文件对账）。现在 `remove()` 返回 `{ok,error}`、`clearFinished()` 返回 `{removed,failed,failedIds}`，失败回 409 并写明原因；回给界面的错误只带错误码，不带本机绝对路径。
+- **自己的消息回显在身份空窗期被当群友消息（`src/app.js`）**：`message_sent` 按规范就是本账号发出的消息，但重连/慢启动时 `self_id` 可能为空，旧逻辑会把回显入库并再触发一轮回复。现在拿不到身份就不入库；身份可用但同 mid 已作为「我」留档的也丢弃。
+- **入站去重窗口改用统一时钟口径（`src/app.js`）**：`now - at <= 5min` 的裸减法在系统时钟回拨后清理永不发生、Map 满后强淘汰，导致同一消息被重复入库。改用 `withinWindow/expiredSince`（未来时间戳视为已过期）。
+- **提示词超预算但无【过去状态】段时不再静默（`src/prompt.js`）**：原样返回时补一条 warn（带长度与预算），上游 400 时日志里能直接看到原因。
+- **扩展安装的目录占用改为原子创建（`src/harness/forge/index.js`）**：两个不同草稿并发安装同一个清单 id 时，原先都判断"目录不存在"、都写进同一个目录、还都报成功。现在用非 recursive 的 `mkdirSync` 抢名字，抢不到的自动换 `_1/_2`，绝不交叉写。
+- **修复验证的加载冒烟不再出假绿（`src/harness/fix/checks.js`）**：暂存改动复制进合成副本失败时，冒烟跑的是未修改的旧代码。现在暂存覆盖复制失败直接判 `fail`，不再让「验证通过」代表另一份代码。
+- **（QA 复核追加）「清空已结束」第二次点击会假成功（`src/sessions.js`）**：旧实现一进循环就把条目从索引里摘掉再删文件；文件被占用时第 1 次如实回 409，用户照提示重试时该条目已不在索引，于是返回 `{removed:0,failed:0}` → HTTP 200，而磁盘文件仍在、重启后复活。现在**只有删成功（或本来就没有文件）才摘索引**，删不掉的条目留在索引里，重试仍如实报 409；`removed` 与 `failed` 不再重叠。
+- **（QA 复核追加）有 QQ 号的成员，旧名副本永不清除 → 删掉的印象重启后复活（`src/memory.js`）**：合并「无号条目 → 有号条目」时只删了 `memberFile('','name')` 这一个路径，而它的解析结果取决于哪个文件存在；旧名 `_n_xxx.json` 与哈希名并存时删的是哈希名，旧名文件长期留存，每次启动都被重新并回来。现在合并写成功后按「旧名 / 新版 / 哈希」三个候选名去重清理，并只删**身份可确认且内容已全部并入**的副本（读不出来、名字不符、有 QQ 号的一律不删）；写失败则不删任何文件。
+- **（QA 复核追加）单条删除会话也存在同一模式（`src/sessions.js`）**：`remove()` 原本先 `current.delete` + `index.filter` 再 `unlink`，文件删不掉时虽回了 409，但界面上那一行已经消失、用户无从重试，重启后又回来。现在顺序倒过来：先算路径、再删文件，失败时索引/运行态/节流时间戳一个字段都不动；顺带修掉「索引里 id 非法时旧实现会把索引项误删」。
+- **（QA 复核追加）删除失败的错误码回落（`src/sessions.js`）**：`new Error()` 的 `name` 就是 `Error`，原先会被当错误码透给用户（「删除失败（文件被占用或只读）：Error」），`MyCustomError` 之类也漏网。现在任意 `*Error` 构造器名一律回落成「删除失败」，只保留真正像错误码的 name。
+- 同类留痕：`store` 的删除消息 / id 重排 / 清空落盘失败时补 error 日志（这三处有退避重试，故不改接口契约）。
+- **（收尾加固，无行为变更）删除路径的三处防御**：`clearFinished()` 的 `failedIds` 只列前 8 条，截断时回 `failedIdsTruncated=true`（否则按 `failedIds` 逐条重试会漏掉后面的条目）；`remove()` 的「文件已删、索引更新」这几步包了 try，避免将来插入可抛操作留下半状态（返回值仍是 `ok:true`，因为文件确实删了）；`discard()` 删文件失败从「完全无声」改为一条 warn（行为不变 —— 它只处理等待中的会话，保留索引项反而会留下永远 waiting 的幽灵行，因此不按 `remove()` 的口径改）。
+- 测试：新增 `tests/audit13-20261205.test.mjs`（23 例，全部为行为测试，含记忆双份合并、仅旧文件、同名不同人、QQ 成员、canonical 读失败不覆盖、无 name 老文件不并入 unknown、合并后按时间排序、删除不复活、清理不误删同名他人、外部新内容不误删、合并时清旧名副本、单条删除失败不摘索引且重试仍失败、清空顺序不变量、failedIds 截断标记、discard 失败留痕、路由 409 契约、去重口径、提示词告警、原子占位、假绿拦截）。每条关键用例都做过「删掉对应修复行必须变红」的变异验证。全量 **2056 例 / 2056 通过 / 0 失败 / 0 跳过**（另 3 条「午夜后 45 分钟时间边界」用例只在特定时段 skip，其余时段正常通过）。
+
+## 0.4.9.7 · 拍一拍自回环与致命弹窗防重入（2026-12-04）
+
+群友反馈两条都在「点一下之后停不下来」，这轮按可复现的代码路径收口：
+
+- **拍一拍无限回复（`src/app.js`）**：`ingestPoke` 对所有拍一拍都调用 `orchestrator.onIncoming`，包括机器人**自己回拍**产生的 notice（`target=群友`、`pokeSelf=false`）。正常情况下靠 `user_id === self_id` 拦，但协议端重连、`self_id` 缺失或 `onebot.selfId` 尚未拉到时，这一层会失效 —— 自己的回拍被当成「群友在拍我」→ 回一句 → 再拍回去 → 再触发。现在口径收进纯函数 `pokeWakeDecision()`：只有 `pokeSelf` 为真才唤醒；`self_id` / 操作者缺失或相等一律不唤醒（fail-closed）；同一会话 60 秒内最多唤醒 8 次；并用 `event.time` + 15 秒窗口丢弃协议端重放的同一 notice。群友之间互拍仍照常存档，只是不再接话。
+- **「node 环境弹窗」无限叠加（`electron/fatal-guard.js` + `electron/main.js`）**：`uncaughtException` 处理器会弹一个带完整堆栈的原生错误框（堆栈里全是 `node:internal/…`，用户看到的就是「node 环境弹窗」）。`showDialog` 是异步的，第一个框还开着时进程不会立刻退出；异常若发生在定时器/事件回调里，下一拍又抛一次，处理器就再弹一个 —— 看起来就是无限弹。现在 `createFatalGuard()` 只放行第一个异常去弹框并退出，后续异常只写日志，不再叠框、不再重复做同步落盘。
+- **Node「商店占位程序」不再被当成真 Node（`src/protocol-launcher.js`）**：Windows 应用执行别名里的 `node.exe` 是 0 字节占位符，运行它只会弹出 Microsoft Store 的 Node.js 页面。`findSystemNode()` 现在遍历 `where node` 的全部结果，跳过 `Microsoft\WindowsApps\` 占位、不存在的路径和目录，取第一个真实文件；都没有时仍按原逻辑明确提示「没找到 Node.js」。
+- **用量按天对账会重复计一次跨天重试（`src/usage-ledger.js` + `src/usage-stats.js`，P1）**：`usageLedgerTotals()` 对同一会话 id 是全局 max-wins，但按天快照 `aggregateDayFromArchive()` 只拿当天的账本行、补差也只看当天 —— 旧行在它自己那天又被算了一遍（实测总量 300、按天加起来 400）。新增 `usageLedgerWinnerDayById()`，按本次展示范围先算胜出日，逐日聚合与补差都只认胜出日；旧快照用 `aggRule` 标记失效并重算（`pricingLocked` 的日子仍只对齐指纹、不动旧成本）。
+- **账本工具计数忽略累计值（`src/usage-ledger.js`，P2）**：`toolCountsOf()` 只扫当前 `messages`，而手动重试会清空 `messages`、把重试前的调用留在 `s.toolCallCounts`。账本是会话文件被裁后的权威兜底，现在与 `sessions.js` 计费口径一致：累计字段非空时优先用它，空时才扫 messages。
+- **按天快照的归属随查看范围变化（`src/usage-stats.js`，P2）**：胜出日映射原来只统计本次范围，7 天视图和 30 天视图对同一个跨天会话可能给出不同归属，而快照只按 `historySig` 缓存 —— 切范围时复用旧快照会把同一会话算两遍。改为用全量账本算胜出日（`aggRule` 升到 3 让旧快照失效），日快照与范围无关。
+- **无 QQ 号的成员记忆文件名会碰撞（`src/memory.js`，P2）**：旧实现把名字里所有非法字符替换成 `_` 并截断，🐱/🐶 都落到 `_n__.json`、`a b`/`a_b` 都落到 `_n_a_b.json`，两个不同的人共用一份文件、互相覆盖。现在对"被清洗/截断"的名字追加原始值短哈希；旧文件身份匹配时继续复用，不丢已有记忆；成员键改从实际落盘文件名推导。
+- **补丁回滚失败被静默吞掉（`electron/self-update-apply.js`，P2）**：逐文件回滚的 `catch {}` 原来什么都不留，结果文件没有 `rolledBackPartial`，主界面会说"已自动还原"而实际有文件只留在 `.update-old`。新增 `rollbackApplied()` 统计 restored/removed/failed，patch 失败分支按实写 `rolledBackPartial` / `rollbackFailed`。
+- **janitor 会删掉另一个实例的在途更新（`electron/self-update-apply.js`，P2）**：多开（`QQ_AGENT_PROFILE`）共用一个安装目录时，另一个实例可能在下载/解压、`pending` 还没写；旧逻辑看到"无 pending"就把 staging/download 当孤儿删掉。现在只有两者都超过 24 小时没动过才清理，刚写入的目录/文件一定保留。
+- **桌宠对话把模型失败报成成功空回复（`src/orchestrator.js` + `src/pet-chat.js` + `ui/desktop-pet/pet-chat.js`，P1）**：`capture.ran` 只表示「会话开始了」，模型 500 / 断网时 `wake()` 把会话收尾成 error 后正常返回，`injectOwnerMessage` 仍报 `ok:true` + 空 items —— 窗口清空输入、一个字不回。现在按 `capture.sessionId` 读回会话终态，失败时返回 `warning`；窗口显示「回复失败：原因」并保留 8 秒（不会被 8 秒快照轮询立刻擦掉），输入框照常清空避免重复发送。
+- **机器人换号后桌宠仍用旧号（`src/pet-chat.js`，P2）**：`ownerChatKey()` 以前优先返回落盘的旧 key，换号后新账号会打开并写入 `private:<旧号>`。现在当前 `selfId` 可用时以它为准并改写落盘；只有暂时拿不到身份（协议端没连）才回落到上次记住的 key。
+- **桌宠附件混有过期文件时静默丢件（`electron/desktop-pet.js` + `electron/chat-attachments.js`，P2）**：旧实现 `incoming.filter(isPickedFile)`，一批里只要有 1 个通过就整次算成功，渲染层随后清空全部附件，过期那个无声消失。新增 `partitionPickedFiles()`：任何被拒项都整批退回并列出文件名，让用户重新选。
+- **更新装成旧版还报成功（`electron/self-update-apply.js` + `src/self-update.js`，P1）**：助手应用完成后不核对实际版本，旧包 / 标错版本的包会被写 `ok:true`，下一次启动 janitor 还会把 `.update-old` 回滚备份删掉。现在 `writePending()` 记录 `baseVersion`，应用完成读取 `resources/app/package.json` 核对 `targetVersion`；不一致直接抛错走既有回滚，`.update-old` 保留。
+- **发布中判断读了 CDN 旧缓存（`src/self-update.js`，P3）**：`advertisedVersion()` 与兜底 `resolveRelease()` 读 `version.json` 时不带缓存穿透参数，draft 窗口里会拿到旧版本号并谎报「已是最新」。现在统一走 `withFreshParam()` 加 `?t=`，与手动检查同口径。
+- **更新助手 EPERM 空转（`electron/self-update-apply.js`，P3）**：`waitForPidExit()` 的 EPERM 分支直接 `continue`，跳过了循环末尾的 sleep —— 进程无权结束时会以每秒几十万次的频率 `kill(pid,0)` 最长 30 分钟。现在统一走 sleep，探针频率真正等于 `intervalMs`。
+- **成员印象截断劈开 emoji（`src/memory.js`，P3）**：多处裸 `.slice(0, 300)` 在切点落在代理对中间时留下孤立高位代理，存档/提示词/界面出现乱码替换符。统一改用 `safeSlice()`。
+- **撤回 / 屏蔽消息仍能进提示词并触发回复（`src/prompt.js` + `src/orchestrator.js` + `src/store.js`，P2）**：`buildTriggerBlock` 先拿未过滤批次算 `atEntry`，再只过滤正文 —— 撤回内容仍出现在「宿主判定」行；被屏蔽用户的历史 @ 也会让 `wakeResolve` 判成 1 档。现在抽出 `filterVisibleTriggerEntries()` 作为唯一入口，在 prompt 与 orchestrator 的档位判定之前统一去掉 `recalled` / 全局屏蔽 / 本群屏蔽；`markUnreadByIds/InWindow` 也不再翻回撤回消息。
+- **HTTP 200 非 JSON 被当成发送成功（`src/onebot.js`，P2）**：`res.json().catch(() => ({}))` 把代理登录页 / 截断响应变成空对象，随后「字段缺失视为成功」直接 `resolve(undefined)`，发送队列照样 `appendSelf`。现在 JSON 解析失败、或连 `status`/`retcode` 都没有，一律按失败抛错。
+- **私聊引用机器人自己的消息被丢弃（`src/app.js` + `src/tools.js`，P2）**：`quoteOwnershipMismatch` 的私聊分支只认「发送者 == 对方 QQ」，机器人自己发的被当成别的会话；`msgBelongsToChat` 同理。现在把 `selfId` 也算本会话，引用正文 / 图片编号都能带出来。
+- **失败的媒体 / 拍一拍仍消耗发送配额（`src/sender.js`，P3）**：只有文本路径在失败时 `#refundRate`，图片、表情、视频、段、拍一拍、表情回应、转发都只扣不退 —— 两次图片失败就把分钟配额打光。新增 `#rateSend()` 统一包装，任何抛出都回滚本次配额。
+- **`node:process` 别名可绕过插件模块闸（`src/dangerous-modules.js` + `src/harness/danger-rules.mjs`，P1）**：`import { getBuiltinModule as g } from 'node:process'` 不在黑名单里，别名也不匹配 `getBuiltinModule(` 正则 → 可直接 `g('child_process')`。把 `process` 加入共享高危模块名单，插件闸与 forge/fix 闸同步拦截。
+- **`qq_sticker` 权限是通用 OneBot RPC（`src/plugin-loader.js`，P1）**：声明该权限的插件可调 `send_private_msg` / `get_group_msg_history` / 群管理，绕过白名单、屏蔽名单、发送配额。现在只允许 `fetch_custom_face_detail` / `get_image` 两个只读接口。
+- **插件闸的标识符转义绕过（`src/deobfuscate.js` + `src/plugin-loader.js` + `src/harness/danger-rules.mjs` + forge/fix 两道闸，P1）**：`globalThis.fet\u0063h`、`process.ex\u0069t`、`glob\u0061lThis`、`proc\u0065ss` 这类**标识符本身**的 `\u` / `\x` 转义与字面名字完全等价，但上一轮只还原字符串内容里的转义，实测这三条写法能直接穿过插件准入闸（直连 fetch / 退出进程）。新增 `decodeIdentifierEscapes()`：只解码代码区标识符里的转义，字符串、模板静态段与正则字面量保持原样；三道闸在检测副本上再跑一遍既有规则。插件准入闸同时接入共享的 `process-exit` 与 `env-read` 规则，`p.exit(1)` 别名链和 `const { env } = process` 也不再放行。
+- **`process.kill` 补进共享进程规则（`src/harness/danger-rules.mjs` + 三道闸，P2）**：原来的 `process-exit` 只覆盖 exit / abort，插件/生成代码可以 `process.kill(pid, 'SIGTERM')` 杀别的进程。现在点号、方括号、解构、别名链四种写法都拦；`process.kill(pid, 0)` 这种存活探测在插件里同样没有正当用途。
+- **zip 导入上限各走各的（`src/harness/forge/forge-tools.js` + `src/zip-install.js` + `src/module-import.js`，P2）**：forge 声明 600 条目 / 16MB 单文件 / 128MB 整包，但裸调 `parseZip` 先用默认 100 / 32MB 拒掉，后面的检查永远走不到；本地导入声明的 300 / 64MB 同样是死代码。现在 forge 把 `ZIP_MAX_ENTRIES` / `ZIP_LIMITS` 传给解析器，本地导入把 `MAX_FILES` / `MAX_TOTAL` 传到 `validateZipStructure` / `unzipToModuleDir`；解析器的 32MB 文案也改成按实际上限显示。
+- **多标签页 409 后自动重试覆盖对方（`ui/app/07-settings-events.js`，P1）**：`api()` 收到 409 会灌回最新配置并抛 `conflict`，但 `doSave` 仍把它当普通失败、3 秒后自动重试，用本标签页旧表单把对方刚保存的值覆盖掉。现在冲突分支清掉排队补存和防抖定时器，直接停手提示。
+- **内部改配置后配置世代号不刷新（`src/app.js` + `ui/app/00-core.js`，P2）**：只有 GET/POST `/api/config` 带 `X-Config-Rev`，换控制台令牌、记备注、协议端自动填令牌等内部 `updateConfig` 也会推进世代，前端仍拿旧 rev → 单标签页也误报冲突。现在所有 API 响应统一带世代号，前端从任何响应读取并用 `Math.max` 只增不减。
+- **状态读取失败被误报成没装 QQ（`ui/app/14-chrome.js`，P2）**：`/api/status` 一次失败会让 `st=null`，随后 `qqReady=false`，提示用户去重装 QQ。现在先重试一次，仍失败明确说「读取状态失败」，不再碰 QQ 判断。
+- **左栏宽度被一次缩窗永久夹小（`ui/app/15-chat-chrome.js`，P3）**：`resize` 用当前已夹小的宽度回写，隐藏时甚至拿 0 宽；`deactivate` 又不移除 `#cc-splitter`，重开时旧监听绑在已删除的旧 LIST 上。现在单独保存偏好宽度、隐藏时不更新，关闭时 `disposeSplitter()` 连同 resize 监听一起收掉，重开按偏好恢复。
+- **记忆整理把读失败当成"块不存在"（`plugins/mem-layered/lib/consolidate.js` + `store.js`，P1）**：`readBlock()` 对任何读/解析错误都返回 null，巩固时 `existing=null` → 用只含新消息的块覆盖旧块，水位继续推进，旧碎片永久丢失。新增 `readJsonStrict()` / `readBlockStrict()`，小时块和日块读失败直接抛错、不写盘、不推进。
+- **旧数据导入仍用碰撞文件名（`src/migrate.js` + `src/member-filename.js`，P2）**：`migrate.js` 自己那份 `memberFileName` 没加哈希，🐱/🐶、`a b`/`a_b` 导入后仍合并成一份。文件名规则抽到 `src/member-filename.js`，memory 与 migrate 共用；导入的 300 字截断也改用 `safeSlice`。
+- **整理失败拖全群每 30 分钟重跑（`src/orchestrator.js` + `src/memory.js`，P2）**：失败分支把所有 target 的 `lastConsolidatedAt` 一起回拨，成功成员也陪着重跑。现在成功成员记 now、失败成员才回拨；`#shouldSkip` 在 30 分钟窗口内跳过已成功成员。
+- **删除成员/会话失败仍报成功（`src/memory.js` + `src/routes/sessions.js`，P2）**：`removeMember` 先删内存再吞 rm 失败，`removeChat` 遇到第一个占用就停但仍报成功。现在先删文件、成功才删内存；路由对失败返回 409，不再让重启后"复活"。
+- **已发出请求的超时不进降级记忆（`src/llm.js`，P1）**：超时标了 `noRetry`（同端点不重发），但 `isRetryableError` 返回 false，60 秒降级记忆永远不标；工具循环每一轮都再等一次完整超时。新增 `degradable` 标记，降级记忆识别它；同端点仍不重试。
+- **推理模型截断的工具调用被当成正常（`src/api-protocols.js`，P1）**：`max_output_tokens` 的 incomplete 仍先判 `tool_calls`；坏 `arguments` 又被包装成 `{value:"..."}` 合法 JSON，绕过 orchestrator 的截断守卫。现在截断优先报 `length`，Responses 分支不再包装坏参数。
+- **200 + 错误信封的 5xx/429 不重试（`src/llm.js`，P2）**：网关把 503/overloaded 包在 HTTP 200 里，`e.status` 有值但 `isRetryableError` 只看文案。现在结构化 408/429/5xx 判可重试、4xx 判不可重试，并补 `overloaded` / `service unavailable` 文案。
+- **并发首次探测 ffmpeg 把"探测中"当"没有"（`src/image-compress.js` + `src/gif-to-video.js` + `src/video-reader.js`，P2）**：`_checkedAt` 在 await 前就置位，第二个并发调用读到"刚探过"却拿到 null。三个模块都改为共享 in-flight promise，并发调用等同一份结果。
+- **小字节大像素图跳过 maxDim（`src/image-compress.js`，P2）**：512KB 以下的图直接原样返回，2000×2000 纯色 PNG 只有 15KB，尺寸上限形同虚设。新增文件头尺寸解析（PNG/GIF/JPEG/WebP），只有尺寸也达标才走零成本快路径。
+- **注册表 PATH 的 Program Files 变量展开错误（`src/wallpaper/lib/deps.js`，P3）**：`%ProgramFiles(X86)?%` 的括号是正则分组，`%ProgramFiles%` 被错误展开成 x86，`%ProgramFiles(x86)%` 反而匹配不到。抽出 `expandRegistryPath()` 按字面量匹配，并用真实环境变量。
+- **非常规安装目录只有壁纸库认（`src/wallpaper/theme.js` + `we-control.js` + `engine.js`，P2）**：控制台「壁纸」页填的 `wallpaperEngineDir` 只被壁纸库读取；主题跟随、聊天侧 `wallpaper_set/control` 仍只扫 Steam 注册表，便携版/非 C 盘用户永远报「没找到」。主题跟随优先读设置目录，`detectInstall` 支持手填目录或 exe，engine 在插件配置为空时回落到全局 `wallpaperEngineDir`。
+- **判官/重试用量按 0 价归档（`src/usage-stats.js`，P2）**：`parseUsageSessionFile` 只按 `message.raw` 出行；nudge 判官调用只加 `s.usage`、手动重试的旧用量在 `s.retriedUsage`，于是账本对账生成 `(已归档会话)` 行，token 有、成本按 0。现在在精确行之外补出 `s.usage` 的差额和 `s.retriedUsage` 行，沿用会话的 model/vendor。
+- **启动体检不再阻塞首屏（`src/harness/doctor/index.js`，P2）**：`startupCheck` 默认开启，原来在 `setup()` 里同步跑 `runDiagnosis()`，最多同步读/解析 400 个会话文件 —— 窗口要等它跑完。现在延后 3 秒执行，界面先出来；退出时清掉定时器，结果仍写 `last-report.json`。
+- **UI 静态资源缓存与 ETag（`src/app.js`，P2）**：控制台一次要拉 30+ 个 JS/CSS，原来每个请求 `readFileSync` 且只有 `no-cache`、没有校验器。现在按 path 缓存 Buffer，`mtime+size` 不变直接复用，并返回 ETag；`If-None-Match` 命中时回 304、不再发 body。
+- **消息存档节流 300ms → 1s（`src/store.js`，P2）**：单群 2.2 万条 / 6MB 时一次 stringify 约 19ms，300ms 窗口下活跃群仍可能每秒整份重写 3 次。放宽到 1s 降低主线程占用；正常退出仍 `flushPendingSaves()`，崩溃最多多丢 0.7 秒。
+- **重复损坏副本自动去重（`src/data-janitor.js` 新增，P2）**：各模块只生成 `.corrupt-*`、没人清理，实测 58 个 / 215MB，其中 19 个是完全相同的重复份（163MB）。启动 12 秒后按「原文件名 + sha256」只保留最新一份，删前要求文件已静置 10 分钟；不同原文件/不同内容一律不删。本次已实际释放 163.4MB。
+- **图片缓存一键清理（`src/image-cache.js` + `src/routes/system.js` + 设置页，P2）**：图片缓存有 3 天 TTL / 2GB 总量闸，但本机已到 1.07GB，用户没有手动释放入口。新增 `clearImageCache()`、`GET /api/image-cache/stats` 与 `POST /api/image-cache/clear`，设置 → 外观与数据里显示当前张数/体积，可确认后清理；只删 `data/image-cache` 下的缓存图片，保留索引文件，不影响聊天记录/记忆/表情库。0 张时按钮自动置灰。
+- **测试临时目录清理脚本（`scripts/clean-test-temp.mjs` 新增，P3）**：测试夹具会在 `os.tmpdir()/qqagent-*` 留下大量目录（本机实测 22,294 个 / 13.35GB）。新增 `npm run clean:temp`：默认 dry-run，只统计 1 天前的目录；确认后 `npm run clean:temp -- --apply` 才删除，避免误删正在跑的测试。
+- **用量页冷启动预热与解析让步（`src/app.js` + `src/usage-stats.js` + `src/plugin-usage.js` + `ui/app/04-archive-usage.js`，P1）**：首次打开用量页时现场扫全部会话 + 冷聚合，用户会感觉程序无响应几秒；启动期 `collectUsageRows` 与 8 秒后的 `warmUsageArchive` 还可能各自从空档案全量解析一遍。现在启动后台先 `collectUsageRows` 再算一份 7 天 `buildUsageStats` 写入结果缓存，第一次点用量直接命中；首次 `buildUsageStats` 不再清掉预热档案；`usageArchive` 增加同目录快照的在途 Promise 去重与代次保护，解析批次从 50 个文件降到 10 个。「按插件」统计改为异步分批让步、默认按天视图不加载、切到按插件时才请求，并按文件名时间先粗筛历史会话；远端价格表刷新后也会后台补算一份，避免价格指纹变化让第一次打开现场重算。**首页报告新增一条优化。**
+- **几处小交互补全（`ui/`，P3）**：设置搜索无结果时显示提示而不是让面板直接消失（Esc 直接清空）；消息存档 / 记忆搜索框增加可见的「×」清空按钮（原来只有 Esc）；数据管理增加「复制路径」；会话列表空态增加「去连接 QQ / 配置白名单」入口。都是前端小改，不动接口契约。
+- **插件面板静态资源也走 ETag（`src/app.js`，P3）**：`/plugin-panel/<id>/…` 的 HTML/JS/CSS 与 `@data` 文件复用同一套 ETag/304 逻辑，面板反复打开时少读盘。
+- **测试**：新增 `tests/data-janitor-20261205.test.mjs`（去重 / dry-run / 不误删不同内容）、`tests/static-cache-20261205.test.mjs`（ETag / 304）、`tests/image-cache-clear-20261205.test.mjs`（清理缓存 / 保留源文件）、`tests/zip-limits-20261205.test.mjs`（300 文件上限生效）、`tests/ui-tweaks-20261205.test.mjs`（设置搜索空结果 / 搜索清空 / 复制路径 / 空态入口）、`tests/usage-first-build-20261205.test.mjs`（首次统计复用预热档案 / 并发解析去重），并在 `final-audit4` 补 forge 600/128 参数回归、`plugin-gate-20261205` 补 process.kill 样本；全量 **2112 用例 / 2111 通过 / 0 失败 / 1 跳过**。
+- **测试**：新增 `tests/poke-loop-20261204.test.mjs`（4 例）、`tests/fatal-dialog-guard-20261204.test.mjs`（闸门语义 + main.js 接线顺序）、`tests/protocol-node-env-20261204.test.mjs`（5 例：占位符识别、候选过滤、接线）、`tests/usage-crossday-20261204.test.mjs`（跨天去重 + 累计工具计数 + 切范围）、`tests/memory-unicode-20261204.test.mjs`（emoji 截断）、`tests/memory-filename-20261204.test.mjs`（名字碰撞 + 旧文件兼容）、`tests/memory-data-20261204.test.mjs`（块读失败区分 / 导入碰撞 / 删除失败）、`tests/chat-attachments-20261204.test.mjs`（混合批次附件）、`tests/pet-chat-error-retention-20261204.test.mjs`（失败提示保留）、`tests/update-guards-20261204.test.mjs`（版本核对 / 缓存穿透 / EPERM 轮询 / 回滚统计 / janitor TTL）、`tests/ui-state-fixes-20261204.test.mjs`（409 停手 / 状态失败 / 世代号 / 分隔条）、`tests/plugin-gate-20261204.test.mjs`（node:process 绕过 / qq_sticker 白名单）、`tests/pipeline-fixes-20261204.test.mjs`（撤回屏蔽 / 非 JSON / 私聊引用 / 配额退回）、`tests/llm-guards-20261204.test.mjs`（结构化状态 / 截断参数 / degradable）、`tests/media-guards-20261204.test.mjs`（文件头尺寸 / 并发探测 / PATH 展开）、`tests/wallpaper-path-20261204.test.mjs`（非常规 WE 目录）、`tests/usage-residual-20261204.test.mjs`（判官/重试用量计价）；`orchestrator-wake-reuse` 与 `pet-chat` 各补 1 例。全量 **1985 用例 / 1984 通过 / 0 失败 / 1 跳过**（跳过的是本机没有 git 的补丁重命名端到端用例）。
+
+### 0.4.9.7 追加 · UI 交互流程补修（2026-12-04 晚，不升版本号）
+
+对 `UI交互流程优化清单-20261204.md` 做了一轮对账：原始 6 份报告合计 27 条 P1，清单只列 26 条 —— 两条被静默丢弃并用 A6（P2 提级）、B8（降级 P0）补位。补回为 C8/C9，同时修掉 5 条无批次归属的悬空 P1 与 A2。
+
+- **C8 数据导入覆盖策略不在确认框自证（`ui/app/13-doctor.js`，P1）**：`runBundleImportData` 的 `qaConfirm` 只拼数量、不含 `b.strategy`，切到「覆盖」后与「合并」一字不差，而 `strategy` 直接进请求体 —— 本机消息被替换用户却不知情。现在写明策略、逐会话列「本机 N 条 → 将被包内 M 条替换」（最多 8 个），overwrite 走 `danger` 样式、按钮改「确认覆盖导入」。
+- **C9 修复提案只展开第一份 diff（`ui/app/13-doctor.js`，P1）**：`i === 0 ? ' open' : ''` 让第 2..N 份改动默认折叠，`#fix-approve-btn` 紧跟其后且无「还有 N 份未查看」提示 —— 闸①「你批准前，一个字节都没写」可被只看第一份就绕过。现在全部默认展开，按钮标「N 个文件，含 M 个核心」，多文件须勾选「已核对全部 N 份改动」才解锁。
+- **A2 桌宠显示/隐藏双入口语义分裂（`ui/app/15-desktop-pet.js`，P1）**：页头 `#dp-toggle-visible` 即时命令，页内 `#dp-visible` 走 `dpCollect` 草稿保存，两个入口互相打脸。新增 `dpSetVisibleImmediate()`，复选框改为即时命令（只认 `change`，避免 checkbox 同时触发 input+change 导致请求两次、第二次把状态翻回去），失败回滚勾选态。
+- **C2 送去修复卡在开关门槛（`ui/app/13-doctor.js`，P1）**：`f.enabled === false` 时只渲染「开关是关的」，`f.seed` 完全不展示；`#fix-switch-btn` 开启后只重绘、不续跑提案。现在门槛页展示带入的诊断摘要、按钮改「开启并生成提案」，开启成功且有 seed 时自动 `runFixPropose()`。
+- **C3 安装场景可切走草稿顶掉待装包（`ui/app/13-doctor.js`，P1）**：`openForgeDraft` 会重置 `f.intent`，从底部草稿列表点「查看」即丢失安装场景。现在 `renderForgeDraftsList(lockReason)` 在 `installing` 时禁用查看/删除，并新增「放弃这次安装」（复用 `resetForgeDraftState`，草稿留在暂存区不删）。
+- **C4 拉模型反馈写到被遮住的设置页（`ui/app/08-modals.js`，P1）**：加入成功只写 `#provider-hint`，而「模型与密钥」弹窗仍开着，弹窗内还显示旧模型。现在就地回写 `#mc-model-pick / #mc-picked / #mc-baseurl` 并用 `qaToast` 送到最上层，已回填时不再弹第三层「选择模型」。
+- **C5 导入无进度、同名重复无提示（`ui/app/09-community.js`，P1）**：`say()` 定义了阶段文案，但三个调用方都没传 `onProgress`；另外清单原描述「覆盖已装插件」与代码不符 —— 后端 `module-import.js:32` 的 `allocateDir` 是**永不覆盖**策略（同名装成 `x_1`）。现在加常驻进度条（覆盖拖放/文件选择/原生桥三条入口），`describeImportResult` 用导入前 id 快照提示「未覆盖原版、已并存装成 x_1」。
+- **C7 关闭路径不一致且会再弹一层（`ui/app/08-modals.js`，P1）**：只有 `#mg-close` 绑定 `autoPickMainModelIfNeeded()`，×/Esc/遮罩走的 `closeModelModal` 跳过，留下主模型为空的半成品；多模型时又开新弹窗。现在收尾挂到 `overlay.__onClose`（四条路径汇合点），`autoPickMainModelIfNeeded({ allowPicker })` 在关闭路径不弹窗、只提示去哪选。
+- **测试**：新增 `tests/audit-round19-ux-batch3-20261204.test.mjs`（8 条静态契约）；全量 **2019/2019** 通过。
+
+### 0.4.9.7 追加二 · 后端与 Electron 深度排查（2026-12-04 深夜，不升版本号）
+
+转去查后端 70,255 行与 Electron 8,459 行，沿调用链/数据流/异常分支/资源生命周期排查。8 条确认 bug + 3 条代码事实明确的待验证项已修。
+
+- **NEW-01 插件面板同源窃取控制台令牌（安全，P0）**：面板以同源 iframe 伺服（`ui/app/06-settings-render.js:2210` 无 sandbox），而真令牌被写进同源共享的 `sessionStorage`（`00-core.js:486-498`、`:605-614`，`07-settings-events.js:272` 传入的是 `/api/console-token/regenerate` 的真实新令牌）。主进程 `main.js:1701` 只做到"子框架不注入"，**未删除**面板自带的 `x-console-token`，面板自读自用即可调 `/api/api-key`、`/api/reset-data`、`/api/skills/import`。三层封堵：主进程对 `fromSubframe` 非白名单请求**显式剥离**该头；`patchConsoleIframe` 的 fetch 分支对非面板范围剥离；XHR 在 `setRequestHeader` 入口丢弃。
+- **NEW-02 主动话题期间到达的消息被静默吞掉（P1）**：`orchestrator.js:1317` 的 `drainUnread` 会把 `startingChats` 窗口内（`#checkSelfMutedDetail` 最长 15s）新到的 @ 消息一并标已读，而 `onIncoming`（`:619`）因 `startingChats` 早退没排唤醒、末尾 `unreadCount` 兜底看到 0 也不再重排。现在 proactive 分支不再 drain，交给末尾兜底重排一次唤醒。
+- **NEW-03 长回复分片失败仍自动收尾（P1）**：`send_message` 部分失败返回 `ok()`（`isError=false`，`ok()` 只把 payload 塞进 content、不透传 `failed`），收尾判据 `noError`（`orchestrator.js:3018`）因此为真，失败分片再无补发机会。现在非禁言部分失败标 `isError:true`；禁言是终态，保持成功以便正常收尾。
+- **NEW-04 `/api/pause` 布尔强转（P1）**：`sessions.js:485` 的 `!!body?.paused` 把 `"false"`/`"0"` 当成 true，想恢复却把机器人暂停且回 `ok:true`。改为只接受真布尔，其余回 400（与 `skills.js:519` 同口径）。
+- **NEW-05 capture 轮自动回拍打到真实群（P1）**：`orchestrator.js:3100` 硬编码 `this.sender.poke`，而本轮其它出站都走 `#senderFor(chatKey)`。桌宠/控制台插话的 capture 轮若该群有未读拍一拍，会在真实群凭空多一次回拍。改走 `#senderFor`。
+- **NEW-06 telemetry 累计被清零（P2）**：`sessions.js:945-947` 把"读失败"当成"首次"，用零骨架 + 本次 delta 覆盖写回，终身累计与 `_imports` 去重指纹一起丢。现在读失败跳过本次写入、保留原文件，并补日志。
+- **NEW-07 densify 同步 trigger 是死代码（P2）**：`routes/sessions.js:463` 用 `Array.isArray(item.trigger)` 判断，但 `#summary()` 的 `trigger` 是字符串（`sessions.js:525`），条件恒假；即便成立 `update()` 对已结束会话也是空操作。新增 `sessions.remapTriggerIds()`（运行中走 update、已结束读文件改写并落盘）。
+- **NEW-08 空请求清空壁纸状态（P2）**：`canonicalize({})` 因 id 为空返回 null，`stateSave(null)` 删除状态并写"已关闭"墓碑；路由广播条件只认 `body===null`，状态被清却不通知前端。现在 `wallpaper.state.set` 区分"显式关闭"与"非法输入"，后者回 400 且不触碰持久状态。
+- **V-02 记忆扫描吞读失败**：`memory.js` 的 `readJson(..., null)` 把 EBUSY/损坏当"没有这个人"，且结果被 `cache.set` 长期缓存。改为区分读失败、记日志、不缓存缺人快照。
+- **V-03 usage-daily 手写 tmp+rename**：`usage-stats.js` 两处改为 `atomicWriteText`，不再残留 `*.tmp`、不再无退避撞 EPERM。
+- **V-04 提示词裸 slice**：`prompt.js:1086` 的 `atText` 改用 `safeSlice`，避免劈开 emoji 代理对导致网关 400。
+- **测试**：新增 `tests/audit-round20-backend-hardening-20261204.test.mjs`（13 条）；全量 **2032/2032** 通过。
+
+### 0.4.9.7 追加三 · 沿调用链复查与市场自动适配链路（2026-12-05 下午，不升版本号）
+
+先按「只找新缺陷」的口径沿调用链重查一轮（与既有问题清单逐条去重），确认 3 条并修复；随后复查「插件市场下载 → 锻造台自动适配」整条链路，又确认并修复 2 条。不升版本号，全部并入 0.4.9.7。
+
+本节交付前做了一遍自查：每条结论对着源码重新核过；三处行为修复各做了「把修复临时改回去、确认回归用例真的会失败」的变异验证（改回后按 sha256 核对源码原样恢复）。自查发现同一天上午写下的两处结论不成立（安全闸那一条的覆盖面与误伤率、提醒那一条对「改前行为」的描述），已就地更正并标「更正」。
+
+- **插件能力闸可被「逗号表达式 + 拆分成员名」整组绕过（`src/plugin-loader.js` + `src/deobfuscate.js` + `src/harness/danger-rules.mjs` + `src/harness/forge/gate.js` + `src/harness/fix/checks.js`，P1，安全）**：`const g = (0, globalThis); const p = g['proc' + 'ess']; p['getBuiltin' + 'Module']('node:fs')` 与 `g['fe' + 'tch'](url)` 实测同时通过插件准入闸与共享的 `DANGER_PATTERNS` —— 别名规则锚在 `const x = globalThis;` 上，逗号表达式让锚点落空；成员名拆成两段字符串后，去字符串文本里只剩 `g[ + ](`。准入闸只在 `import()` 之前跑一次正则、没有运行时隔离，绕过即等于任意内置模块 + 直连网络（绕开 safe-fetch 的 SSRF 防线）。最终的修法分三层：① 新增 `src/deobfuscate.js` 的 `deobfuscateLiterals()`（等长、等行数；先剥注释，再把字面量里的 `\u` / `\x` 转义还原、相邻字符串字面量相加折成一个），三道闸都在「原文 + 归一化文本」上各跑一遍规则、取并集；② 共享真源新增**按结构判定**的扫描器 `findGlobalTake()`（不是正则）：对 `globalThis` / `global` / `process` 的每个裸出现，排除一小组明确无害的形态（`typeof`、声明名、直接 `.成员`、对象键、解构简写、箭头形参……）后一律算「取走」；globalThis / global 连三元、逻辑表达式、`return`、`export default` 里的取走也算 —— 别名不可见时 `g.fetch(url)` 在准入闸没有任何规则认得，「取走全局对象」这一步是防直连网络的唯一防线；process 的守卫式逻辑 / 三元上下文放行（同构库里到处是这种写法，而 process 别名能碰到、成员规则又认不出的尾部只剩 exit / kill 这类拒绝服务能力）；③ 修掉一处漂移：`builtinModuleBypass` 补上「别名的方括号访问」`p['getBuiltinModule']`（准入闸一直有、真源漏了）。**更正**：当天上午的第一版是两条按「出现形态」枚举的正则（`globalAlias` / `processAlias`），当时写的「12 种对抗写法全拦、0 误伤」不成立 —— 下午拿真实世界的正常代码（Node 自带 npm 及 118 个依赖、undici / ws 等，共 1804 个 JS 文件）和新构造的变体实测，那一版既漏（`process ?? null`、`true ? process : null`、跨文件 `export default process`、`cond ? globalThis : x` 整组过闸）又误伤（`const { env } = process;`、`const { depth, global, prefix } = options;`、`get global() {}`、`async global => {}`，共 62 个文件 —— 已装的第三方插件只要含这些写法，升级后就会被准入闸拒绝加载），所以整体替换成了上面的扫描器。最终口径的量化：回归里 25 种对抗写法三道闸全部拒绝、10 组正常写法在准入闸全部放行（forge / fix 两道闸不因这条判定被拦）；同一份真实世界语料命中从 62 降到 49 个（2.7%），逐个看过绝大多数是真的在把全局对象 / 进程对象当值传递（UMD 包装、npm 命令行），其余是把 `global` 当局部变量名、或正则字面量里的字样；自带 21 个模块 / 58 个 JS 文件用真实准入闸强制扫描 0 命中（归一化只改到 3 个文件、都是跨行拼起来的提示文案，危险字样计数改前改后一致）。顺带修掉 `stripStringLiterals` 不剥「模板插值里再嵌套的字符串」的既有局限（`${cond ? "global" : "local"}` 里的文本曾被当代码扫到，只会多拦）。已知取舍：`process ?? null` / `cond ? process : x` 这类守卫式取 process 在准入闸放行（forge / fix 另有别名链规则兜住）；把 `global` / `process` 当局部变量名或形参用的代码（npm CLI 写法、UMD 包装）会被判为取走。第三方档位下 `global-alias` 与 `dangerous-import` 同样降为「需确认」。
+- **多段提醒部分失败后每 2 分钟整条重发，直到重启（`src/orchestrator.js` + `src/sender.js`，P2）**：`#fireReminder` 只要有一片命中去重就抛 `reminderDeduped`。长提醒某片失败 → 20 秒后重试、补发成功时，上一轮已送达的分片必然命中去重 → 整条被误判成「被跳过」、永不 `markFired`；各片去重窗口错开到期，于是每 2 分钟把整条提醒重发一遍（实测 20 轮内 A×4、B×4、C×3）。判据收窄为「**全部**命中去重」；无失败且至少一片真实发出即按成功返回。发送队列顺带补一处：**全局 `send.dedupeWindowMs = 0`（关闭发送去重）时，提醒自己要求的 120 秒窗口原先也被一并关掉** —— 记账那一步只看全局值，于是发送「超时」（其实可能已经送达）的提醒 20 秒后就原样重发、多片提醒补发时已送达的分片也会再发一遍（变异验证：把这一行改回去，两条「全局去重关闭」用例即失败）；现在记账尊重调用方显式传入的窗口。失败回执带 `uncertain` 标记（「结果不确定」），提醒重试 / 等待的原因改走 `logger`（同一提醒 10 分钟最多一条）—— 打包版没有终端，原来的 `console.error` 不落盘，线上「提醒反复重发」在日志里毫无痕迹。**更正**：上午写的「发送超时这类结果不确定的失败原先不占去重窗口、20 秒后就原样再发」对默认配置不成立 ——「结果不确定的失败先占去重窗口」是 2026-11-23 就有的行为，提醒传入 120 秒窗口是 11-28 就有的；这次改的只是上面说的「全局去重关闭」这一种配置，加上日志。默认配置下「超时的提醒等约两分钟后再补发一次」改前改后一致。未处理的极端边界：同一时刻到点的两条同文多片提醒，若其中一条发送中途失败，另一条补上的分片会让它整条再等约 2 分钟后完整重发一次（改前是每 2 分钟一次、直到重启）。
+- **市场装完回到市场仍显示「安装」，再点会装成重复副本（`ui/app/16-market.js`，P2）**：卡片靠 `state.skills` 判「装没装」，而 2026-10-22 起安装落到了锻造台（`13-doctor.js` 的 `runForgeInstall` 只刷锻造台状态，不刷已装列表），市场页进页时又见 `state.skills` 非空就直接返回、一个请求都不发。回到市场，刚装好的那张卡仍是「安装」；再点一次 = 重新下载 + 再跑一轮模型适配 + 落成 `xxx_1` 副本（落地是「同名递增、绝不覆盖」）。现在进市场页每次都后台对齐一次 `/api/skills`（内存态，不重扫磁盘），**只有「已装集合」真的变了才重画**；已上屏时只重画列表区（保住滚动位置与搜索框）。已装集合用 `marketInstalledFingerprint()`（id + 装在哪一类）比较，开关 / 版本变化不触发重画。
+- **适配续段时带着「有 tool_calls 却缺 tool 结果」的历史（`src/routes/forge.js` + `src/reasoning-history.js`，P3）**：段墙（240s）如果正好落在两条工具调用之间，`if (ac.signal.aborted) break` 让这条及之后的调用没有结果；而「有进展就续段」会把同一份 `messages` 再发出去，严格的上游直接 400（每个 `tool_call_id` 都必须有一条 tool 消息回应），续段变成整单失败。新增 `padUnexecutedToolCalls()`，中止前给未执行的调用各补一条说明性结果。窗口只有几毫秒（工具是毫秒级写盘），但一旦发生必现。起草 / 升级两条循环在中止后不复用同一份历史，不需要。
+- **测试夹具日志写进源码树（`tests/_setup.mjs` + `package.json`，P3）**：`tests/security-fixes.test.mjs`、`tests/final-audit4-20261126.test.mjs` 在进程内 import `src/` 模块却没隔离数据目录，夹具日志落到 `resources/app/data/logs/`。`npm run check` 统一经 `--import ./tests/_setup.mjs` 为每个进程建一次性临时数据目录（已设 `QQ_AGENT_DATA_DIR` 时不动），这两个文件另加就地守卫；全量跑完源码树 `data/logs` 不再增长。
+- 复查中排除的怀疑（未改代码）：`lockForgeDraft` 在客户端提前断开时不会漏锁（锁挂在 `res.once('finish')` 上，纯 Node 实测：对端断开后 `res.end()` 仍依次触发 `finish` → `close`；即使不触发也有 10 分钟 TTL 兜底）；签票与落地各自重跑闸门、票据绑内容摘要，适配中途失败留下的旧闸门结论无法用来装「没看过的内容」；zip 导入上限 100 文件 < 闸门 `GATE_MAX_FILES` 200（适配 / 安装传入的是 `Math.max(200, 文件数 + 10)`），市场包不会撞「文件过多」；归一化文本先剥注释，`// 别调用 process.exit()` 这类说明不会被当成代码；安装落地后注册表会自动更新（`watchPlugins` 热重载实测 0.5–3 秒内跟进），市场页重新对齐 `/api/skills` 时拿到的已是新列表。
+- 顺带发现、未改（需要你定）：① zip 导入 / 市场下载实际生效的上限是 **100 个文件、解压后 32MB**（`parseZip` 的默认值；市场下载的 `validateZipStructure`、锻造台导入、旧模块导入都直接用它）。`forge-tools.js` 里写明的 `ZIP_MAX_ENTRIES = 600`、`ZIP_LIMITS`（单文件 16MB / 整包 128MB）排在它后面，从未生效 —— 用户实际看到的报错是「文件数量过多（超过 100）」，而不是那条「远超上限（600）」。（`module-import.js` 的 300 文件 / 64MB 只对「导入文件夹」生效；导入 zip 时内容同样按 100 / 32MB 判。）实际比写明的更严，是安全方向；改它等于放宽限额，没有擅自动。② 市场安装后的「自动适配」不管闸门有没有发现问题都会调一次模型（`/api/forge/adapt` 没有「闸门干净就跳过」的短路），每次安装至少一次完整的模型往返 —— 既有设计（闸门查不出「调用了本机没有的 api 成员」这类运行期问题），不算缺陷，但有成本。③ `process.kill(` 这类成员规则从未覆盖的进程调用，三道闸与改前一样放行；要拦应该加成员规则（一行正则，但会让「按 pid 杀子进程」的第三方插件需要登记可信）。
+- **测试**：新增 `tests/plugin-gate-20261205.test.mjs`（12 条：25 种对抗写法三道闸全拒、10 组正常写法不误伤、归一化让既有规则重新命中、注释里的危险字样不算代码、取走判定本身的口径与已知取舍、自带全部扩展拷成「第三方」过准入闸不因「取走」被拒）、`tests/deobfuscate-20261205.test.mjs`（10 条）、`tests/reminder-retry-20261205.test.mjs`（6 条，真实 Orchestrator + SendQueue + ReminderStore + 虚拟时钟；含两条「全局去重关闭」场景）、`tests/market-install-state-20261205.test.mjs`（10 条，把 16-market.js 里**真实的**列表渲染、已装判定、`ensureModuleState` 与 `switchTab` 包装放进 vm 跑，只打桩 api / DOM 容器；端到端断言「装完回到市场，那张卡从『安装』变成『已安装 / 管理』」。变异验证：在内存里恢复旧的早退后，该用例即变为「仍显示安装」）、`tests/forge-adapt-abort-20261205.test.mjs`（7 条，含「严格上游校验器」）；`silent-fail-2-regression` 的 S2-3 与 `bughunt-s-regression` 的 U3-1 两条静态契约同步到新代码形态。全量 **2101 用例 / 2100 通过 / 0 失败 / 1 跳过**（跳过的仍是本机没有 git 的补丁重命名端到端用例）。
+
 ## 0.4.9.6 · 跨域抽查：账号池轮转与搜索截断（2026-11-29）
 
 这轮不局限 UI，顺着"跑全量时偶发失败"和纯函数边界继续查：

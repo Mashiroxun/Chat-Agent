@@ -38,7 +38,15 @@ function load() {
     }
     return [];
   }
-  if (parsed && Array.isArray(parsed.reminders)) return parsed.reminders;
+  if (parsed && Array.isArray(parsed.reminders)) {
+    // 2026-12-06（P3）：数组形状合法不代表条目合法。`[null]` 会让 due() 的
+    // `r.fired` 抛 TypeError，调度循环每 20 秒失败一次，所有提醒静默停摆。
+    const valid = parsed.reminders.filter((r) => r && typeof r === 'object' && !Array.isArray(r));
+    if (valid.length !== parsed.reminders.length) {
+      console.error(`[reminders] 忽略 ${parsed.reminders.length - valid.length} 条非法提醒记录（非对象）`);
+    }
+    return valid;
+  }
   // 形状不对（例如被写成数组/字符串）同样按损坏处理。
   try {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-');

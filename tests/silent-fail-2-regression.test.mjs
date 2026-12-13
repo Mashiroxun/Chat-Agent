@@ -25,8 +25,13 @@ test('S2-3 提醒 deduped 时抛出（不 markFired）', () => {
   const s = read('src/orchestrator.js');
   const at = s.indexOf('提醒因与近期发送内容相同被去重跳过');
   assert.ok(at > 0, '须抛错');
-  const seg = s.slice(Math.max(0, at - 400), at);
-  assert.ok(seg.includes('throw new Error'), '须是 throw 而非仅 warn');
+  const seg = s.slice(at, at + 260);
+  assert.ok(seg.includes('reminderDeduped = true') && seg.includes('throw dedupedErr'), '整条都命中去重时须抛出（带 reminderDeduped），不得正常返回');
+  // 2026-12-05：判据必须是"**全部**命中去重"。旧判据 `some`（有一片命中就判跳过）会让
+  //   多片提醒在某片失败后重试永不收敛 —— 每 2 分钟整条重发直到重启（行为级用例见
+  //   tests/reminder-retry-20261205.test.mjs）。
+  assert.ok(s.includes('receipts.every((s) => s?.deduped === true)'), '去重判据须为 every（全部命中）');
+  assert.ok(!s.includes('result?.sent?.some((s) => s?.deduped)'), '不得再用 some（部分命中即判跳过）');
 });
 
 // ── S2-4：人设市场渲染异常不锁死 loading ──────────────────────────────
@@ -82,9 +87,13 @@ test('SILENT-4-1 不把采样当"从未发言"', () => {
 
 test('SILENT-4-4 触发批也过滤屏蔽名单', () => {
   const s = read('src/prompt.js');
+  assert.ok(s.includes('getGlobalBlocklist()'), '触发批须过滤全局屏蔽');
+  assert.match(s, /export function filterVisibleTriggerEntries/, '过滤口径要抽成唯一入口');
   const at = s.indexOf('export function buildTriggerBlock');
   const seg = s.slice(at, at + 2200);
-  assert.ok(seg.includes('getGlobalBlocklist()'), '触发批须过滤全局屏蔽');
+  assert.ok(seg.includes('filterVisibleTriggerEntries(triggerEntries'), 'buildTriggerBlock 必须走同一过滤');
+  const o = read('src/orchestrator.js');
+  assert.match(o, /filterVisibleTriggerEntries\(triggerEntries, \{ chatKey \}\)/, '档位判定前也必须过滤');
 });
 
 // ── SILENT-1：截断告知 ────────────────────────────────────────────────

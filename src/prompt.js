@@ -220,14 +220,31 @@ function reportBan() {
 function qqPlatformRules() {
   // 2026-11-11 精简：原 7 条 → 5 条。三条搜索规则（主动搜索 / 抓 URL / 多走几步）合成一条；
   // 删掉"事实性问题可以比闲聊稍微多写一点"—— 那属风格，归 personas.js 的 baseStyleRules 管。
-  const cfg = getConfig();
-  const vision = cfg.api?.vision !== false;
-  const search = cfg.webSearch?.enabled !== false;
+  //
+  // 2026-12-10（B-03）：这里只保留**永远不变**的平台硬约束。
+  // 识图/联网能力会随设置开关变化，已拆到 qqCapabilityRules()，固定在系统提示最末尾的
+  // `▸ 能力开关` 段。否则用户一开关联网/识图，核心头部整段哈希变化，前缀缓存全部失效。
   const lines = [
     '【QQ 平台约束（不遵守会直接出故障）】',
     '- **不要使用 Markdown 格式**：**、#、代码块在 QQ 上会显示成乱码。',
     '- 带「引用/回复」的消息（如 `[引用 某群友：原文]`）是 QQ 的引用语义 —— 它在回应被引用的那个人，不是在跟你说话。'
   ];
+  lines.push(
+    '- 消息里的 [语音] [视频] [文件] [卡片消息] 是占位符，看不到内容；[合并转发聊天记录]/[转发消息 …] 可以用 read_forward + 那条消息前的 #数字 展开全文。'
+    + '要展开的必须是「整条消息就是一条转发」的那个 #数字 —— [引用 #数字 名字：…] 里的号是被引用那条转发自己的，别拿引用者自己那条去试。'
+  );
+  return lines.join('\n');
+}
+
+/**
+ * 能力开关（识图 / 联网）—— 会随设置变化，必须放在系统提示最末尾，
+ * 且用 `▸ 能力开关` 单独成段，避免改动核心头部、击穿整段前缀缓存。
+ */
+function qqCapabilityRules() {
+  const cfg = getConfig();
+  const vision = cfg.api?.vision !== false;
+  const search = cfg.webSearch?.enabled !== false;
+  const lines = [];
   if (vision) {
     lines.push(
       '- 你能直接看懂图片和表情：取消息里的图用 get_message_images，取收藏表情用 sticker__get_sticker_image。'
@@ -244,10 +261,6 @@ function qqPlatformRules() {
   } else {
     lines.push('- 你没有联网能力：遇到不了解的新梗/实时话题，坦白说不知道，不要编造。');
   }
-  lines.push(
-    '- 消息里的 [语音] [视频] [文件] [卡片消息] 是占位符，看不到内容；[合并转发聊天记录]/[转发消息 …] 可以用 read_forward + 那条消息前的 #数字 展开全文。'
-    + '要展开的必须是「整条消息就是一条转发」的那个 #数字 —— [引用 #数字 名字：…] 里的号是被引用那条转发自己的，别拿引用者自己那条去试。'
-  );
   return lines.join('\n');
 }
 
@@ -417,6 +430,8 @@ export function buildSystemPrompt({ persona, skillContext, extraSections = [], d
       parts.push('', '【管理员附加规则】', String(cfg.customRules).trim());
     }
     parts.push(...renderSkillSections(stableSections));
+    // 能力开关固定在系统提示最末；开关变化只动这一段，不动核心头部。
+    parts.push('', '▸ 能力开关（随设置变化）', qqCapabilityRules());
     return parts.join('\n');
   }
 
@@ -474,6 +489,8 @@ export function buildSystemPrompt({ persona, skillContext, extraSections = [], d
   }
 
   parts.push(...renderSkillSections(stableSections));
+  // 能力开关固定在系统提示最末；开关变化只动这一段，不动核心头部。
+  parts.push('', '▸ 能力开关（随设置变化）', qqCapabilityRules());
   return parts.join('\n');
 }
 
@@ -1007,10 +1024,16 @@ export function buildPastState(store, chatKey, opts = {}) {
   //   （含窗口内被过滤的未读/撤回/拍一拍）。get_recent_messages 用它跳过"已经
   //   进入判断范围"的消息；不能用 rawCount —— 锚点裁掉的更旧那截模型根本没看过，
   //   算进去会让翻页直接跳过一段历史（2026-11-25 修 P2）。
-  const oldestShownId = Number(messages[0]?.id) || 0;
-  const offsetCount = oldestShownId > 0
-    ? rawFetched.filter((m) => Number(m?.id) >= oldestShownId).length
-    : 0;
+  // 2026-12-13（M6）：不能用"id >= 最旧展示 id"数原始条数 —— 合并导入会让
+  // 数组按 ts 重排后 id 不再单调（实测顺序 4,1,2,3），最旧那条 id=4 会把
+  // offsetCount 算成 1，下一页把其余 3 条又翻出来。改为按 rawFetched 里的
+  // 实际位置计数：messages 是从 rawFetched 过滤出来的，对象引用保持不变。
+  let oldestIdx = messages.length ? rawFetched.indexOf(messages[0]) : -1;
+  if (oldestIdx < 0 && messages.length && messages[0]?.mid != null) {
+    const mid = String(messages[0].mid);
+    oldestIdx = rawFetched.findIndex((m) => String(m?.mid) === mid);
+  }
+  const offsetCount = oldestIdx >= 0 ? rawFetched.length - oldestIdx : 0;
   return { text: lines.join('\n'), count: lines.length, messages, anchored: !degraded, rawCount: rawFetched.length, offsetCount, rawMessages: rawFetched };
 }
 
@@ -1047,7 +1070,29 @@ function triggerLabels(entry, ctx) {
 }
 
 /** 私聊/群聊时私聊始终高触发。 */
+/**
+ * 本次唤醒真正该给模型看的触发批：去掉已撤回、全局屏蔽、本群屏蔽的发送者。
+ * 抽成唯一入口，prompt 渲染与 orchestrator 的 atMe / 档位判定共用，避免"正文过滤了
+ * 但宿主判定还看得见"的两套口径。
+ */
+export function filterVisibleTriggerEntries(entries, { chatKey = '' } = {}) {
+  const gb = new Set(getGlobalBlocklist().map(String));
+  const [bk, bi] = String(chatKey || '').split(':');
+  const lb = new Set(bk === 'group' && bi ? (asIdArray(getConfig().blocklist?.[bi]).map(String)) : []);
+  return (Array.isArray(entries) ? entries : []).filter((m) => {
+    if (!m) return false;
+    if (m.recalled === true) return false;      // 撤回内容绝不进提示词
+    if (m.self) return true;                     // 机器人自己的发言不受屏蔽名单影响
+    const sid = String(m.senderId || '');
+    return !(gb.has(sid) || lb.has(sid));
+  });
+}
+
 export function buildTriggerBlock(triggerEntries, ctx) {
+  // 2026-12-04（P2）：撤回 / 屏蔽过滤必须发生在**任何**读取之前 —— 旧实现先拿
+  // 未过滤批次算 atEntry，再只过滤正文，导致撤回内容仍出现在"宿主判定"那行，
+  // 被屏蔽用户的 @ 也仍会把档位拉到 1。
+  const visible = filterVisibleTriggerEntries(triggerEntries, { chatKey: ctx?.chatKey });
   const lines = [];
   // 把宿主的判定直接告诉模型（2026-10-21）：isAtMe 用 QQ 号权威匹配，比模型从
   // "@名片(QQ:号)" 里自己推断可靠得多。这一行放在【本次唤醒】段首（每轮必变，
@@ -1059,9 +1104,11 @@ export function buildTriggerBlock(triggerEntries, ctx) {
     // 2026-11-29（SILENT-4 BUG-2）：atMe 按整批判，但下面触发批正文被 16k 从最新
     //   往前截 —— @ 我那条若是较老的，会被挤出段外，只剩一句"这一条 @ 了你"却
     //   看不到内容，模型只能瞎猜。这里把 @ 那条的正文一并带上（短摘）。
-    const atEntry = (Array.isArray(triggerEntries) ? triggerEntries : [])
+    const atEntry = visible
       .find((m) => m?.atSelf === true || (m?.atSelf == null && String(m?.text || '').includes(`@${nick || id}`)));
-    const atText = atEntry ? String(atEntry.text || '').replace(/\s*\r?\n\s*/g, ' / ').slice(0, 200) : '';
+    // 2026-12-04（V-04）：与下方 :1109 同口径 —— 裸 slice 在切点落在代理对中间时
+    //   会留下孤立高位代理，严格校验 UTF-8 的网关会直接 400（而 400 不可重试）。
+    const atText = atEntry ? safeSlice(String(atEntry.text || '').replace(/\s*\r?\n\s*/g, ' / '), 200) : '';
     lines.push(`▸ 宿主判定：这一条 @ 了你本人${who ? `（${who}）` : ''}。`
       + (atText ? `那条说的是：「${atText}」。` : '')
       + '至少给一个反应（一个字/一个表情也算），不用展开。');
@@ -1071,19 +1118,7 @@ export function buildTriggerBlock(triggerEntries, ctx) {
   //   结果照样撞 context_length_exceeded（400 不可重试，整轮硬失败）。
   //   这里给整段 16k 字符硬上限，从**最新**往前收；更早的用 get_recent_messages 补。
   const MAX_TRIGGER_CHARS = 16000;
-  // 2026-11-29（SILENT-4 BUG-4）：屏蔽名单此前只过滤【过去状态】，【本次唤醒】整批
-  //   不过滤 —— 屏蔽生效前就已存档的未读消息，仍会被当成"刚说的话"送进模型。
-  //   这里按同一口径再过滤一次（机器人自己的发言不过滤）。
-  {
-    const gb = new Set(getGlobalBlocklist().map(String));
-    const [bk, bi] = String(ctx?.chatKey || '').split(':');
-    const lb = new Set(bk === 'group' && bi ? (asIdArray(getConfig().blocklist?.[bi]).map(String)) : []);
-    if (gb.size || lb.size) {
-      triggerEntries = (Array.isArray(triggerEntries) ? triggerEntries : [])
-        .filter((m) => !m || m.self || !(gb.has(String(m.senderId)) || lb.has(String(m.senderId))));
-    }
-  }
-  const entries = Array.isArray(triggerEntries) ? triggerEntries : [];
+  const entries = visible;
   const body = [];
   let used = lines.join('\n').length;
   let omitted = 0;
@@ -1121,7 +1156,13 @@ export function capPromptToBudget(text, budget, stats = null) {
   if (!(text.length > budget)) return text;
   const marker = '\n\n【过去状态】';
   const idx = text.indexOf(marker);
-  if (idx < 0) return text;
+  if (idx < 0) {
+    // 2026-12-05（NEW-P3-005）：真的超预算、但文本里没有可裁的【过去状态】段时，
+    //   旧实现直接 return text 且**不打任何日志** —— 上游 400（context_length_exceeded，
+    //   不可重试）会让整轮硬失败，而日志里查不到"超预算"这几个字，只能从网关报错倒推。
+    logger.warn('prompt', `提示词超预算但无【过去状态】段可裁（${text.length} > ${budget} 字符），原样返回；上游可能报 context_length_exceeded`);
+    return text;
+  }
   const head = text.slice(0, idx);
   const rest = text.slice(idx);
   const sectionEnd = rest.indexOf('\n\n【', 1);

@@ -34,6 +34,45 @@ const [{ createApp }, { loadComposition }] = await Promise.all([
 
 let components = {};
 let compositionReport = null;
+let appRef = null;
+let stopping = false;
+// app.stop() 万一卡在某个 await 上，worker 会变成没有父进程、没有窗口、
+// 却还占着 data-N 锁和端口的孤儿。15 秒是强制保险丝（主进程正常会在
+// stopWorkersGracefully 超时后直接 taskkill，轮不到这里）。
+const STOP_HARD_TIMEOUT_MS = 15_000;
+
+/**
+ * 统一优雅退出入口：/api/app/quit、父 PID watchdog、SIGINT/SIGTERM 共用。
+ * 旧实现里 watchdog 直接调 app.stop()，不经过 stopping 闸门；SIGTERM 同时
+ * 到达时会并行跑两遍清理。现在所有路径都从这里进，stopping 先置位保证幂等。
+ */
+function shutdown(reason) {
+  if (stopping) return;
+  stopping = true;
+  console.log(`[退出] ${reason}，开始优雅停止`);
+  const hardTimer = setTimeout(() => {
+    console.error(`[退出] app.stop() ${STOP_HARD_TIMEOUT_MS}ms 未完成，强制结束进程`);
+    process.exit(0);
+  }, STOP_HARD_TIMEOUT_MS);
+  hardTimer.unref?.();
+  const stopApp = async () => {
+    if (appRef && typeof appRef.stop === 'function') {
+      await appRef?.stop?.();
+      return;
+    }
+    // 极早期兜底（正常路径 appRef 在 createApp 后立即赋值）：保留直接
+    // app.stop() 的调用形状，退出语义与历史版本一致。
+    await app.stop();
+  };
+  Promise.resolve()
+    .then(stopApp)
+    .catch((error) => console.error('[退出] 关闭失败：', error))
+    .finally(() => {
+      clearTimeout(hardTimer);
+      process.exit(0);
+    });
+}
+
 try {
   const composition = await loadComposition({ appRoot: APP_ROOT });
   components = composition.components;
@@ -49,28 +88,41 @@ try {
   process.exit(1);
 }
 
+// 多账号 worker 的优雅退出入口：主进程退出时先 POST /api/app/quit，
+// 由这里走 app.stop()（会话索引 / 存档 flush / 连接关闭）后再退出进程，
+// 避免 Windows 上 taskkill /f 把最后一次落盘切掉。
+components = {
+  ...components,
+  'app.quit': () => shutdown('收到 /api/app/quit')
+};
+
 const app = createApp({ components, composition: compositionReport });
+appRef = app;
 app.start().catch((error) => {
   console.error('[启动失败]', error);
   process.exit(1);
 });
+
+// 2026-12-10 多账号：主程序把 worker 拉起来时会带 QQ_AGENT_PARENT_PID。
+// 父进程崩溃/被任务管理器结束时不会走 before-quit，worker 不能变成没有窗口、
+// 没人管理的孤儿。这里每 5 秒探一次父 PID，父进程没了就优雅退出。
+const parentPid = Number(process.env.QQ_AGENT_PARENT_PID) || 0;
+if (parentPid > 0) {
+  const parentWatch = setInterval(() => {
+    try {
+      process.kill(parentPid, 0);
+    } catch {
+      clearInterval(parentWatch);
+      shutdown('父进程已不存在');
+    }
+  }, 5000);
+  parentWatch.unref?.();
+}
 
 // r12 修：instance-lock.js 的 registerLockCleanup() 已为 SIGINT 和 SIGTERM 都挂了
 // "什么都不做、只留 30s 保险丝"的监听器 —— 它会覆盖 Node 对 SIGTERM 的默认终止行为。
 // 原来这里只处理 SIGINT，于是 headless 模式收到 SIGTERM（systemd stop / docker stop /
 // kill 默认信号）时 app.stop() 根本不会被调用：会话索引与存档不落盘、协议端子进程变孤儿、
 // 30s 后保险丝以 exit(1) 误报崩溃。补上与 SIGINT 对称的 SIGTERM，stopping 保证幂等。
-let stopping = false;
-const shutdown = async (signal) => {
-  if (stopping) return;
-  stopping = true;
-  console.log(`退出中…（${signal}）`);
-  try {
-    await app.stop();
-  } catch (error) {
-    console.error('[退出] 关闭失败：', error);
-  }
-  process.exit(0);
-};
 process.on('SIGINT', () => { shutdown('SIGINT'); });
 process.on('SIGTERM', () => { shutdown('SIGTERM'); });

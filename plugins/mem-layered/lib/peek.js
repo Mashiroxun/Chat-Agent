@@ -154,9 +154,19 @@ export class Peek {
         .slice(0, 5)
         .map(([w]) => w);
 
-      const people = [...new Set(usable.slice(-30).map((m) => m.senderName || m.senderId))]
+      const people = [...new Set(usable.slice(-30)
+        .map((m) => m.senderName || m.senderId)
+        .map((name) => String(name || '')
+          .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 24))
+        .filter(Boolean))]
         .filter(Boolean).slice(0, 4);
-      const tail = String(usable[usable.length - 1].text || '').replace(/\s+/g, ' ').slice(0, 36);
+      const tail = String(usable[usable.length - 1].text || '')
+        .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .slice(0, 36);
 
       rows.push({
         label,

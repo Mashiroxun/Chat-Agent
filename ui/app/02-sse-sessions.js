@@ -8,6 +8,37 @@
 let sseConn = null;
 let sseRetryTimer = null;
 let sseRetryDelay = 1000;
+
+// chat-update 合批（2026-12-06）：服务端每条消息都会发一次 chat-update。
+// 旧实现每条事件立刻 loadChats() —— 活跃群里等于每秒多次全量 /api/chats，
+// 且多个响应乱序返回时旧快照会回退未读数/最后一条预览。这里把 400ms 内的
+// 多个事件合并成一次列表刷新；真正的“旧响应不落库”由 loadChats 的请求代际保证。
+// 队列里保留事件所属 chatKey，执行时再和“当前打开的群”比对，避免切群后多拉 5000 条。
+const CHAT_UPDATE_REFRESH_MS = 400;
+let chatUpdateRefreshTimer = null;
+const chatUpdateRefreshKeys = new Set();
+let chatUpdateRefreshWantsCurrent = false;
+function scheduleChatUpdateRefresh(chatKey, { refreshMessages = false } = {}) {
+  // 空 payload 按“可能就是当前群”处理（与旧行为一致）；'*' 是后端“全部会话”通配。
+  chatUpdateRefreshKeys.add(chatKey || '*');
+  chatUpdateRefreshWantsCurrent = chatUpdateRefreshWantsCurrent || !!refreshMessages;
+  if (chatUpdateRefreshTimer) return;
+  chatUpdateRefreshTimer = setTimeout(() => {
+    chatUpdateRefreshTimer = null;
+    const keys = new Set(chatUpdateRefreshKeys);
+    chatUpdateRefreshKeys.clear();
+    const wantsCurrent = chatUpdateRefreshWantsCurrent;
+    chatUpdateRefreshWantsCurrent = false;
+    if (state.tab !== 'chats') return;
+    const cur = state.currentChatKey;
+    const hitCurrent = !!cur && keys.has(cur);
+    // 执行时刻重新判定当前群：等待 400ms 期间用户可能已经切走。
+    // `wantsCurrent` 只在队列意外为空时兜底，不会命中一个没收到事件的群。
+    const refreshMessages = keys.has('*') || hitCurrent || (!keys.size && wantsCurrent);
+    loadChats({ quiet: true, refreshMessages: !!refreshMessages });
+  }, CHAT_UPDATE_REFRESH_MS);
+}
+
 function connectSSE() {
   // 预览模式：没有真实事件源，会话由 00-preview.js 的模拟器推进；
   // EventSource 连不上会无限重连刷屏，直接短路。
@@ -116,7 +147,10 @@ function connectSSE() {
       ck = typeof p === 'string' ? p : String(p?.chatKey || '');
     } catch { ck = ''; }   // 旧格式/空 payload → 保守按"可能就是当前群"处理
     if (state.tab === 'chats') {
-      loadChats({ quiet: true, refreshMessages: !ck || ck === state.currentChatKey });
+      // 400ms 合批；只在执行时按当前群决定是否刷消息详情。'*' 表示全部会话。
+      scheduleChatUpdateRefresh(ck, {
+        refreshMessages: !ck || ck === state.currentChatKey || ck === '*'
+      });
     }
     // 2026-10-16：会话设置页在场时也重渲染一次 —— 群内 @机器人 + /安静 的
     // 指令禁言会 emit chat-update，不刷新的话「指令禁言」卡片停在"未禁言"，
@@ -166,23 +200,37 @@ function connectSSE() {
     // 只有停在记忆页时才操作 DOM / 刷新列表
     if (state.tab !== 'memory') return;
 
+    // 2026-12-13 修：SSE 事件带的是**它自己的 chatKey**，不一定等于当前正在看的
+    // 会话。旧实现无条件拿 #mem-consolidate-btn / #mem-consolidate-status 操作：
+    // A 群开始整理会把 B 群的按钮锁死并挂上 spinner；A 群结束又会把 B 群仍在
+    // 整理中的按钮解锁，用户能再点一次（后端 409）。详情控件只服务当前会话，
+    // 列表徽标仍按 chatKey 由 renderMemoryList / loadMemoryView 更新。
+    const currentMemKey = String(state.currentMemoryChatKey || '');
+    const forCurrentMem = !chatKey || String(chatKey) === currentMemKey;
+
     if (phase === 'consolidate-start') {
-      const btn = $('#mem-consolidate-btn');
-      const status = $('#mem-consolidate-status');
-      if (btn) btn.disabled = true;
+      const btn = forCurrentMem ? $('#mem-consolidate-btn') : null;
+      const status = forCurrentMem ? $('#mem-consolidate-status') : null;
+      // 2026-12-12（P2-8）：点击侧已改走 qaBtnBusy（原文案 + spinner，不再换字）。
+      // 这里同步用它，幂等 —— 若期间详情被重渲染过，拿到的是一颗没有 is-loading
+      // 的新按钮，qaBtnBusy(true) 会补上 spinner。
+      qaBtnBusy(btn, true);
       if (status) status.textContent = '整理中…';
       renderMemoryList();
     } else if (phase === 'consolidate-done') {
-      const btn = $('#mem-consolidate-btn');
-      const status = $('#mem-consolidate-status');
-      if (btn) btn.disabled = false;
+      const btn = forCurrentMem ? $('#mem-consolidate-btn') : null;
+      const status = forCurrentMem ? $('#mem-consolidate-status') : null;
+      // qaBtnBusy(false) 负责把点击时注入的 spinner / is-loading / aria-busy 撤掉。
+      // btn.disabled = false 仍要单独保留：中途详情若被重渲染过，拿到的是一颗
+      // 只有 disabled 属性、没有 is-loading 的新按钮，qaBtnBusy(false) 对它是无操作。
+      if (btn) { qaBtnBusy(btn, false); btn.disabled = false; }
       const failCount = Array.isArray(data.failed) ? data.failed.length : 0;
       if (status) status.textContent = (failCount ? '⚠️ ' : '') + (data.note || '整理完成');
       loadMemoryView();
     } else if (phase === 'consolidate-error') {
-      const btn = $('#mem-consolidate-btn');
-      const status = $('#mem-consolidate-status');
-      if (btn) btn.disabled = false;
+      const btn = forCurrentMem ? $('#mem-consolidate-btn') : null;
+      const status = forCurrentMem ? $('#mem-consolidate-status') : null;
+      if (btn) { qaBtnBusy(btn, false); btn.disabled = false; }
       if (status) status.textContent = `整理失败：${data.error || '未知错误'}`;
       renderMemoryList();
     } else {
@@ -308,8 +356,12 @@ function connectSSE() {
     }
     const scanBtn = $('#mc-vision-scan');
     if (scanBtn) {
+      // 2026-12-12（P2-8）：与点击侧（08-modals.js）统一走 qaBtnBusy，不再换文案 ——
+      // 原来每次 start 事件都把「检测图片输入」换成「检测中…」，按钮缩两个字、横跳。
+      // disabled 单独保留：SSE 的 start/done 可能在没有对应点击的情况下到达（别处
+      // 发起的扫描），那时按钮身上没有 is-loading，qaBtnBusy(false) 是无操作。
+      qaBtnBusy(scanBtn, d.phase === 'start');
       scanBtn.disabled = d.phase === 'start';
-      scanBtn.textContent = d.phase === 'start' ? '检测中…' : '检测图片输入';
     }
     if (d.phase === 'done' || d.phase === 'error') {
       try {
@@ -406,7 +458,12 @@ function startStatusPoller() {
   if (statusPollTimer) { clearTimeout(statusPollTimer); statusPollTimer = null; }
   const tick = async () => {
     if (gen !== statusPollGen) return;          // 已被新链取代，不再续期
-    try { await refreshStatus(); } catch { /* 单次失败不中断轮询 */ }
+    // 多账号预加载的隐藏窗口也全速跑（backgroundThrottling=false），9 个子窗口
+    // 每 15s 各刷一次状态栏 = 切号瞬间一堆并发请求 + 重绘。隐藏时跳过，
+    // SSE 事件驱动仍照常；切回可见时由下面的 visibilitychange 立即补一次。
+    if (!document.hidden) {
+      try { await refreshStatus(); } catch { /* 单次失败不中断轮询 */ }
+    }
     if (gen !== statusPollGen) return;          // await 期间可能又重启过
     statusPollTimer = setTimeout(tick, refreshIntervalMs());
   };
@@ -548,13 +605,15 @@ let listPollerVisBound = false;
 function startListPoller() {
   if (listPoller) clearInterval(listPoller);
   listPoller = setInterval(() => {
-    // 页面不可见（最小化/被遮挡）时跳过用量页轮询：大数据下 stats 重算
-    // 即便有缓存也要几百毫秒，后台一直跑是纯浪费。会话/存档等轻页签不受影响。
-    const skipUsage = document.hidden;
+    // 多账号：隐藏的子账号窗口 backgroundThrottling=false，定时器不会节流。
+    // 9 个预加载窗口同时按 15s 拉会话/连接页 = 切号时的主要后台负载与卡顿来源。
+    // 页面不可见时整体跳过，切回可见由下方 visibilitychange 补一次；
+    // 实时性由 SSE 事件保证，不依赖轮询。
+    if (document.hidden) return;
     if (state.tab === 'sessions') loadSessions({ quiet: true });
     if (state.tab === 'chats') loadChats({ quiet: true });
     if (state.tab === 'connection') loadConnectionPage({ quiet: true });
-    if (state.tab === 'usage' && !skipUsage) loadUsageView();   // 无 force：只更新数值，不重建 DOM
+    if (state.tab === 'usage') loadUsageView();   // 无 force：只更新数值，不重建 DOM
     if (state.tab === 'settings') scheduleStatusRefresh();
   }, refreshIntervalMs());
   // 从后台切回：立刻刷一次用量（刚才跳过的补上），数字不会"停在过去"。
@@ -565,7 +624,14 @@ function startListPoller() {
   if (!listPollerVisBound) {
     listPollerVisBound = true;
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden && state.tab === 'usage') loadUsageView();
+      if (document.hidden) return;
+      // 隐藏期间所有页签轮询都跳过了：切回可见按当前页签补一次，
+      // 否则从子账号窗口切回来会停在旧数据（SSE 只推事件、不保证列表最新）。
+      if (state.tab === 'usage') loadUsageView();
+      else if (state.tab === 'sessions') loadSessions({ quiet: true });
+      else if (state.tab === 'chats') loadChats({ quiet: true });
+      else if (state.tab === 'connection') loadConnectionPage({ quiet: true });
+      else if (state.tab === 'settings') scheduleStatusRefresh();
     });
   }
 }
@@ -593,7 +659,7 @@ function replyFreqOf(chatKey) {
   const label = REPLY_FREQ_LABEL[level] || REPLY_FREQ_LABEL.medium;
   return {
     level, label, perChatOwn,
-    tip: `回复频率：${label}（${REPLY_FREQ_DESC[level] || ''}）· ${perChatOwn ? '本群单独设置' : '跟随全局设置'}`
+    tip: `回复频率：${label}（${REPLY_FREQ_DESC[level] || ''}）· ${perChatOwn ? '本群单独设置' : '跟随账号默认'}`
   };
 }
 /** 回复频率胶囊的 HTML（列表卡片与详情头共用，保证两处长得一样） */
@@ -625,7 +691,11 @@ function renderSessionList() {
   //    跳过它会导致"从空变有数据"时委托没挂上、整列点不动。
   const isEmpty = !shown.length;
   const html = isEmpty
-    ? '<div class="empty-hint">还没有会话记录。<br>有人 @ 机器人或发私聊后，这里会实时出现处理过程。</div>'
+    ? '<div class="empty-hint">还没有会话记录。<br>有人 @ 机器人或发私聊后，这里会实时出现处理过程。'
+      + '<div class="empty-actions">'
+      + '<button type="button" class="btn btn-small" data-empty-nav="connection">去连接 QQ</button>'
+      + '<button type="button" class="btn btn-small" data-empty-nav="settings-allow">配置白名单</button>'
+      + '</div></div>'
     : shown.map((s) => {
     const chatName = formatChatTitle(s.chatKey, chatNameOf(s.chatKey));
     const waitHtml = s.status === 'waiting' && s.waitUntil
@@ -740,6 +810,22 @@ function bindSessionListDelegation(box) {
   const handlers = getSessionListHandlers();
   box.addEventListener('click', (e) => {
     const t = e.target;
+    // 空态里的两个动作入口：直接切到连接页 / 白名单分区。
+    const emptyNav = t.closest && t.closest('[data-empty-nav]');
+    if (emptyNav) {
+      e.stopPropagation();
+      try {
+        if (emptyNav.dataset.emptyNav === 'connection') { switchTab('connection'); return; }
+        if (emptyNav.dataset.emptyNav === 'settings-allow') {
+          switchTab('settings');
+          if (typeof flushSettingsSaves === 'function') flushSettingsSaves();
+          state.settingsSection = 'allow';
+          if (typeof renderSettingsSidebar === 'function') renderSettingsSidebar();
+          if (typeof renderSettings === 'function') renderSettings();
+        }
+      } catch { /* 跳转失败不弹错 */ }
+      return;
+    }
     // 顺序要紧：按钮优先于行（按钮本身也在 .session-item 里）。
     // 用 closest 上溯，保证点在 <button> 内的文字/图标节点也能命中。
     const retry = t.closest && t.closest('.session-retry-btn');
@@ -919,6 +1005,12 @@ async function selectSession(id) {
 
 // 上次渲染会话详情的指纹：内容没变就不重渲染（轮询期间避免闪烁与滚动重置）
 let lastDetailFp = null;
+// 2026-12-08：全屏会话卡在「卡体还没拿到详情」时清一次指纹。SSE / 轮询可能
+// 已经用同一份内容渲染过、把指纹锁住，15 号再渲染就整块跳过 —— 新建的卡体
+// 永远空着（用户报「默认展开什么都没有，那一条却变宽」）。只清指纹，不重排。
+if (typeof window !== 'undefined') {
+  window.__ccResetDetailFp = function () { lastDetailFp = null; };
+}
 // 组C（P2）：折叠面板展开态按稳定 key 恢复，需要记住上一次渲染的"会话 + 模式"。
 // 会话切换或 JSON 模式切换时快照作废（面板集合完全不同），避免把旧展开态套到新面板。
 let lastDetailRenderKey = null;

@@ -23,7 +23,8 @@
     "rotatePeriodMin": 60,
     "collectEnabled": true,
     "maxCollectPerHour": 10,
-    "pruneRemovedOnSync": false
+    "pruneRemovedOnSync": false,
+    "protocolMediaRoots": ""
   },
   "configSchema": {
     "viewer": {
@@ -85,6 +86,11 @@
       "type": "boolean",
       "label": "同步时删除 QQ 侧已取消收藏的表情",
       "description": "开启后，当协议端明确返回“收藏已到底”（拿到的条数少于请求条数）时，本地库里 QQ 侧已不存在的表情会被删除（备注/标签/使用次数一并删除）。默认关闭：部分协议端的 count 只是上限，误判会永久丢数据。"
+    },
+    "protocolMediaRoots": {
+      "type": "string",
+      "label": "额外协议媒体缓存目录（可选）",
+      "description": "仅当协议端返回本地文件路径时需要。默认只允许便携 QQ 的 runtime/qq-portable-data；系统 QQ 的 Tencent Files 等目录请填绝对路径，多个目录用逗号或换行分隔。远程中继不要配置此目录。"
     }
   }
 }

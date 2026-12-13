@@ -18,6 +18,9 @@
 
 import { LOGIN_KIND, extractInitialCredentials } from './protocol-webui.js';
 import { withinWindow } from './elapsed.js';
+// 多开时 WebUI 端口按 profile 偏移（见 profile.js webuiPort）：原先这里写死 5099，
+// 会让 #2 误以为「控制台已就绪」（其实那是 #1 的），随后登录打到 #1 的协议端。
+import { webuiPort } from './profile.js';
 
 /** 向导阶段。UI 只认这些字符串，加新阶段要同步 03-connection.js。 */
 export const STAGE = {
@@ -90,7 +93,7 @@ export function createProtocolOnboard({
 
   async function controlPortOpen() {
     if (typeof isPortOpen !== 'function') return null;
-    try { return await isPortOpen('127.0.0.1', 5099, 800); } catch { return null; }
+    try { return await isPortOpen('127.0.0.1', webuiPort(), 800); } catch { return null; }
   }
 
   /** 登录：优先用刚输入的密码 → 配置里存的 → 启动日志里的初始凭据。 */
@@ -98,7 +101,12 @@ export function createProtocolOnboard({
   //   显式提交了新密码的场景（connect 传非空 password）。status() 的空密码轮询仍受
   //   退避保护，不增加尝试次数消耗。
   async function ensureToken(inputPassword = '', force = false) {
-    if (token && withinWindow(tokenAt, 10 * 60_000)) return { ok: true, token };
+    // 2026-12-06（P2）：显式提交了新密码时，不能被 10 分钟 token 缓存挡在前面。
+    //   用户改密/退出后输入新密码，旧 token 往往已失效；旧实现直接拿缓存 token
+    //   去请求 process 列表，得到 401 就返回 NEED_PASSWORD，新密码根本没验证、
+    //   也没保存。仅当没有显式密码时才复用缓存。
+    const hasExplicitPassword = force && String(inputPassword ?? '').trim().length > 0;
+    if (!hasExplicitPassword && token && withinWindow(tokenAt, 10 * 60_000)) return { ok: true, token };
 
     // 退避窗口内不再真的发登录请求（见 loginBlockedUntil 的注释）。
     // 但用户刚显式输对了新密码时必须立即验证，不能被上一次错误的退避挡 30 秒。
@@ -145,8 +153,9 @@ export function createProtocolOnboard({
         lastError = '';
         loginBlockedAt = 0; loginBlockedMs = 0; loginBlockedUntil = 0;
         passwordSource = c.from;
-        // 用日志里的初始密码登进去了 → 说明用户还没改过，顺手存下来免得下次再找
-        if (c.from === 'log' && !savedPassword()) savePassword(c.pw);
+        // 用日志里的初始密码登进去了 → 说明配置里那份（可能来自旧机器/手误）
+        // 不是当前密码。只要来源是 log 且与已存值不同，就以本次验证成功的密码为准。
+        if (c.from === 'log' && savedPassword() !== c.pw) savePassword(c.pw);
         if (c.from === 'input') savePassword(c.pw);
         if (r.mustChangePassword) return { ok: false, kind: STAGE.MUST_CHANGE };
         return { ok: true, token };
@@ -235,7 +244,10 @@ export function createProtocolOnboard({
       message,
       processes: [],
       target: null,
-      lastError: message
+      lastError: message,
+      // 控制台端口：多开时前端拼「复制控制台地址」要用它，写死 5099 会复制出
+      // 主实例的地址。见 profile.js webuiPort。
+      webuiPort: webuiPort()
     };
   }
 
@@ -254,7 +266,9 @@ export function createProtocolOnboard({
       message: '',
       processes: [],
       target: null,
-      lastError
+      lastError,
+      // 同 snapshot：控制台端口随 profile 偏移，前端别写死 5099
+      webuiPort: webuiPort()
     };
 
     if (!dir) return { ...base, stage: STAGE.NO_DIR };

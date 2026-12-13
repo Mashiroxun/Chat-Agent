@@ -61,7 +61,11 @@ export const UPDATE_ARTIFACTS = {
   // 为什么不能靠 pending 判重：cancel() 会删掉 pending，于是 apply() 认为"没有待应用更新"，
   // 拉起第二个助手；两个助手共用同一个 .update-staging —— patch 会把已打补丁的文件当原件
   // 备份（原版永久丢失），full 会把后一个的 ok:false 覆盖前一个的 ok:true（成功记成失败）。
-  helper: '.update-helper.lock'
+  helper: '.update-helper.lock',
+  // 安装根级更新流水线锁（2026-12-06）：helper 锁只能挡住“第二个助手”，
+  // 挡不住两个 profile 实例同时下载/解压同一个 .update-staging。
+  // 该锁从 apply() 准备阶段一直持有到流水线结束（或 cancel 清理完成）。
+  apply: '.update-apply.lock'
 };
 
 // 更新源 API：可被 config.update.releaseApi 覆盖（私有仓库/自建源）。
@@ -135,6 +139,11 @@ export function helperLockPath(rootDir) {
   return path.join(rootDir, UPDATE_ARTIFACTS.helper);
 }
 
+/** 安装根级更新流水线锁路径。 */
+export function applyLockPath(rootDir) {
+  return path.join(rootDir, UPDATE_ARTIFACTS.apply);
+}
+
 /**
  * 锁心跳的"陈腐"阈值：超过这么久没刷新 = 助手不在了（或彻底卡死）。
  *
@@ -143,6 +152,17 @@ export function helperLockPath(rootDir) {
  * 这条判定存在的全部意义就是给"PID 被复用"一个确定的止血时间。
  */
 export const HELPER_LOCK_STALE_MS = 10 * 60 * 1000;
+
+/**
+ * 锁心跳“来自未来”的容差（2026-12-06）。
+ *
+ * 系统时钟被 NTP 大步校准 / 用户手改后，刚写下的 at 会大于 Date.now()。
+ * 对**活进程互斥锁**不能套用 elapsed.js 的“未来=过期”fail-open 口径：
+ * 那会把仍在每 5 秒写心跳的助手判死，随后清锁并拉起第二个助手。
+ * 超出本容差的未来心跳按“仍存活/不可判定”处理（fail-closed），等时钟追上或
+ * 进程创建时刻/pid 证明它已死，再允许接管。
+ */
+export const LOCK_FUTURE_TOLERANCE_MS = 60 * 1000;
 
 /**
  * pid 是否存活。
@@ -168,12 +188,12 @@ export function isPidAlive(pid) {
 /**
  * 读锁文件，统一成 { pid, at, image, creationMs, token }；不存在 / 坏 JSON / 无合法 pid → null（当作"无锁"）。
  * `creationMs` / `token` 是 MULTI-2/3 加固字段：旧锁没有时按 0/'' 处理，判定退回旧行为。
- * @param {string} rootDir
+ * @param {string} file
  * @returns {{pid:number, at:number, image:string, creationMs:number, token:string}|null}
  */
-export function readHelperLock(rootDir) {
+function readLockFile(file) {
   try {
-    const obj = JSON.parse(fs.readFileSync(helperLockPath(rootDir), 'utf8'));
+    const obj = JSON.parse(fs.readFileSync(file, 'utf8'));
     const pid = Number(obj?.pid);
     if (!pid || !Number.isFinite(pid) || pid <= 0) return null;
     return {
@@ -186,13 +206,26 @@ export function readHelperLock(rootDir) {
   } catch { return null; }
 }
 
+export function readHelperLock(rootDir) {
+  return readLockFile(helperLockPath(rootDir));
+}
+
+export function readApplyLock(rootDir) {
+  return readLockFile(applyLockPath(rootDir));
+}
+
 /**
- * 读锁里记录的助手 pid；文件不存在 / 坏 JSON / 没有合法 pid 一律返回 null（当作"无锁"）。
+ * 读锁里记录的 pid；文件不存在 / 坏 JSON / 没有合法 pid 一律返回 null（当作"无锁"）。
  * @param {string} rootDir
  * @returns {number|null}
  */
 export function readHelperPid(rootDir) {
   const lock = readHelperLock(rootDir);
+  return lock ? lock.pid : null;
+}
+
+export function readApplyPid(rootDir) {
+  const lock = readApplyLock(rootDir);
   return lock ? lock.pid : null;
 }
 
@@ -242,9 +275,7 @@ export function writeHelperLock(rootDir, pid, overrides = {}) {
  *
  * @returns {{ok:true}|{ok:false, reason:'occupied'|'error', error?:Error}}
  */
-export function claimHelperLock(rootDir, pid, overrides = {}) {
-  const file = helperLockPath(rootDir);
-  const payload = JSON.stringify(helperLockPayload(pid, overrides), null, 2);
+function claimLockFile(file, payload) {
   let tmp = '';
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -272,6 +303,25 @@ export function claimHelperLock(rootDir, pid, overrides = {}) {
   }
 }
 
+export function claimHelperLock(rootDir, pid, overrides = {}) {
+  return claimLockFile(
+    helperLockPath(rootDir),
+    JSON.stringify(helperLockPayload(pid, overrides), null, 2)
+  );
+}
+
+/**
+ * 安装根级更新流水线锁（O_EXCL，抢占式）。
+ * 语义与 helper 锁相同，但锁主是**主应用进程**，保护下载/解压/校验整个窗口。
+ * @returns {{ok:true}|{ok:false, reason:'occupied'|'error', error?:Error}}
+ */
+export function claimApplyLock(rootDir, pid, token) {
+  return claimLockFile(
+    applyLockPath(rootDir),
+    JSON.stringify(helperLockPayload(pid, { token: String(token || '') }), null, 2)
+  );
+}
+
 /**
  * 刷新锁心跳（只动 `at`）。助手进程每 5 秒调一次。
  * **只刷自己的锁**：pid 不符（锁被别的助手接管 / 已被删）就停手，绝不踩别人的锁。
@@ -279,19 +329,27 @@ export function claimHelperLock(rootDir, pid, overrides = {}) {
  * @param {number} pid
  * @returns {boolean}
  */
-export function refreshHelperLock(rootDir, pid) {
-  const lock = readHelperLock(rootDir);
+function refreshLockFile(file, pid) {
+  const lock = readLockFile(file);
   if (!lock) return false;
   if (Number(lock.pid) !== Number(pid)) return false;
   // MULTI-2/3：心跳刷新必须保留 creationMs/token —— 否则刷新一次就把身份凭据
   // 抹掉，PID 复用校验和 token 复核都失效。token 一旦写定就不再变。
-  return atomicWriteJson(helperLockPath(rootDir), {
+  return atomicWriteJson(file, {
     pid: lock.pid,
     image: lock.image,
     at: Date.now(),
     creationMs: lock.creationMs,
     token: lock.token
   }, 2);
+}
+
+export function refreshHelperLock(rootDir, pid) {
+  return refreshLockFile(helperLockPath(rootDir), pid);
+}
+
+export function refreshApplyLock(rootDir, pid) {
+  return refreshLockFile(applyLockPath(rootDir), pid);
 }
 
 // 镜像名探测的可替换点（与 instance-lock.js 的 __setIdentityProbeForTest 同一约定）：
@@ -338,21 +396,36 @@ export function __setHelperCreationProbeForTest(fn) {
  * @param {string} rootDir
  * @returns {boolean}
  */
-export function isHelperLive(rootDir) {
-  const lock = readHelperLock(rootDir);
-  if (!lock) return false;                                    // 没有锁 = 没有助手
+function isLockLiveFile(file) {
+  const lock = readLockFile(file);
+  if (!lock) return false;                                    // 没有锁 = 没有持有者
   if (!isPidAlive(lock.pid)) return false;                    // 进程没了
-  if (!lock.at || expiredSince(lock.at, HELPER_LOCK_STALE_MS)) return false;   // 心跳停了
+  const at = Number(lock.at) || 0;
+  if (!at) return false;
+  const now = Date.now();
+  if (at <= now) {
+    // 正常时钟：心跳超过陈旧阈值 = 助手不在了 → 允许接管。
+    if (expiredSince(at, HELPER_LOCK_STALE_MS, now)) return false;
+  } else {
+    // 心跳来自未来：2026-12-06 起不再套用 elapsed.js 的“未来=过期”fail-open ——
+    // 时钟回拨后仍存活助手刚写的 at 会大于 now，按过期会清掉活锁并拉起第二个助手毁备份。
+    // 容差内（小步回拨 / 写入超前）按“仍存活”处理；超出 LOCK_FUTURE_TOLERANCE_MS 则
+    // 时间戳不可判定：记日志 + fail-closed（保留锁），仍交给下方 pid+镜像+creationMs
+    // 证据链定夺 —— 证据证明 PID 被复用/已死才允许接管，绝不因一个离谱的未来值无条件判活。
+    if (at > now + LOCK_FUTURE_TOLERANCE_MS) {
+      console.warn(`[self-update] 锁心跳时间戳超前 ${Math.round(at - now)}ms（超出容差 ${LOCK_FUTURE_TOLERANCE_MS}ms），`
+        + '按不可判定处理：暂保留锁，改由 pid/镜像/creationMs 证据链判定是否可接管');
+    }
+  }
   if (lock.image) {
     let actual = null;
     try { actual = imageProbe(lock.pid); } catch { actual = null; }
-    // 查得到且对不上 = PID 被无关程序复用（不是我们的助手）。查不到就跳过这一条。
+    // 查得到且对不上 = PID 被无关程序复用（不是我们的持有者）。查不到就跳过这一条。
     if (actual && String(actual).toLowerCase() !== lock.image) return false;
   }
   // MULTI-2：第 4 条证据 —— 进程创建时刻。镜像名相同还不够（PID 可被同镜像的
   // 新进程复用，心跳又是旧的、仍在 10min 内）。锁里记了创建时刻、且当前能查到
-  // 该 pid 的真实创建时刻时，两者对不上即判定 PID 被复用 → 助手已死 → 允许接管。
-  // 任一时刻查不到就跳过这条（沿用既有 fail-open 折中，最坏 10 分钟后心跳自愈）。
+  // 该 pid 的真实创建时刻时，两者对不上即判定 PID 被复用 → 允许接管。
   if (lock.creationMs > 0) {
     let actual = null;
     try { actual = creationProbe(lock.pid); } catch { actual = null; }
@@ -361,23 +434,31 @@ export function isHelperLive(rootDir) {
   return true;
 }
 
+export function isHelperLive(rootDir) {
+  return isLockLiveFile(helperLockPath(rootDir));
+}
+
+/** 安装根级更新流水线锁是否仍属于活着的进程。 */
+export function isApplyLockLive(rootDir) {
+  return isLockLiveFile(applyLockPath(rootDir));
+}
+
 /**
  * 删锁（best effort，永不抛）。
  * @param {string} rootDir
  * @param {number} [onlyPid] 只在锁属于这个 pid 时才删（助手用它，避免误删别人刚写的锁）
  * @returns {boolean}
  */
-export function clearHelperLock(rootDir, onlyPid = null, onlyToken = null) {
-  const file = helperLockPath(rootDir);
+function clearLockFile(file, onlyPid = null, onlyToken = null) {
   try {
     if (onlyPid !== null && onlyPid !== undefined) {
-      const current = readHelperPid(rootDir);
-      if (current !== null && Number(current) !== Number(onlyPid)) return false;
+      const current = readLockFile(file);
+      if (current && Number(current.pid) !== Number(onlyPid)) return false;
     }
-    // MULTI-3：token 复核。旧助手迟到的 clear 不能删掉已被新助手抢占的锁 ——
+    // MULTI-3：token 复核。旧持有者迟到的 clear 不能删掉已被新持有者抢占的锁 ——
     // PID 可能已被复用，光比 pid 不够。传了 onlyToken 而锁里 token 对不上就不动。
     if (onlyToken !== null && onlyToken !== undefined && onlyToken !== '') {
-      const lock = readHelperLock(rootDir);
+      const lock = readLockFile(file);
       if (lock && lock.token && lock.token !== String(onlyToken)) return false;
     }
     fs.rmSync(file, { force: true });
@@ -385,11 +466,37 @@ export function clearHelperLock(rootDir, onlyPid = null, onlyToken = null) {
   } catch { return false; }
 }
 
+export function clearHelperLock(rootDir, onlyPid = null, onlyToken = null) {
+  return clearLockFile(helperLockPath(rootDir), onlyPid, onlyToken);
+}
+
+export function clearApplyLock(rootDir, onlyPid = null, onlyToken = null) {
+  return clearLockFile(applyLockPath(rootDir), onlyPid, onlyToken);
+}
+
 
 /** 从 release API 地址解析 owner/repo（构造兜底下载链接用）。 */
 export function parseRepoFromApi(apiUrl) {
   const m = /github\.com\/repos\/([^/]+)\/([^/]+)\//i.exec(String(apiUrl || ''));
   return m ? { owner: m[1], repo: m[2] } : null;
+}
+
+/**
+ * 给更新源 URL 加时间戳参数，绕过 jsDelivr `@main` 约 12 小时的缓存。
+ *
+ * 只在"手动检查过 / 正判断是不是发布中的 draft"这类必须读最新的场景用。
+ * 解析失败（非 http URL、本地路径）原样返回，不因为加参数把请求弄坏。
+ */
+export function withFreshParam(raw, now = Date.now()) {
+  const s = String(raw || '').trim();
+  if (!s) return s;
+  try {
+    const u = new URL(s);
+    u.searchParams.set('t', String(now));
+    return u.toString();
+  } catch {
+    return s;
+  }
 }
 
 /**
@@ -655,6 +762,8 @@ function resolveTarBinary() {
   return 'tar';
 }
 
+const EXTRACT_TIMEOUT_MS = 5 * 60 * 1000;
+
 /** 用系统 tar 解 zip（Windows 10 1803+ 自带 bsdtar，支持 zip；跨平台兜底一致）。 */
 function extractZip(zipPath, destDir) {
   return new Promise((resolve, reject) => {
@@ -662,7 +771,7 @@ function extractZip(zipPath, destDir) {
     // "正在解压…"，cancel() 也无从中断。execFile 的 timeout 会杀掉子进程并
     // 以 ETIMEDOUT 回调；同时把 child 挂在 promise 上供取消路径使用。
     const child = execFile(resolveTarBinary(), ['-xf', zipPath, '-C', destDir],
-      { windowsHide: true, timeout: 5 * 60 * 1000 }, (error, _stdout, stderr) => {
+      { windowsHide: true, timeout: EXTRACT_TIMEOUT_MS }, (error, _stdout, stderr) => {
         if (error) {
           const msg = String(stderr || error.message || '');
           reject(new Error(error.code === 'ETIMEDOUT'
@@ -674,16 +783,37 @@ function extractZip(zipPath, destDir) {
         }
         resolve();
       });
-    // 取消链路可拿到它主动 kill（cancel 时调用）
+    // 取消链路可拿到它主动 kill（cancel 时调用）。done 在 close 时 resolve，
+    // 比 exit 更晚，确保 stdio 也收尾；cancel 的 done 必须等它再清 staging。
+    const done = new Promise((doneResolve) => { child.once('close', () => doneResolve(true)); });
     currentExtractChild = child;
-    child.once('exit', () => { if (currentExtractChild === child) currentExtractChild = null; });
+    currentExtractDone = done;
+    child.once('exit', () => {
+      if (currentExtractChild === child) {
+        currentExtractChild = null;
+        currentExtractDone = null;
+      }
+    });
   });
 }
 let currentExtractChild = null;
+let currentExtractDone = null;
 
-/** 取消正在进行的解压（更新任务 cancel 时调用）。 */
+/**
+ * 取消正在进行的解压（更新任务 cancel 时调用）。
+ * @returns {Promise<boolean>|null} 解压进程 close 后 resolve；当前没有解压时返回 null。
+ */
 export function cancelExtract() {
-  try { currentExtractChild?.kill(); } catch { /* ignore */ }
+  const child = currentExtractChild;
+  if (!child) return null;
+  const done = currentExtractDone;
+  try { child.kill(); } catch { /* ignore */ }
+  return done || Promise.resolve(true);
+}
+
+/** 当前是否有 tar 在飞（cancel 清理前的最后一道确认）。 */
+export function isExtractInFlight() {
+  return Boolean(currentExtractChild);
 }
 
 function rmRf(dir) {
@@ -736,6 +866,47 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
   // 否则旧流水线仍可能与紧随其后的新 apply 争用同一个 staging。
   let activePipeline = null;
 
+  // 安装根级更新流水线锁（2026-12-06）：多 profile 共用同一个安装根时，
+  // helper 锁只能保护最后一步；下载/解压/校验必须在更早的阶段就串行化。
+  let applyLockToken = '';
+  let applyLockHeartbeat = null;
+
+  function releaseApplyLock() {
+    if (applyLockHeartbeat) {
+      clearInterval(applyLockHeartbeat);
+      applyLockHeartbeat = null;
+    }
+    if (!applyLockToken) return true;
+    const token = applyLockToken;
+    applyLockToken = '';
+    return clearApplyLock(rootDir, process.pid, token);
+  }
+
+  function acquireApplyLock() {
+    const token = `${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const existing = readApplyLock(rootDir);
+    if (existing) {
+      // 自己进程遗留的锁（上一次流水线异常退出）允许接管；别人的活锁拒绝。
+      const samePid = Number(existing.pid) === Number(process.pid) && !applyLockToken;
+      if (!samePid && isApplyLockLive(rootDir)) {
+        return { ok: false, reason: 'occupied', pid: existing.pid };
+      }
+      clearApplyLock(rootDir, existing.pid, existing.token);
+    }
+    const claim = claimApplyLock(rootDir, process.pid, token);
+    if (!claim.ok) {
+      return claim.reason === 'occupied'
+        ? { ok: false, reason: 'occupied', pid: readApplyPid(rootDir) }
+        : { ok: false, reason: 'error', error: claim.error };
+    }
+    applyLockToken = token;
+    applyLockHeartbeat = setInterval(() => {
+      try { refreshApplyLock(rootDir, process.pid); } catch { /* 心跳失败不影响主流程 */ }
+    }, 5000);
+    applyLockHeartbeat.unref?.();
+    return { ok: true };
+  }
+
   /** 拉最新 release：先走 GitHub API；失败则按命名约定构造下载 URL 兜底（api.github.com 不可达时仍能更新）。 */
   async function resolveRelease(currentVersion) {
     const cfg = getConfig().update ?? {};
@@ -757,7 +928,7 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
     if (!repo) throw new Error('release API 不可用且无法从其地址解析出仓库（检查 config.update.releaseApi）');
     // 更新源版本号：直接复用 checkUrl 的 version.json（system.js 同款默认）。
     const checkUrl = String(cfg.checkUrl || 'https://fastly.jsdelivr.net/gh/Mashiroxun/Chat-Agent@main/version.json').trim();
-    const vr = await fetchWithTimeout(checkUrl, 10000);
+    const vr = await fetchWithTimeout(withFreshParam(checkUrl), 10000);
     if (!vr.ok) throw new Error(`更新源不可达（HTTP ${vr.status}）`);
     const info = await vr.json();
     const latest = String(info.version || '');
@@ -838,7 +1009,7 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
     const checkUrl = String(cfg.checkUrl || 'https://fastly.jsdelivr.net/gh/Mashiroxun/Chat-Agent@main/version.json').trim();
     if (!checkUrl) return '';
     try {
-      const r = await fetchWithTimeout(checkUrl, 8000);
+      const r = await fetchWithTimeout(withFreshParam(checkUrl), 8000);
       if (!r.ok) return '';
       const info = await r.json();
       return String(info.version || '').trim();
@@ -1103,6 +1274,18 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
       } catch (error) {
         return { ok: false, error: String(error?.message ?? error) };
       }
+      // 安装根级锁：多 profile 实例共享 rootDir 时，必须在碰 .update-download /
+      // .update-staging 之前串行化；helper 锁只在最后一步才创建，挡不住下载/解压。
+      const applyLock = acquireApplyLock();
+      if (!applyLock.ok) {
+        if (applyLock.reason === 'occupied') {
+          return {
+            ok: false,
+            error: `另一个实例正在执行更新（pid=${applyLock.pid || '未知'}），本次已拒绝；请等它完成或退出该实例`
+          };
+        }
+        return { ok: false, error: `无法创建更新锁（磁盘可能已满或无写权限）：${String(applyLock.error?.message ?? applyLock.error ?? '未知错误')}` };
+      }
       // 递增代次：本条流水线拿到唯一 gen。此前 cancel 递增过的值不会与它相同，
       // 于是旧流水线里任何残留的 await 恢复后都会被自检挡掉。
       const gen = ++generation;
@@ -1247,6 +1430,7 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
             staging,
             rootDir,
             appDir,
+            baseVersion: current,
             targetVersion: picked.latest,
             exe: process.execPath,
             electron: Boolean(process.versions.electron),
@@ -1273,6 +1457,11 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
             return;
           }
           fail(error);
+        } finally {
+          // 正常结束 / 非取消失败：流水线不会再碰 .update-*，放锁。
+          // 取消时由 cancel() 的 done 在 staging 清理完成后放锁，避免另一个实例
+          // 在 cancel 清理期间抢先进入。
+          if (!cancelRequested) releaseApplyLock();
         }
       })();
 
@@ -1304,6 +1493,20 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
             + '若退出后仍失败，重新打开应用即可在设置页点「检查更新」重试'
         };
       }
+      // 抢/复用自己的安装根级更新锁：如果另一个实例正在下载/解压，绝不能
+      // 替它清 staging；如果本服务没有活动流水线（例如上一轮刚结束），这里用
+      // 一把短锁把清理也串行化。
+      if (!applyLockToken) {
+        const lock = acquireApplyLock();
+        if (!lock.ok) {
+          return {
+            ok: false,
+            error: lock.reason === 'occupied'
+              ? `另一个实例正在执行更新（pid=${lock.pid || '未知'}），无法取消；请等它完成或退出该实例`
+              : `无法创建更新锁，无法安全清理：${String(lock.error?.message ?? lock.error ?? '未知错误')}`
+          };
+        }
+      }
       // 换代次：旧流水线在下一个 await 自检后自行退出，不会再写 pending / 拉助手。
       const gen = ++generation;
       cancelRequested = true;
@@ -1312,31 +1515,54 @@ export function createSelfUpdateService({ appDir, log = () => {}, getConfig = ()
         activeAbort = null;
       }
       const pipeline = activePipeline;
+      // 取消解压子进程：旧的 cancel 只 abort 下载，tar 仍可在后台写 5 分钟；
+      // 这里返回的 Promise 在 tar close 后 resolve，done 必须等它再清 staging。
+      let extractDone = cancelExtract();
       // 必须等旧流水线真正退出后再清理 + 置 idle：它可能还在往 staging 写解压文件，
       // 提前清理会被写回；提前置 idle 则会让紧随其后的新 apply 与它争用同一 staging。
-      // 兜底超时：极端情况下某个 await 卡住也不能让取消永久无响应 —— 此时 generation
-      // 守卫仍保证旧流水线不会写 pending / 拉助手，正确性不依赖这段等待。
+      // 解压阶段不能用 15 秒兜底（tar 超时是 5 分钟）：等解压 Promise 真正结束；
+      // 只有非解压阶段才沿用 15 秒兜底。
       const done = (async () => {
+        const waitPromise = (promise, ms) => new Promise((resolve) => {
+          let timer = null;
+          const finish = () => { if (timer) clearTimeout(timer); resolve(); };
+          Promise.resolve(promise).then(finish, finish);
+          timer = setTimeout(finish, ms);
+          if (typeof timer.unref === 'function') timer.unref();
+        });
         if (pipeline) {
-          await new Promise((resolve) => {
-            let timer = null;
-            const finish = () => { if (timer) clearTimeout(timer); resolve(); };
-            pipeline.then(finish, finish);   // 流水线内部已 catch，这里两个分支都收
-            timer = setTimeout(finish, 15000);
-            if (typeof timer.unref === 'function') timer.unref();
-          });
+          await waitPromise(pipeline, extractDone ? EXTRACT_TIMEOUT_MS + 30000 : 15000);
+        }
+        // 若取消发生在“校验完成、即将调用 extractZip”的窗口：第一次 cancelExtract
+        // 返回 null，但流水线随后才起 tar。再检查一次，有在飞就 kill 并等 close。
+        if (isExtractInFlight()) {
+          extractDone = cancelExtract() || extractDone;
+          if (extractDone) await waitPromise(extractDone, EXTRACT_TIMEOUT_MS + 30000);
+        }
+        if (isExtractInFlight()) {
+          // 子进程连 kill/超时都没退：绝不能删 staging（旧 tar 可能还在写），
+          // 保持 job 非 idle、保留更新锁，等用户再次取消或进程退出。
+          job.message = '正在停止解压，暂不清理 staging（请稍后重试取消）';
+          log('warn', '[self-update] 取消等待解压进程退出超时，暂不清理 staging');
+          return;
         }
         if (activePipeline === pipeline) activePipeline = null;
-        if (gen !== generation) return;   // 期间又发了新 apply：不踩它的新状态
+        if (gen !== generation) {
+          // 期间又发了新 apply/cancel：不踩它的新状态，但必须放掉本代次持有的锁
+          // （clearApplyLock 会复核 token，若锁已被新持有者接管则不会误删）。
+          releaseApplyLock();
+          return;
+        }
         rmRf(abs(A.staging));
         rmRf(abs(A.download));
         clearPendingMarker();
         clearHelperLock(rootDir);   // 陈旧锁（助手已死）一并清掉，别挡住下一次更新
+        releaseApplyLock();
         job = {
           state: 'idle', mode: null, stage: 'idle', message: '已取消更新',
           received: 0, total: 0, latest: job.latest, error: '', startedAt: null, finishedAt: Date.now()
         };
-        log('info', '[self-update] 已取消更新（已等旧流水线退出并清理 staging / 下载缓存 / 待应用标记 / 陈旧助手锁）');
+        log('info', '[self-update] 已取消更新（已等旧流水线/解压退出并清理 staging / 下载缓存 / 待应用标记 / 陈旧助手锁）');
       })();
       const result = { ok: true };
       // 非枚举属性：路由 JSON 序列化只看到 { ok:true }；测试用 r.__done 等收尾完成。

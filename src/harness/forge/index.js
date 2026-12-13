@@ -34,7 +34,8 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import {
   FORGE_TOOLS, stagingRoot, draftDir, newDraftId, sanitizeDraftId,
-  draftStats, clearDraft, DEFAULT_LIMITS, extractZipToDraft, ALLOWED_EXT
+  draftStats, clearDraft, DEFAULT_LIMITS, extractZipToDraft, ALLOWED_EXT,
+  MAX_DRAFT_DIR_DEPTH
 } from './forge-tools.js';
 import { runGates, GATE_MAX_FILES, draftDigest } from './gate.js';
 // zip 解析复用核心那套（项目里"往磁盘写可执行 JS 的入口"的集中实现）。
@@ -47,7 +48,8 @@ import { DATA_DIR } from '../../config.js';
 // 内置基线重算：升级 / 回滚落地后，把该模块的指纹刷新回 builtin-modules.json。
 // 不刷新的话，下一轮热重扫会把它当"占了内置目录名的第三方"拦下 —— 细节见
 // plugin-loader.js 的 refreshBuiltinEntry 注释（2026-10-08 修的闭环缺口）。
-import { refreshBuiltinEntry } from '../../plugin-loader.js';
+import { refreshBuiltinEntry, isBuiltinModuleDir } from '../../plugin-loader.js';
+import { getConfig } from '../../config.js';
 
 const DEFAULTS = {
   maxFiles: 20,
@@ -180,7 +182,9 @@ function installedBase(kind, dir) {
   if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
     return { ok: false, error: `扩展目录解析到了 ${kind === 'plugin' ? 'plugins' : 'skills'}/ 之外：${dir}` };
   }
-  return { ok: true, base: real, name };
+  // 用 realpath 的实际目录名（Windows 大小写不敏感时，调用方传 SHARED 也能
+  // 与 upgradeOf/备份目录/加载器注册目录保持一致）。
+  return { ok: true, base: real, name: path.basename(real) };
 }
 
 // ── 草稿元数据（_meta/<draftId>.json）──────────────────────────────────────
@@ -217,8 +221,15 @@ function writeMetaRaw(ctx, id, obj) {
 //  插件侧再要一个 human=true 的显式声明做兜底）。
 const APPROVAL_TTL_MS = 10 * 60 * 1000;
 
-/** 校验票据。返回 { ok:true } 才允许落地；任何一条不满足都拒绝，并说清为什么。 */
-function verifyApproval(ctx, id, gate, approvalToken) {
+/**
+ * 校验票据。返回 { ok:true } 才允许落地；任何一条不满足都拒绝，并说清为什么。
+ *
+ * 2026-12-06（审计 P2-4）：票据除了内容摘要，还必须绑定**动作与目标**：
+ *   · install  ：只能用于新装，target={kind,id}
+ *   · upgrade  ：只能用于覆盖同一 {kind,dir,id}，旧票据（无 action）一律拒绝升级
+ * 这样一张"批准安装新扩展"的票不能被改调 upgrade-install 去覆盖内置/已装扩展。
+ */
+function verifyApproval(ctx, id, gate, approvalToken, { action = 'install', target = null } = {}) {
   const meta = readMetaRaw(ctx, id);
   const ap = meta.approval || null;
   if (!ap?.token) {
@@ -242,6 +253,36 @@ function verifyApproval(ctx, id, gate, approvalToken) {
       error: '草稿在你确认之后又被改过（内容摘要对不上），票据已失效 —— 请重新核对闸门结论后再确认'
     };
   }
+  const expectedAction = action === 'upgrade' ? 'upgrade' : 'install';
+  // 兼容：旧票据没有 action，只能用于 install；升级必须重新签票。
+  if (expectedAction === 'upgrade' && ap.action !== 'upgrade') {
+    return {
+      ok: false, needApproval: true,
+      error: '这张确认票据是旧格式（未绑定升级动作），不能用于覆盖已装扩展 —— 请重新确认升级'
+    };
+  }
+  if (ap.action !== undefined && String(ap.action) !== expectedAction) {
+    return {
+      ok: false, needApproval: true,
+      error: `确认票据的动作不匹配（票=${ap.action || '旧格式'}，本次=${expectedAction}），请重新确认`
+    };
+  }
+  if (expectedAction === 'upgrade') {
+    if (!ap.target || !target) {
+      return { ok: false, needApproval: true, error: '确认票据未绑定升级目标，拒绝覆盖已装扩展，请重新确认' };
+    }
+    if (!sameApprovalTarget(ap.target, target, true)) {
+      return {
+        ok: false, needApproval: true,
+        error: '确认票据的目标与本次升级目标不一致（可能换了扩展/目录），请重新确认'
+      };
+    }
+  } else if (ap.target && target && !sameApprovalTarget(ap.target, target, false)) {
+    return {
+      ok: false, needApproval: true,
+      error: '确认票据的安装目标与当前草稿不一致，请重新确认'
+    };
+  }
   const age = Date.now() - Number(ap.at || 0);
   if (!(age >= 0) || age > APPROVAL_TTL_MS) {
     return {
@@ -252,6 +293,15 @@ function verifyApproval(ctx, id, gate, approvalToken) {
   return { ok: true };
 }
 
+/** 票据目标比较：upgrade 必须 kind/dir/id 全等；install 只比 kind/id（目录由安装器决定）。 */
+function sameApprovalTarget(a, b, strictDir) {
+  const s = (v) => String(v || '');
+  if (s(a.kind) !== s(b.kind)) return false;
+  if (s(a.id) !== s(b.id)) return false;
+  if (strictDir && s(a.dir) !== s(b.dir)) return false;
+  return true;
+}
+
 /** 标记票据已用 / 回滚标记（落地失败时要把票还回去，否则用户得再点一次确认）。 */
 function markApprovalConsumed(ctx, id, consumed) {
   const meta = readMetaRaw(ctx, id);
@@ -259,6 +309,22 @@ function markApprovalConsumed(ctx, id, consumed) {
   meta.approval.consumed = consumed === true;
   meta.approval.consumedAt = consumed === true ? new Date().toISOString() : '';
   writeMetaRaw(ctx, id, meta);
+}
+
+/** 升级目标是否是加载器会豁免能力扫描的目录（内置 / trustedPlugins）。 */
+function loaderExemptFor(meta) {
+  const up = meta?.upgradeOf;
+  if (!up || (up.kind !== 'skill' && up.kind !== 'plugin')) return false;
+  // 导入包不能靠伪造 upgradeOf 拿到宽松档；升级副本才是正常来源。
+  if (meta?.origin === 'import') return false;
+  if (!upgradeTargetExists(up)) return false;
+  const name = installedDirName(String(up.dir || ''));
+  if (!name) return false;
+  if (isBuiltinModuleDir(name)) return true;
+  try {
+    const trusted = getConfig()?.trustedPlugins;
+    return Array.isArray(trusted) && trusted.map(String).includes(name);
+  } catch { return false; }
 }
 
 /** 闸门选项（统一入口 —— 避免有的调用点忘了带 env，导致第 4 道检查静默跳过）。 */
@@ -279,7 +345,10 @@ function gateOpts(id = '') {
   return {
     allowNetwork: cfg().allowNetwork === true,
     env: envSnapshot(),
-    profile: thirdParty ? 'third-party' : 'generated'
+    profile: thirdParty ? 'third-party' : 'generated',
+    // 供 gateDanger 判断：加载器是否会豁免这个目标的能力扫描。
+    // false = 普通第三方/新装 draft，加载器会硬拒绝危险能力 → gate 也要 block。
+    loaderExempt: loaderExemptFor(meta)
   };
 }
 
@@ -405,7 +474,7 @@ export const providers = {
       fs.mkdirSync(snapDir, { recursive: true });
       const files = {};
       const walk = (dir, depth) => {
-        if (depth > 8) return;
+        if (depth > MAX_DRAFT_DIR_DEPTH) return;
         for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
           const fp = path.join(dir, e.name);
           if (e.isDirectory()) { walk(fp, depth + 1); continue; }
@@ -436,7 +505,7 @@ export const providers = {
     const src = draftDir(toolCtx(), id);
     const after = {};
     const walk = (dir, depth) => {
-      if (depth > 8) return;
+      if (depth > MAX_DRAFT_DIR_DEPTH) return;
       let ents; try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const e of ents) {
         const fp = path.join(dir, e.name);
@@ -571,9 +640,17 @@ export const providers = {
     const id = newDraftId();
     const tctx = toolCtx();
     const skipped = [];
-    copyDirFiltered(srcBase, draftDir(tctx, id), skipped);
-    // meta 带上升级目标 —— compare/回滚/前端展示都用它定位。
-    // 写失败不致命：upgrade-install 的准入是"id 一致"，不依赖 meta。
+    try {
+      copyDirFiltered(srcBase, draftDir(tctx, id), skipped);
+    } catch (e) {
+      // copyDirFiltered 会先建目标目录再递归；失败时清掉本次新建的 id，
+      // 避免留下没有 meta、内容又残缺的"幽灵升级草稿"。
+      try { clearDraft(tctx, id); } catch { /* ignore */ }
+      return { ok: false, error: `复制升级草稿失败（未创建可用草稿）：${e.message}` };
+    }
+    // meta 带上升级目标 —— compare/回滚/upgrade-install 的强制准入都用它定位。
+    // 2026-12-06（审计 P2-4）：upgrade-install 现在要求 meta.upgradeOf 存在且与
+    // 传入目标一致；写 meta 失败必须让本次升级直接失败，否则草稿永远装不上。
     try {
       const mdir = path.join(stagingRoot(tctx), '_meta');
       fs.mkdirSync(mdir, { recursive: true });
@@ -581,7 +658,11 @@ export const providers = {
         requirement: '', at: new Date().toISOString(),
         upgradeOf: { kind, dir: safeDir, id: String(tm.manifest.id), version: String(tm.manifest.version || '') }
       }, null, 2), 'utf8');
-    } catch { /* ignore */ }
+    } catch (e) {
+      try { clearDraft(tctx, id); } catch { /* ignore */ }
+      try { fs.rmSync(path.join(stagingRoot(tctx), '_meta', `${id}.json`), { force: true }); } catch { /* ignore */ }
+      return { ok: false, error: `写入升级草稿元数据失败（未创建可用草稿）：${e.message}` };
+    }
     log(`升级草稿已创建：${safeDir} → ${id}（跳过 ${skipped.length} 个白名单外文件）`);
     return {
       ok: true, draftId: id, kind, dir: safeDir,
@@ -656,6 +737,22 @@ export const providers = {
           + `覆盖安装只允许同 id 升级；要装成新扩展请走普通安装（会自动避开重名）。`
       };
     }
+    // 2026-12-06（审计 P2-4）：升级入口必须证明"草稿就是针对这个目标创建的"，
+    // 不能拿一张 install 票/普通草稿改调 upgrade-install 覆盖别的同 id 扩展。
+    const metaNow = readMetaRaw(tctx, id);
+    const up = metaNow.upgradeOf;
+    if (!up || (up.kind !== 'skill' && up.kind !== 'plugin')) {
+      return { ok: false, error: '该草稿没有升级目标记录（upgradeOf），不能覆盖已装扩展；请先用「升级扩展」创建草稿' };
+    }
+    if (up.kind !== kind || installedDirName(String(up.dir || '')) !== safeDir) {
+      return {
+        ok: false,
+        error: `升级目标不一致：草稿记录的是 ${up.kind}/${up.dir}，本次传入的是 ${kind}/${safeDir}`
+      };
+    }
+    if (up.id && String(up.id) !== String(dm.manifest.id)) {
+      return { ok: false, error: `升级目标记录 id=${up.id} 与草稿 id=${dm.manifest.id} 不一致` };
+    }
 
     // ② 强制过闸。maxFiles 按草稿实际放宽：被升级对象本身就可能超过默认 20 文件，
     //    那个限制防的是"模型跑飞生成几百个文件"，对升级场景没有意义。
@@ -671,7 +768,10 @@ export const providers = {
 
     // ②' 人工确认票据。升级是**覆盖已装扩展**（比装新的更不可逆），
     //     更需要"人看过这次改动"的确切证据；票据绑的是草稿内容摘要。
-    const ticket = verifyApproval(tctx, id, gate, approvalToken);
+    const ticket = verifyApproval(tctx, id, gate, approvalToken, {
+      action: 'upgrade',
+      target: { kind, dir: safeDir, id: String(dm.manifest.id) }
+    });
     if (!ticket.ok) return { ...ticket, gate };
     markApprovalConsumed(tctx, id, true);
 
@@ -681,15 +781,11 @@ export const providers = {
     //   一份"最新的残缺备份"，而 rollback 取时间序最后一个候选 —— 正好挑中它，
     //   把扩展恢复成缺文件的残缺包。
     const ts = new Date().toISOString().replace(/[:.]/g, '-');
-    // 2026-11-29 修（审查 P2）：备份目录段与 rollback 同口径过 installedDirName
-    // 白名单 —— manifest.id 外部可控（含 ../ 时备份/清理会落在 backups/ 之外），
-    // rollback（:749）修过这个洞，upgrade-install 这里漏了。
-    // 2026-11-29 收口（半成品）：installedDirName 对非法输入返回空串，原来的
-    //   `|| sanitizeDraftId(id)` 会把备份落到 backups/ 根下（且草稿 id 与目标目录名
-    //   可能是两个不同名字）。逐行对齐 rollback 的 `installedDirName(...) || safeDir`，
-    //   回落已校验的"已装目录名"——那是真实存在的目录，也是 rollback 会去找的名字。
-    const backupSeg = installedDirName(String(tm.manifest.id)) || safeDir;
-    const backupDir = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', backupSeg, ts);
+    // 2026-12-06（审计 P2-3）：备份根包含 kind + 已装目录名（safeDir），
+    // 不再只用 manifest.id。安装器允许同 id 存在 foo / foo_1 两个目录；
+    // 旧布局 backups/<manifest.id>/ 会让两者共享备份，rollback 互相串台。
+    const backupRoot = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', kind, safeDir);
+    const backupDir = path.join(backupRoot, ts);
     const backupTmp = `${backupDir}.tmp-${process.pid}`;
     try {
       fs.mkdirSync(backupTmp, { recursive: true });
@@ -735,8 +831,8 @@ export const providers = {
       else if (!rb.ok) log(`⚠️ 重算内置基线失败（${safeDir}）：${rb.reason}`);
     } catch (e) { log(`⚠️ 重算内置基线异常（${safeDir}）：${e?.message || e}`); }
 
-    // ⑤' 备份保留策略：只留最近若干份（2026-10-28 审计 M7）。清理失败不影响升级。
-    const pruned = pruneBackups(path.dirname(backupDir), { keep: 5, keepReverted: 3 });
+    // ⑤' 备份保留策略：只留最近若干份（只清当前 kind/safeDir 自己的目录）。
+    const pruned = pruneBackups(backupRoot, { keep: 5, keepReverted: 3 });
     if (pruned) log(`清理旧升级备份 ${pruned} 份（保留最近 5 份 + 回滚现场 3 份）`);
 
     if (!cfg().keepStaging) { clearDraft(tctx, id); clearSnapshots(id); clearDraftMeta(id); }
@@ -752,8 +848,9 @@ export const providers = {
 
   /**
    * 回滚：把某个扩展恢复到最近一次升级前的备份。
-   * 当前版本先挪到 reverted-<ts>（不删 —— 万一"回滚"本身错了还能再救），
-   * 再把备份复制回原位。
+   * 2026-12-06（审计 P2-6）：先把当前版本完整复制到 reverted-<ts>，再把备份
+   * 复制到目标同卷的隐藏临时目录；两份都完整后才替换目标。任何准备步骤失败
+   * 都保留原版不动；失败恢复也只用完整副本。
    */
   'forge.rollback': ({ kind, dir } = {}) => {
     if (!kind || !dir) return { ok: false, error: '缺少 kind / dir' };
@@ -762,60 +859,113 @@ export const providers = {
     if (!loc.ok) return loc;
     const targetBase = loc.base;
     const safeDir = loc.name;
-    // 备份目录名直接来自 manifest.id（外部可控），必须和目录名一样过 installedDirName：
-    // 否则 manifest.id = '../..' 之类会让 backupsRoot 越出 backups/ 去删/挪别人的目录。
-    // 非法（含空串、'.'/'..'、含 '/' 或 '\0'）一律回落已校验的 safeDir。
-    const rawManifestId = String(readManifestOf(targetBase)?.manifest?.id || '');
-    const manifestId = installedDirName(rawManifestId) || safeDir;
-    const backupsRoot = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', manifestId);
-    // reverted- 前缀排除：那是"回滚前的现场"，不是可恢复的备份
-    let cands = [];
-    try {
-      cands = fs.readdirSync(backupsRoot, { withFileTypes: true })
-        .filter((e) => e.isDirectory() && !e.name.startsWith('reverted-'))
-        .map((e) => e.name).sort();
-    } catch { /* 无备份目录 */ }
-    if (!cands.length) return { ok: false, error: '没有可用的备份（这个扩展没被升级过）' };
-    // 2026-11-18 修：候选必须是一份**完整**的扩展目录。升级备份现在虽然是
-    // 原子落地（临时目录 + rename），但历史遗留 / 手工动过的残份仍可能混进来，
-    // 选中它会把扩展恢复成缺文件的状态。
-    const intact = cands.filter((name) => {
-      const dir = path.join(backupsRoot, name);
+    // 2026-12-06（审计 P2-3）：新备份布局是 backups/<kind>/<safeDir>/<ts>；
+    // 旧布局 backups/<manifest.id>/ 只作为兼容候选读取，且必须校验备份里的
+    // manifest.id 与目标一致 —— 同 id 的 foo / foo_1 不会再互相回滚。
+    const rawManifestId = String(readManifestOf(targetBase)?.manifest?.id || '').trim();
+    const targetManifestId = rawManifestId;
+    if (!targetManifestId) return { ok: false, error: '目标扩展缺少 manifest.id，拒绝回滚' };
+    const backupsRoot = path.join(dataBase, 'plugin-data', 'extension-forge', 'backups', kind, safeDir);
+    // 不再读取旧的 backups/<manifest.id>/ 布局：同 manifest.id 的 foo / foo_1
+    // 在旧布局里共享同一目录，单凭备份里的 id 无法区分归属；宁可让升级前的
+    // 历史备份不再自动回滚，也不把 A 的代码恢复进 B。
+    const candidateRoots = [backupsRoot];
+
+    // reverted- 前缀排除：那是"回滚前的现场"，不是可恢复的备份。
+    // 同时排除 .tmp-* / 点目录 —— 崩溃留下的半份备份不能被选中。
+    const cands = [];
+    for (const root of candidateRoots) {
       try {
+        for (const e of fs.readdirSync(root, { withFileTypes: true })) {
+          if (!e.isDirectory()) continue;
+          if (e.name.startsWith('reverted-') || e.name.startsWith('.') || /\.tmp-/i.test(e.name)) continue;
+          cands.push({ name: e.name, dir: path.join(root, e.name) });
+        }
+      } catch { /* 无备份目录 */ }
+    }
+    cands.sort((a, b) => a.name.localeCompare(b.name));
+    if (!cands.length) return { ok: false, error: '没有可用的备份（这个扩展没被升级过）' };
+
+    // 候选必须是一份**完整且属于本目标**的扩展目录：清单 id 对不上（典型：
+    // 同 manifest.id 的另一个目录）直接排除；入口/清单缺失也排除。
+    const intact = cands.filter(({ dir }) => {
+      try {
+        const m = readManifestOf(dir);
+        if (!m?.manifest?.id || String(m.manifest.id) !== targetManifestId) return false;
         return fs.existsSync(path.join(dir, 'index.js'))
           || fs.existsSync(path.join(dir, 'plugin.json'))
           || fs.existsSync(path.join(dir, 'skill.json'));
       } catch { return false; }
     });
-    if (!intact.length) return { ok: false, error: '备份目录里没有完整可用的备份（缺少入口文件 / 清单）' };
+    if (!intact.length) return { ok: false, error: '备份目录里没有完整可用的备份（缺少入口文件 / 清单，或 manifest.id 不匹配）' };
     const latest = intact[intact.length - 1];
-    const backupDir = path.join(backupsRoot, latest);
+    const backupDir = latest.dir;
     const now = new Date().toISOString().replace(/[:.]/g, '-');
-    const revertedDir = path.join(backupsRoot, `reverted-${now}`);
+
+    // 回滚前现场：先生成**完整副本**，再做替换。替换前绝不删除原版；
+    // 任何一步失败都保留 target 或可恢复的 revertedDir。
+    let revertedDir = path.join(backupsRoot, `reverted-${now}`);
+    for (let n = 1; fs.existsSync(revertedDir) && n <= 100; n++) {
+      revertedDir = path.join(backupsRoot, `reverted-${now}-${n}`);
+    }
+    const stagedDir = path.join(
+      path.dirname(targetBase),
+      `.forge-rollback-${safeDir}-${process.pid}-${Date.now().toString(36)}`
+    );
+    let revertedReady = false;
+    let stagedReady = false;
+    let targetTouched = false;
     try {
       fs.mkdirSync(backupsRoot, { recursive: true });
-      // 当前版本挪走。rename 失败（典型：data 目录与扩展跨盘，EXDEV）退回复制+删除
-      try { fs.renameSync(targetBase, revertedDir); }
-      catch {
-        fs.mkdirSync(revertedDir, { recursive: true });
-        copyDir(targetBase, revertedDir, []);
-        fs.rmSync(targetBase, { recursive: true, force: true });
-      }
-      // 挪走后 targetBase 已不存在，恢复前必须重建根目录（copyDir 不建根）
-      fs.mkdirSync(targetBase, { recursive: true });
-      copyDir(backupDir, targetBase, []);
-    } catch (e) {
-      // ⚠️ 2026-11-18 修（P1-6）：原判据 `if (!fs.existsSync(targetBase))` 恒为假
-      //   （上面刚 mkdirSync 过），真正的恢复代码**从来没执行过**。于是回滚中途失败
-      //   会留下半套扩展，而 plugins/ 被热重载监听 —— 用户看到"回滚失败 + 扩展半死"。
-      //   这里无条件清掉半份内容，再从 revertedDir（回滚前现场）复原。
+
+      // ① 先完整保存"回滚前现场"；失败时 target 未动。
       try {
-        fs.rmSync(targetBase, { recursive: true, force: true });
-        fs.mkdirSync(targetBase, { recursive: true });
-        copyDir(revertedDir, targetBase, []);
-        fs.rmSync(revertedDir, { recursive: true, force: true });
-      } catch { /* 尽力复原；现场仍留在 revertedDir，可手工恢复 */ }
-      return { ok: false, error: `回滚失败：${e.message}（回滚前现场保留在 ${revertedDir}，可手工恢复）` };
+        fs.mkdirSync(revertedDir, { recursive: false });
+        copyDir(targetBase, revertedDir, []);
+        revertedReady = true;
+      } catch (e) {
+        try { fs.rmSync(revertedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw new Error(`保存回滚前现场失败：${e.message}`);
+      }
+
+      // ② 把备份复制到 target 同卷的隐藏临时目录，复制完整后才动 target。
+      try {
+        fs.mkdirSync(stagedDir, { recursive: false });
+        copyDir(backupDir, stagedDir, []);
+        const sm = readManifestOf(stagedDir);
+        if (!sm?.manifest?.id || String(sm.manifest.id) !== targetManifestId) {
+          throw new Error('备份清单 id 与目标不一致');
+        }
+        stagedReady = true;
+      } catch (e) {
+        try { fs.rmSync(stagedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        throw new Error(`准备回滚副本失败：${e.message}`);
+      }
+
+      // ③ 两份完整副本都在，才开始替换。先删 target，再用同卷 rename 原子落位。
+      targetTouched = true;
+      fs.rmSync(targetBase, { recursive: true, force: true });
+      fs.renameSync(stagedDir, targetBase);
+      stagedReady = false;
+    } catch (e) {
+      let restored = false;
+      if (targetTouched && revertedReady) {
+        try {
+          fs.rmSync(targetBase, { recursive: true, force: true });
+          fs.mkdirSync(targetBase, { recursive: true });
+          copyDir(revertedDir, targetBase, []);
+          restored = true;
+        } catch { /* 下面如实报告 revertedDir */ }
+      }
+      if (stagedReady) {
+        try { fs.rmSync(stagedDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      }
+      const detail = targetTouched
+        ? (restored
+          ? '目标已恢复为回滚前原版'
+          : `目标可能不完整；回滚前现场完整保留在 ${revertedDir}，可手工恢复`)
+        : '目标未做任何改动';
+      return { ok: false, error: `回滚失败：${e.message}（${detail}）` };
     }
     // 回滚把文件换回了升级前的版本 —— 基线若在升级时重算过，这里也要重算回来，
     // 否则同一个陷阱会以反方向再踩一次（升级过的模块在回滚后反被拦）。
@@ -824,8 +974,10 @@ export const providers = {
       if (rb.ok && rb.updated) log(`已重算内置基线：${safeDir}（${rb.files} 个文件）`);
       else if (!rb.ok) log(`⚠️ 重算内置基线失败（${safeDir}）：${rb.reason}`);
     } catch (e) { log(`⚠️ 重算内置基线异常（${safeDir}）：${e?.message || e}`); }
-    log(`已回滚 ${kind}：${safeDir}（恢复到备份 ${latest}）`);
-    return { ok: true, kind, dir: safeDir, restoredFrom: latest, revertedTo: revertedDir };
+    // 回滚现场也遵守保留策略（旧实现只在 upgrade 时清理，反复回滚会无限膨胀）。
+    pruneBackups(backupsRoot, { keep: 5, keepReverted: 3 });
+    log(`已回滚 ${kind}：${safeDir}（恢复到备份 ${latest.name}）`);
+    return { ok: true, kind, dir: safeDir, restoredFrom: latest.name, revertedTo: revertedDir };
   },
 
   /**
@@ -887,9 +1039,11 @@ export const providers = {
    * 闸门通过 ≠ 可以装。这条链上"人"的动作不能被跳过：
    *   闸门跑完 → 人看界面上的结论与要改的代码 → 人点确认 → 签票 → install 验票落地。
    *
-   * 票绑两样东西：**草稿 id** 与**内容摘要**。摘要对不上（确认期间被改）就失效；
-   * 票一次性、10 分钟过期。调用方必须显式传 human=true —— 插件侧不认任何
-   * "系统自动帮你确认"的说法，这条能力只服务界面。
+   * 票绑定：**草稿 id + 内容摘要 + 动作（install/upgrade）+ 目标**。
+   * 摘要对不上（确认期间被改）就失效；动作/目标对不上也不能跨用（例如
+   * install 票不能改调 upgrade-install 覆盖内置扩展）。票一次性、10 分钟过期。
+   * 调用方必须显式传 human=true —— 插件侧不认任何"系统自动帮你确认"的说法，
+   * 这条能力只服务界面。
    *
    * @param {{draftId:string, digest?:string, human?:boolean}} args
    *   digest 是界面上展示的那一刻算出的摘要：传了就要求与现状一致，
@@ -904,13 +1058,33 @@ export const providers = {
     const tctx = toolCtx();
     if (!fs.existsSync(draftDir(tctx, id))) return { ok: false, error: '草稿不存在（可能已被丢弃）' };
 
+    // 票据动作/目标必须与闸门使用的尺度一致：upgrade 目标（内置/trusted）
+    // 可以走宽松档；install 永远是普通第三方尺度。先推导，再跑闸门。
+    const metaNow = readMetaRaw(tctx, id);
+    const up = metaNow.upgradeOf;
+    let action = 'install';
+    let target = null;
+    if (up && upgradeTargetExists(up)) {
+      const loc = installedBase(up.kind, up.dir);
+      if (!loc.ok) {
+        return { ok: false, error: `升级目标已不可用：${loc.error}，请重新打开升级` };
+      }
+      const tm = readManifestOf(loc.base);
+      const targetId = String(tm?.manifest?.id || up.id || '');
+      if (!targetId) return { ok: false, error: '升级目标缺少合法 manifest.id，拒绝签票' };
+      action = 'upgrade';
+      target = { kind: up.kind, dir: loc.name, id: targetId };
+    }
+
     // 以"现在"为准重跑一次：票据只对当前这份内容 + 当前这份结论有效
     // 2026-11-24 修（P2）：签票原先走默认 maxFiles=200，而升级落地入口为
     //   大扩展放宽到 count+10 —— 同一草稿两套尺子，>200 文件的升级永远
     //   签不出票据（票据是落地唯一凭据），流程卡死。这里对齐落地口径。
     const stats = draftStats(tctx, id);
+    const baseOpts = gateOpts(id);
     const gate = runGates(tctx, id, {
-      ...gateOpts(id),
+      ...baseOpts,
+      loaderExempt: action === 'upgrade' ? baseOpts.loaderExempt === true : false,
       maxFiles: Math.max(GATE_MAX_FILES, stats.count + 10)
     });
     if (!gate.ok) {
@@ -923,18 +1097,21 @@ export const providers = {
         error: '草稿在你确认之前又变了（内容摘要对不上）—— 请重新核对闸门结论再确认'
       };
     }
+    if (action === 'install') target = { kind: gate.kind, id: String(gate.manifest?.id || '') };
 
     const token = crypto.randomBytes(16).toString('hex');
-    const at = Date.now();
-    writeMetaRaw(tctx, id, {
-      ...readMetaRaw(tctx, id),
-      approval: { token, digest: gate.digest, at, consumed: false }
+    const at = Date.now();    writeMetaRaw(tctx, id, {
+      ...metaNow,
+      approval: { token, digest: gate.digest, at, consumed: false, action, target }
     });
-    log(`签发确认票据：草稿 ${id}（摘要 ${gate.digest.slice(0, 12)}…，10 分钟内有效）`);
+    log(`签发确认票据：草稿 ${id}（${action}${target?.dir ? ` → ${target.dir}` : ` → ${target?.id || '?'}`}，`
+      + `摘要 ${gate.digest.slice(0, 12)}…，10 分钟内有效）`);
     return {
       ok: true,
       approvalToken: token,
       digest: gate.digest,
+      action,
+      target,
       expiresInSec: Math.round(APPROVAL_TTL_MS / 1000),
       gate
     };
@@ -973,6 +1150,9 @@ export const providers = {
     //   200+ 文件的包"签票成功 → 安装永远报闸门未通过"，流程卡死。
     const gate = runGates(tctx, id, {
       ...gateOpts(id),
+      // install 永远是"新装"：即使草稿带 upgradeOf，也不能借用内置/trusted
+      // 目标的豁免（它会落到 _1 目录，加载器按普通第三方扫描）。
+      loaderExempt: false,
       maxFiles: Math.max(GATE_MAX_FILES, draftStats(tctx, id).count + 10)
     });
     if (!gate.ok) {
@@ -992,7 +1172,10 @@ export const providers = {
     }
 
     // ①' 人工确认票据（闸门替代不了"有人同意"）
-    const ticket = verifyApproval(tctx, id, gate, approvalToken);
+    const ticket = verifyApproval(tctx, id, gate, approvalToken, {
+      action: 'install',
+      target: { kind: gate.kind, id: String(gate.manifest?.id || '') }
+    });
     if (!ticket.ok) return { ...ticket, gate };
     markApprovalConsumed(tctx, id, true);
 
@@ -1001,25 +1184,43 @@ export const providers = {
     const baseDir = path.join(appRoot, kind === 'plugin' ? 'plugins' : 'skills');
 
     // ③ 目录名：用清单 id，冲突则递增（绝不覆盖 —— 覆盖写一半会让热重载加载出半截代码）
+    //
+    // 2026-12-05 修（NEW-P3-006）：旧实现是 existsSync 判空 → mkdirSync(recursive) → copyDir。
+    //   两个**不同草稿**声明同一个 manifest id 并发安装时，两边 existsSync 都为空、
+    //   都选中 <id>，recursive mkdir 不报错，copyDir 的 copyFileSync 静默互覆 →
+    //   落盘目录是两份草稿的混合体，而两边都返回成功（闸门结论 ≠ 真正装进去的东西）。
+    //   改为**原子占位**：mkdirSync 不带 recursive（目标已存在即 EEXIST），用它的
+    //   排他性决定名字 —— 谁先建成谁拥有，另一个自动换 _1/_2，绝不交叉写。
     const wantName = sanitizeDraftId(String(gate.manifest?.id || id));
+    try { fs.mkdirSync(baseDir, { recursive: true }); } catch { /* 权限问题留给下面的原子占位报错 */ }
     let finalName = wantName;
-    for (let n = 1; n <= 100; n++) {
-      if (!fs.existsSync(path.join(baseDir, finalName))) break;
-      finalName = `${wantName}_${n}`;
+    let claimed = false;
+    let lastClaimError = null;
+    for (let n = 0; n <= 100; n++) {
+      const cand = n === 0 ? wantName : `${wantName}_${n}`;
+      try {
+        fs.mkdirSync(path.join(baseDir, cand));      // 非 recursive：已存在则 EEXIST
+        finalName = cand;
+        claimed = true;
+        break;
+      } catch (error) {
+        lastClaimError = error;
+        if (error?.code !== 'EEXIST') break;         // 权限/磁盘等真错误，别继续试名字
+      }
     }
-    // ⚠️ 2026-11-18 修（P2）：循环用尽后 finalName 可能是 `<id>_100`，若它恰好存在，
-    //   下一步 mkdirSync(recursive) 不报错、copyDir 直接往别人目录里写 —— 静默污染
-    //   一个已装扩展。这里再确认一次，仍冲突就放弃（宁可不装，也不能覆盖）。
-    if (fs.existsSync(path.join(baseDir, finalName))) {
+    if (!claimed) {
       markApprovalConsumed(tctx, id, false);
-      return { ok: false, error: `同名目录过多（${wantName} / ${wantName}_1 … _100 都已存在），请先清理旧安装`, gate };
+      const detail = lastClaimError?.code === 'EEXIST'
+        ? `同名目录过多（${wantName} / ${wantName}_1 … _100 都已存在），请先清理旧安装`
+        : `无法创建安装目录（${lastClaimError?.code || lastClaimError?.message || '未知错误'}）`;
+      return { ok: false, error: detail, gate };
     }
     const target = path.join(baseDir, finalName);
 
     // ④ 复制（不是移动：保留暂存副本便于回溯"当初怎么生成的"）
+    // 目录已在 ③ 里原子建好且归本次所有 —— 拷贝失败时整个删掉即可，不会误删别人。
     const copied = [];
     try {
-      fs.mkdirSync(target, { recursive: true });
       const src = draftDir(tctx, id);
       copyDir(src, target, copied);
     } catch (e) {
@@ -1089,7 +1290,7 @@ export const providers = {
     if (!fs.existsSync(base)) return { ok: false, error: '草稿不存在' };
     const files = [];
     const walk = (dir, depth) => {
-      if (depth > 8) return;
+      if (depth > MAX_DRAFT_DIR_DEPTH) return;
       let ents;
       try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
       for (const e of ents) {
@@ -1168,7 +1369,7 @@ function copyDir(from, to, acc, depth = 0) {
   //   这条是 install / upgrade / rollback 的**唯一落地路径**，原来没有上限：
   //   插件目录里一个指向祖先的 junction（isDirectory() 对 junction 返回 true）
   //   就会无限递归，或把整盘内容拷进 backups/。其它遍历路径都有 depth>8 的闸。
-  if (depth > 8) throw new Error(`目录层级过深（>8）：${from}`);
+  if (depth > MAX_DRAFT_DIR_DEPTH) throw new Error(`目录层级过深（>${MAX_DRAFT_DIR_DEPTH}）：${from}`);
   const ents = fs.readdirSync(from, { withFileTypes: true });
   for (const e of ents) {
     const fp = path.join(from, e.name);
@@ -1204,7 +1405,7 @@ function readManifestOf(base) {
  * 路径超长抛错，或把整盘内容拷进草稿。
  */
 function copyDirFiltered(from, to, skipped, root = from, depth = 0) {
-  if (depth > 8) throw new Error(`目录层级过深（>8）：${from}`);
+  if (depth > MAX_DRAFT_DIR_DEPTH) throw new Error(`目录层级过深（>${MAX_DRAFT_DIR_DEPTH}）：${from}`);
   // 目标根目录可能还不存在（upgrade-start 是这条路径的第一个调用者）
   fs.mkdirSync(to, { recursive: true });
   const ents = fs.readdirSync(from, { withFileTypes: true });
@@ -1228,7 +1429,7 @@ function copyDirFiltered(from, to, skipped, root = from, depth = 0) {
 function countFiles(base) {
   let n = 0;
   const walk = (dir, depth) => {
-    if (depth > 8) return;
+    if (depth > MAX_DRAFT_DIR_DEPTH) return;
     let ents;
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
@@ -1245,7 +1446,7 @@ function countFiles(base) {
 function readAllText(base) {
   const out = {};
   const walk = (dir, depth) => {
-    if (depth > 8) return;
+    if (depth > MAX_DRAFT_DIR_DEPTH) return;
     let ents;
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {

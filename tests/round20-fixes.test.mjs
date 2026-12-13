@@ -83,7 +83,7 @@ test('导入前 flushChat：节流窗口内的新消息不会被 invalidate 丢�
   const store = new ChatStore(0);
   store.appendIncoming(key, { mid: 1, ts: Date.now(), senderId: '1', senderName: 'A', text: 'first' });
   store.appendIncoming(key, { mid: 2, ts: Date.now(), senderId: '1', senderName: 'A', text: 'second' });
-  assert.equal(store.flushChat(key), true, '第二次追加应处在 300ms 节流窗口内');
+  assert.equal(store.flushChat(key), true, '第二次追加应处在 1s 节流窗口内');
   const disk = JSON.parse(fs.readFileSync(file, 'utf8'));
   assert.deepEqual(disk.messages.map((m) => m.text), ['first', 'second']);
   assert.equal(store.flushChat(key), null, '没有待写内容时应返回 null（导入流程不能把它当失败）');

@@ -15,6 +15,7 @@ const webUtils = electronApi.webUtils ?? electronApi.default?.webUtils ?? null;
 const screenApi = electronApi.screen ?? electronApi.default?.screen ?? null;
 import path from 'node:path';
 import fs from 'node:fs';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { dataDirName, describeInstance } from '../src/profile.js';
 // 桌宠宿主：透明置顶窗口 / 截图 / 托盘外菜单都在它里面。纯 Node 环境下不会被加载。
@@ -39,8 +40,16 @@ import {
 //    这种链接期错误 —— 结果是应用启动即崩（Uncaught Exception: does not provide an
 //    export named 'pruneDumps'）。教训：改了跨文件具名导入，必须真跑一次实例。
 import { pruneCrashDumps as pruneCrashDumpsImpl, CRASH_DUMP_KEEP } from './crash-dumps.js';
+// 2026-12-04（群友反馈「无限弹 node 环境弹窗」）：uncaughtException 处理器原先没有
+// 防重入 —— 框还开着时定时器再抛一次就再弹一个，堆栈里全是 node:internal，看着像
+// 「node 环境弹窗」刷屏。闸门只放行第一个，其余只记日志。
+import { createFatalGuard } from './fatal-guard.js';
+// 2026-12-06：did-finish-load 会为 Chromium 错误页再触发一次（见模块头注释）。
+// 只有真正的成功 finish 才能清重试/崩溃预算，否则会形成无限重载循环。
+import { createLoadOutcomeTracker } from './navigation-outcome.js';
 // 「打开模块文件夹」的路径校验（纯函数、不 import electron，见 tests/module-dir.test.mjs）
-import { resolveModuleDir } from './module-dir.js';
+import { resolveExistingModuleDir } from './module-dir.js';
+import { panelIdFromUrl, isPanelDataPath } from '../src/skills/panel.js';
 // R66：窗口几何存档的解析与屏幕可见性校验（纯函数，见 test/window-state-test.mjs）
 import {
   parseWindowState, resolveWindowBounds,
@@ -51,6 +60,9 @@ import {
 import { runJanitor } from './self-update-apply.js';
 import { resolveRootDir, isPidAlive as isProcessAlive } from '../src/self-update.js';
 import { processImageName } from '../src/process-image.js';
+// 账号注册表落盘复用全项目唯一的原子写实现（带 pid 临时文件 + Windows 重试 +
+// 失败清理）。本模块零项目内依赖，不会把 config.js 拖进 main.js 的求值期。
+import { atomicWriteJson } from '../src/atomic-write.js';
 // 启动状态读写（2026-11-13 收编）：零项目内依赖，只用 node:fs / node:path。
 // 绝不能让它 import config.js / instance-lock.js / logger.js —— 静态求值期一旦
 // 固化 DATA_DIR，数据目录就会分裂（护栏见 tests/self-update-module-graph.test.mjs）。
@@ -128,7 +140,9 @@ if (!renderGpuOff) {
   try {
     const rcPath = renderConfigPath(RENDER_DATA_DIR);
     if (rcPath) {
-      const rc = JSON.parse(fs.readFileSync(rcPath, 'utf8'));
+      // 2026-12-13（W1）：旧批处理可能写出 UTF-8 BOM，JSON.parse 会直接失败，
+      // 被当成"无配置"继续走 GPU 硬解。先剥 BOM 再解析。
+      const rc = JSON.parse(fs.readFileSync(rcPath, 'utf8').replace(/^\uFEFF/, ''));
       if (rc && typeof rc.hwVideoDecode === 'boolean') hwVideoDecode = rc.hwVideoDecode;
     }
   } catch { /* 无配置文件：默认 GPU 硬解 */ }
@@ -279,6 +293,13 @@ function relaunchAsSelfHealing() {
  * @returns {void}
  */
 function relaunchForCompatMode({ handoverLabel, notifyBody = null, delayMs = 0, swallowErrors = false } = {}) {
+  // 重复请求（双击「开启兼容模式」/ 重试的 HTTP）只允许第一次真正排定重启。
+  // 返回 false 表示本次被去重；调用方不需要为此改控制流（第一次已经会退出进程）。
+  if (compatRelaunchScheduled) {
+    try { logKey('relaunch', `[relaunch] 已排定重启（${handoverLabel}），忽略重复请求`); } catch { /* 日志失败不影响 */ }
+    return false;
+  }
+  compatRelaunchScheduled = true;
   const run = () => {
     // 数据目录在原三处也都是**调用时**才取（第 3 处取于 setTimeout 回调内），
     // 这里同样放在 run 里，时序不变。
@@ -306,10 +327,15 @@ function relaunchForCompatMode({ handoverLabel, notifyBody = null, delayMs = 0, 
     // app.exit() 不会走 app.stop()，托管中的 SnowLuma 必须在这里收掉，
     // 否则它持有的日志管道断开、可能变成占着 3001 的孤儿，重启后双开。
     try { core?.protocolLauncher?.dispose?.(); } catch { /* 忽略 */ }
+    // app.exit() 绕过 before-quit，但子进程/渲染进程的 gone 事件仍可能在退出
+    // 途中到达。置上 quitting，让 noteRenderCrash / render-process-gone 的
+    // "正常退出不计数"判断同样覆盖这条自愈重启路径。
+    quitting = true;
     app.exit(0);
   };
   if (delayMs > 0) setTimeout(run, delayMs);
   else run();
+  return true;
 }
 
 // ── 健康启动哨兵（2026-11-13）：为「撤销崩溃降级」攒证据 ────────────────────
@@ -384,6 +410,11 @@ let gpuCrashWindowStart = Date.now();
 // 同义变量，现已合并；两个函数早退条件里的其他判断（renderGpuOff /
 // NO_SANDBOX_ESCAPE）语义不同，保持不变。
 let relaunchScheduled = false;
+// 2026-12-06（P2）：relaunchForCompatMode 的独立单飞。GPU/渲染崩溃路径有
+// relaunchScheduled，但「用户手动开启兼容模式」是直接调用，没有这层保护：
+// 两个 IPC/双击会各排一次 400ms 的 relaunch，可能拉起两个新实例 —— 第二个
+// 撞上单实例锁，于是又弹一只「已经在运行」。这里把"已排定重启"收成一个事实。
+let compatRelaunchScheduled = false;
 function noteRenderCrash(kind) {
   // 健康哨兵的证据源之一：**任何**一次 GPU 崩溃都让本次启动失去"健康"资格。
   // 必须在下面的早退分支之前置位 —— 已经在软件模式（renderGpuOff）时虽然不再
@@ -1046,8 +1077,14 @@ function watchChildProcesses() {
 process.on('unhandledRejection', (error) => {
   logCritical('fatal', `[未处理 Promise] ${describeError(error)}`);
 });
+// 2026-12-04：只放行第一个致命异常去弹框。后续异常（尤其定时器/事件回调里每拍都抛
+// 的那种）只写日志 —— 否则异步原生框还没点掉，下一拍又叠一个，就是「无限弹弹窗」。
+const fatalGuard = createFatalGuard();
 process.on('uncaughtException', (error) => {
   logCritical('fatal', `[未捕获异常] ${describeError(error)}`);
+  // 已经处理过：本进程正在退出，不再叠框、不再重复做同步落盘（日志已记下现场）。
+  // 也不主动 exit —— 第一个框的 finally / 超时动作会负责退出。
+  if (!fatalGuard.claim()) return;
   // app.exit 不触发 before-quit/quit 事件：本进程不再持有任何需要善后的
   // 子进程 —— 协议端（SnowLuma / NapCat）由用户自行安装、自行运行，退出
   // QQ Agent 不该把它一起杀掉（它是独立进程，用户可能还要用）。这里只兑现
@@ -1230,7 +1267,11 @@ if (!gotLock) {
       }, { autoCloseMs: DIALOG_TIMEOUT.alreadyRunning })
         .catch(() => {})
         .finally(() => app.quit());
-    }).catch(() => { /* 单实例提示失败也不影响退出（2026-10-18 补链尾兜底） */ });
+    }).catch(() => {
+      // 单实例提示失败也必须退出：否则这个进程既没有窗口、也没有锁，却一直
+      // 挂在后台（用户看不到任何东西，下次双击又被它挡住）。
+      try { app.quit(); } catch { /* ignore */ }
+    });
   }
 } else {
   // 第二实例启动时：唤出窗口，并顺手把"卡住的自己"救回来 —— 用户再点一次
@@ -1254,7 +1295,7 @@ if (!gotLock) {
       console.log(`[window] 用户再次启动：页面仍在启动中（已 ${Math.round((Date.now() - windowBornAt) / 1000)}s），仅唤出窗口，不重载`);
       return;
     }
-    await healIfStuck('用户再次启动', probe.state);
+    await healIfStuck('用户再次启动', probe.state, { userInitiated: true });
   });
 }
 
@@ -1363,6 +1404,15 @@ let windowRebuilds = 0;
 let bootWatchdog = null;
 // 看门狗放弃自愈后的静默截止时刻（见 giveUpWatchdog）
 let watchdogSuppressedUntil = 0;
+// 2026-12-06（P2）：giveUpWatchdog 的终态框是原生模态框，没有编程关闭 API。
+// 旧实现每 10 分钟重置一次自愈预算，若用户一直不点掉第一只框，第二轮失败时
+// 会往同一个父窗口上再叠一只 —— 10 分钟一只，任务栏里越堆越多。这里用单飞
+// 闸门：上一只框的 Promise 未收场前，不再弹第二只；用户点掉后才允许下一轮。
+let watchdogDialogOpen = false;
+// healIfStuck 的共享单飞：看门狗 tick、unresponsive 事件、second-instance 三条
+// 入口都可能同时调进来。boot 分支（reload）不像 rebuildWindow 自带 rebuilding
+// 守卫，旧实现会被两个入口连续重载两次。返回 true 表示"已在处理/本次不用管"。
+let healInFlight = false;
 let lastBeat = -1;
 let rebuilding = false;
 // r93：系统休眠恢复 / 锁屏解锁后的静默期截止时刻（见 suspendWatchdogBriefly）。
@@ -1409,17 +1459,47 @@ async function rebuildWindow(reason) {
 
 // 返回值语义：true = "不用管了"（已恢复，或已采取措施）；false = "自愈预算用尽，该告诉用户了"。
 // ⚠️ 曾经重载完也返回 false，结果看门狗第一次动手就把自己关掉并弹错误框 —— 页面还在重载中就被判死刑。
-async function healIfStuck(reason, state) {
-  if (state === 'boot') {
-    if (bootReloads >= 2) return false;
-    // R71：重载之前先把启动画面上的自述捞进日志（否则重载会把现场冲掉）
-    await harvestBootDiagnostics(reason);
-    bootReloads += 1;
-    logCritical('window', `[看门狗：页面停在启动画面] reason=${reason}，重载第 ${bootReloads} 次`);
-    try { mainWindow?.webContents.reload(); } catch { /* 窗口已销毁 */ }
-    return true;
+async function healIfStuck(reason, state, { userInitiated = false } = {}) {
+  // 2026-12-06（P2）：统一入口守卫。unresponsive 事件和 second-instance 不受
+  // 看门狗 tick 的静默期/退出态约束，旧实现能在退出清理、系统恢复宽限期或
+  // 另一轮自愈未结束时再 reload/重建一次。集中在这里挡，所有入口口径一致。
+  //
+  // 2026-12-06（回归复查 P1）：second-instance 是**用户明确再点一次**，不能
+  // 被 giveUpWatchdog 的 10 分钟冷却挡住 —— 否则窗口卡死时用户双击图标，最长
+  // 10 分钟都得不到任何自愈（旧实现会立刻重载/重建）。用户主动触发的自愈
+  // 可以越过放弃自愈冷却，但仍必须服从退出态/重建态/并发单飞与电源恢复宽限期
+  // （休眠恢复瞬间的探针超时不值得拆窗）；越过时顺手解除冷却，让重建后的窗口
+  // 立刻回到看门狗监控下。
+  if (quitting || shuttingDown || rebuilding) return true;
+  if (healInFlight) return true;
+  // 终态提示框已经悬在父窗口上时不要 reload/重建：Windows 上销毁一个原生模态框的
+  // 父窗有可能把主进程卡在模态循环里（实测 destroy 调用不返回）。这也覆盖看门狗
+  // 10 分钟冷却到点后的自动重试 —— 否则它会在框还开着的时候拆掉父窗，既可能卡住
+  // 主进程，也会让 watchdogDialogOpen 的 Promise 永不收场、之后再也不提示。
+  // 用户先处理框里的提示；框收场后，第二实例/冷却结束的自动自愈才会继续。
+  if (watchdogDialogOpen) return true;
+  if (Date.now() < resumeGraceUntil) return true;
+  if (!userInitiated && Date.now() < watchdogSuppressedUntil) return true;
+  if (userInitiated) watchdogSuppressedUntil = 0;
+  healInFlight = true;
+  try {
+    if (state === 'boot') {
+      if (bootReloads >= 2) return false;
+      // R71：重载之前先把启动画面上的自述捞进日志（否则重载会把现场冲掉）
+      await harvestBootDiagnostics(reason);
+      // harvest 有 await：期间可能开始退出/进入静默期，动手前再确认一次。
+      if (quitting || shuttingDown || rebuilding) return true;
+      if (Date.now() < resumeGraceUntil) return true;
+      if (!userInitiated && Date.now() < watchdogSuppressedUntil) return true;
+      bootReloads += 1;
+      logCritical('window', `[看门狗：页面停在启动画面] reason=${reason}，重载第 ${bootReloads} 次`);
+      try { mainWindow?.webContents.reload(); } catch { /* 窗口已销毁 */ }
+      return true;
+    }
+    return await rebuildWindow(reason);
+  } finally {
+    healInFlight = false;
   }
-  return await rebuildWindow(reason);
 }
 
 /** 自愈预算耗尽：停手并把情况说清楚（后端一直是好的，坏的只有界面这一层）。
@@ -1443,8 +1523,17 @@ function giveUpWatchdog(reason) {
   bootMisses = 0; hangMisses = 0; bootReloads = 0; windowRebuilds = 0;
   lastBeat = -1;
   logCritical('window', `[看门狗放弃自愈] reason=${reason}`);
+  // 2026-12-06（P2）：预算会每 10 分钟重置一次（见上），而原生框没有编程关闭
+  // API。若上一只终态框仍开着，这里绝不能再弹第二只 —— 用户不点就等于每 10 分钟
+  // 叠一层任务栏窗口。闸门只在 Promise 真正收场（用户点掉/父窗口销毁导致拒绝）后
+  // 才释放；如果前端永远不收场，我们宁可不再提示，也不叠框。
+  if (watchdogDialogOpen) {
+    logKey('window', `[看门狗放弃自愈] reason=${reason}（上一只提示框仍未关闭，本次不重复弹框）`);
+    return;
+  }
+  watchdogDialogOpen = true;
   try {
-    showDialog({
+    const pending = showDialog({
       type: 'error',
       title: 'QQ Agent 界面没有响应',
       message: '界面已无响应（自动重载 / 重建窗口都试过，仍未恢复）',
@@ -1456,11 +1545,18 @@ function giveUpWatchdog(reason) {
       // "自动关闭"，但 Electron 的 dialog.showMessageBox 是原生模态框，没有编程
       // 关闭的 API —— scheduleAutoClose 到点只清自己的定时器，框仍挂在父窗口上，
       // 承诺的自动关闭根本没发生。这个框是终态告警，本就需要用户看到并手动退出；
-      // 叠加问题已由上面的自愈预算重置解决，不再假装有自动关闭。
+      // 叠加问题由上面的 watchdogDialogOpen 单飞闸门解决，不再假装有自动关闭。
       // ⚠️ 绝不设默认 timeoutAction（app.quit()）——后端可能正在跑会话，退出即丢工作。
-    })
-      .catch(() => {});
-  } catch { /* 弹窗失败不拦退出 */ }
+    });
+    // then 双回调而不是 .catch().finally() 链：两条路径都收场，且不会再派生一个
+    // 无人持有的 rejected Promise。闸门释放只做赋值，不会抛。
+    Promise.resolve(pending).then(
+      () => { watchdogDialogOpen = false; },
+      () => { watchdogDialogOpen = false; }
+    );
+  } catch {
+    watchdogDialogOpen = false;   // 连框都没弹出来：允许下一轮再试
+  }
 }
 
 /**
@@ -1524,7 +1620,12 @@ function startBootWatchdog() {
     // r93：休眠恢复/解锁后的静默期 —— 完全不下判断，也不累计任何计数。
     if (Date.now() < resumeGraceUntil) return;
 
-    const probe = await probePage(mainWindow);
+    // 本 tick 跨多个 await（probe 最长 4s，复核再 1.2+4s）。期间窗口可能已被
+    // unresponsive / second-instance / 上一轮看门狗重建。捕获这一轮的窗口，
+    // 每次恢复后确认还是它，避免把旧窗口的探针结论套到健康的替身窗口上。
+    const tickWindow = mainWindow;
+    const probe = await probePage(tickWindow);
+    if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
     if (probe.state === 'gone') { clearInterval(bootWatchdog); bootWatchdog = null; return; }
 
     if (probe.state === 'ready') {
@@ -1551,7 +1652,9 @@ function startBootWatchdog() {
       // 而且代价是用户看到窗口凭空重建。再问一次，只要回话就放它一马。
       hangMisses = 0;
       await new Promise((res) => setTimeout(res, 1200));
-      const confirm = await probePage(mainWindow);
+      if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
+      const confirm = await probePage(tickWindow);
+      if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
       if (confirm.state !== 'hung' && confirm.state !== 'gone') {
         logKey('window', '[看门狗] 心跳停摆为瞬时抖动（复核已恢复），不重建窗口');
         lastBeat = confirm.beat;
@@ -1578,7 +1681,9 @@ function startBootWatchdog() {
       hangMisses = 0;
       // r93：同样是"动手前复核"—— 长同步任务期间的超时会在任务结束后立刻恢复。
       await new Promise((res) => setTimeout(res, 1200));
-      const confirm = await probePage(mainWindow);
+      if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
+      const confirm = await probePage(tickWindow);
+      if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
       if (confirm.state === 'ready' || confirm.state === 'boot') {
         logKey('window', '[看门狗] 页面无应答为瞬时抖动（复核已恢复），不重建窗口');
         lastBeat = confirm.beat;
@@ -1596,6 +1701,7 @@ function startBootWatchdog() {
     // 自愈预算（bootReloads>=2）耗尽后彻底躺平 —— 启动越慢越容易被判死刑。
     if (bootMisses < 12) return;
     bootMisses = 0;
+    if (mainWindow !== tickWindow || tickWindow.isDestroyed()) return;
     if (!(await healIfStuck('看门狗：启动未就绪', 'boot'))) giveUpWatchdog('启动未就绪');
   }
 }
@@ -1619,6 +1725,44 @@ const PRELOAD_PATH = path.resolve(__dirname, 'preload.cjs');
 const WIDGET_PRELOAD_PATH = path.resolve(__dirname, 'widget-preload.cjs');
 
 let mainWindow = null;
+// 2026-12-06（P2）：panel iframe 的 routingId -> 最后一次**真实导航**的 panel id。
+// 不能只在请求时看 frame.url：同源面板可用 history.pushState 把 URL 改成别的
+// 面板路径而文档仍是自己的脚本，frame.url 会跟着变。这个 Map 只在 navigation
+// 事件里写入，pushState 不会更新。
+const panelFrameIds = new Map();
+// 复合键必须带 webContentsId：主窗口重建时只能清理**旧主窗口**的映射，不能把
+// 账号窗口的面板身份一起清掉；账号窗口关闭也只清自己的。routingId 在不同
+// webContents 间可能相同，仅用 processId:routingId 会串窗。
+const panelFrameKey = (webContentsId, processId, routingId) => (
+  `${Number(webContentsId) || 0}:${Number(processId) || 0}:${Number(routingId) || 0}`
+);
+function panelFrameIdFor(webContentsId, processId, routingId) {
+  return panelFrameIds.get(panelFrameKey(webContentsId, processId, routingId)) || '';
+}
+function registerPanelFrame(webContentsId, url, processId, routingId) {
+  const panelId = panelIdFromUrl(url);
+  const procId = Number(processId);
+  const routeId = Number(routingId);
+  const ownerId = Number(webContentsId) || 0;
+  if (!panelId || !ownerId || !Number.isInteger(procId) || procId <= 0
+    || !Number.isInteger(routeId) || routeId <= 0) return false;
+  panelFrameIds.set(panelFrameKey(ownerId, procId, routeId), panelId);
+  if (panelFrameIds.size > 512) panelFrameIds.delete(panelFrameIds.keys().next().value);
+  return true;
+}
+function forgetPanelFrame(webContentsId, processId, routingId) {
+  panelFrameIds.delete(panelFrameKey(webContentsId, processId, routingId));
+}
+function clearPanelFrames(webContentsId) {
+  const ownerId = Number(webContentsId) || 0;
+  if (!ownerId) return;
+  const prefix = `${ownerId}:`;
+  for (const key of panelFrameIds.keys()) {
+    if (key.startsWith(prefix)) panelFrameIds.delete(key);
+  }
+}
+// 主窗口重建时用来只清旧主窗口的 frame 映射（账号窗口的不能动）。
+let mainPanelFrameOwnerId = 0;
 // 主窗口是否被我们调成过半透明（= 已经吃上 WS_EX_LAYERED + LWA_ALPHA）。
 // ⚠️ 这个样式一旦加上，Electron 就**不会**再摘掉（native_window_views.cc 的
 //    SetOpacity 里没有 opacity===1 的清理分支）。而 LWA_ALPHA 与"真透明窗口"
@@ -1628,6 +1772,8 @@ let mainWindow = null;
 // ⚠️（2026-10-24 修）这行曾被合并 0.4.9 的补丁整段吃掉，而 `win:set-opacity`
 //    里仍在读写它 → 每次拖「整窗不透明度」滑条都 ReferenceError（读未声明变量）。
 let mainWinLayered = false;
+// 账号窗口各自是否已经吃过分层样式（WeakSet：窗口销毁自动回收，重建即“从未分层”）。
+const accountWinLayered = new WeakSet();
 let core = null;
 // 桌宠宿主（desktop-pet 插件激活后才真正有窗口；未装插件时是空壳，方法全部 no-op）。
 let desktopPetHost = null;
@@ -1644,9 +1790,45 @@ let widgetWindow = null;
  * 仅给当前 Electron 控制台窗口的同源 API 请求注入进程内随机凭据。
  * 凭据不进入 DOM、preload 或 renderer JS；外部脚本仍须使用用户配置的 server.token。
  */
+/**
+ * 2026-12-06（P2）：判断某个请求/页面是否真的是控制台文档本身。
+ *
+ * 只按 webContentsId 判"是本应用的窗口"还不够：同源插件面板可以把自己
+ * `top.location` 到 /plugin-panel/... 变成主框架，随后 fetch('/api/api-key')
+ * 就会拿到主框架注入的 rendererAuthToken。这里把"可信文档"收紧到控制台入口
+ * 和悬浮小窗自己的页面；面板页即使真的被导航成顶层，也拿不到全量 /api 令牌。
+ *
+ * @param {number} webContentsId
+ * @param {string} pathname
+ * @returns {boolean}
+ */
+function isTrustedConsoleDocument(webContentsId, pathname) {
+  const id = Number(webContentsId) || 0;
+  if (!id) return false;
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()
+      && mainWindow.webContents.id === id
+      && (pathname === '/' || pathname === '/index.html')) return true;
+    if (widgetWindow && !widgetWindow.isDestroyed()
+      && widgetWindow.webContents.id === id
+      && pathname === '/widget.html') return true;
+    for (const entry of accountRuntime.values()) {
+      if (entry.window && !entry.window.isDestroyed()
+        && entry.window.webContents.id === id
+        && (pathname === '/' || pathname === '/index.html')) return true;
+    }
+  } catch { /* 窗口销毁竞态 */ }
+  return false;
+}
+
+const consoleAuthTokens = new Map();   // origin -> renderer token（主窗口 + 所有账号窗口）
 function installConsoleRequestAuth(port, token) {
-  if (!token) return;
-  const origin = `http://127.0.0.1:${Number(port)}`;
+  if (!port || !token) return;
+  consoleAuthTokens.set(`http://127.0.0.1:${Number(port)}`, String(token));
+  const urls = [];
+  for (const origin of consoleAuthTokens.keys()) {
+    urls.push(`${origin}/api/*`, `${origin}/plugin-panel/*`);
+  }
   // 2026-11-19 修（修复轮复核发现）：过滤器必须覆盖 /plugin-panel/*。
   //   app.js 的 authorize 只认 x-console-token 头或 ?token= —— ① 2026-11-18 的
   //   P1-9 给 /plugin-panel/<id>/@data/… 加了 authorize，但这里的过滤器只匹配
@@ -1656,7 +1838,7 @@ function installConsoleRequestAuth(port, token) {
   //   没有这条过滤规则面板 HTML 本身都会 403。放宽的只是 URL 前缀 —— frame
   //   窗口归属 / 请求目标同源两道校验保留（frame 来源校验见下方 2026-11-24 说明）。
   session.defaultSession.webRequest.onBeforeSendHeaders(
-    { urls: [`${origin}/api/*`, `${origin}/plugin-panel/*`] },
+    { urls },
     (details, callback) => {
       const requestHeaders = { ...(details.requestHeaders || {}) };
       try {
@@ -1677,7 +1859,10 @@ function installConsoleRequestAuth(port, token) {
             && details.webContentsId === mainWindow.webContents.id)
           || (widgetWindow
             && !widgetWindow.isDestroyed()
-            && details.webContentsId === widgetWindow.webContents.id);
+            && details.webContentsId === widgetWindow.webContents.id)
+          || [...accountRuntime.values()].some((e) => e.window
+            && !e.window.isDestroyed()
+            && details.webContentsId === e.window.webContents.id);
         // 2026-11-28 修（P1）：控制台令牌只注入主框架的 /api 请求。
         //   插件面板是同源子框架，旧实现把同一个令牌也注入给它的 /api 请求 ——
         //   任意面板 JS 都能读 /api/api-key、改配置、重置数据。现在子框架只允许
@@ -1688,20 +1873,1922 @@ function installConsoleRequestAuth(port, token) {
         //   处理 —— 否则恶意面板注册一个同源 worker 就能绕过子框架限制拿到 /api 令牌。
         //   主框架的 frame.parent 为 null；子框架非空。
         const fromSubframe = !details.frame || Boolean(details.frame.parent);
+        // 2026-12-06（P2）：同源面板不能借"把顶层导航到自己的页面"拿到主框架令牌。
+        //   主框架 /api 只注入给真正的控制台入口/悬浮窗；面板的 @data 额外要求
+        //   frame URL 里的 panel id 与目标 @data 的 id 一致（跨面板读取由 main 挡）。
+        const frameUrl = (() => { try { return details.frame?.url || ''; } catch { return ''; } })();
+        const framePath = (() => { try { return new URL(frameUrl).pathname; } catch { return ''; } })();
+        // 面板 iframe 必须是主框架的直接子框架：否则 A 面板可以再嵌一个 B 面板
+        // iframe，B 的 @data 请求 frame id 虽然匹配，但 A 同源可读 B 的 DOM。
+        const directPanelFrame = (() => {
+          try { return Boolean(details.frame?.parent) && !details.frame.parent.parent; } catch { return false; }
+        })();
+        const targetPanelId = panelIdFromUrl(pathName);
+        // 只信 navigation 事件记下的 routingId -> panel id；Referer/frame.url 都
+        // 能被同源 pushState 改写，不能作为 @data 的身份依据（Referer 只给服务端
+        // 做第二道宽松兜底）。
+        const sourcePanelId = directPanelFrame
+          ? panelFrameIdFor(details.webContentsId, details.frame?.processId, details.frame?.routingId)
+          : '';
+        const dataScopeOk = !isPanelDataPath(pathName)
+          || (fromSubframe
+            ? Boolean(targetPanelId) && sourcePanelId === targetPanelId
+            : isTrustedConsoleDocument(details.webContentsId, framePath));
         const injectAllowed = !fromSubframe
-          || pathName.startsWith('/plugin-panel/')
-          || pathName === '/api/plugin-tool';
-        if (isCurrentConsole && requestOrigin === origin && injectAllowed) {
+          ? isTrustedConsoleDocument(details.webContentsId, framePath)
+          : ((pathName.startsWith('/plugin-panel/') && dataScopeOk)
+            || pathName === '/api/plugin-tool');
+        const token = consoleAuthTokens.get(requestOrigin) || '';
+        if (isCurrentConsole && token) {
+          // 2026-12-04（NEW-01）：原来只做到"不注入"，漏了面板**自带头**这条。
+          //   插件面板与主控制台同源，能直接读到 sessionStorage 里的控制台令牌
+          //   （点过「换一把」后那里是真值），再自带 x-console-token 请求
+          //   /api/api-key 就能越权读明文 Key、重置数据、导入可执行 JS。
+          //   所以子框架的非白名单请求必须**显式剥离**该头，而不只是跳过注入。
           for (const key of Object.keys(requestHeaders)) {
             if (key.toLowerCase() === 'x-console-token') delete requestHeaders[key];
           }
-          requestHeaders['x-console-token'] = token;
+          if (injectAllowed) requestHeaders['x-console-token'] = token;
         }
       } catch { /* malformed/non-console requests are left untouched */ }
       callback({ requestHeaders });
     }
   );
 }
+// ── 多账号池（2026-12-11）─────────────────────────────────────────────────
+// 从早期 POC（写死单个 acct_2 / profile=2 / 端口 3410）升级为动态账号池：
+//   · 主账号固定 id='main'、profile=0，跑在主进程（core + mainWindow）。
+//   · 其余账号 id='acct-N'（N=2..10），每个独立 profile / data-N / 端口 / worker / 窗口。
+//   · 注册表 accounts.json 持久化"已添加哪些账号"，重启后按表恢复；上限 10 个。
+//   · 每个账号以 headless Node worker 后台运行，独立窗口预加载，切号只 show/hide。
+const MAIN_ACCOUNT_ID = 'main';
+const MAX_ACCOUNTS = 10;
+const ACCOUNTS_FILE = 'accounts.json';
+// 探活必须连续失败多次才降级：localhost worker 偶尔一次 1.5s 超时/杀软扫描
+// 不能让正在跑的账号变成 UI 里的“异常”，更不能让用户误以为可以再启动一份。
+const PROBE_FAIL_THRESHOLD = 3;
+// 单账号停止时给 worker 的优雅落盘窗口（/api/app/quit 返回后等待进程真正退出）。
+// 旧实现 1.2s/1.6s 对会话索引/存档 flush 太短，Windows 上等于直接 taskkill。
+const ACCOUNT_STOP_GRACE_MS = 5000;
+
+// 运行期账号表：id -> { id, profile, name, worker, workerPort, workerToken,
+//   workerState, spawnedByUs, selfId, nickname, window, windowPort, startPromise,
+//   windowPromise, everOnline, autoStart, paused, wsUrl, httpUrl }
+const accountRuntime = new Map();
+let activeConsoleWindow = null;  // 当前可见的控制台窗口
+let activeAccountId = MAIN_ACCOUNT_ID;
+let accountSwitchGen = 0;        // 切号代次：慢启动期间切回旧号，旧请求不得再抢窗口
+
+function pocMainDataDir() {
+  return process.env.QQ_AGENT_DATA_DIR
+    ? path.resolve(process.env.QQ_AGENT_DATA_DIR)
+    : path.join(app.getAppPath(), 'data');
+}
+function accountDataDir(profile) {
+  return Number(profile) === 0 ? pocMainDataDir() : `${pocMainDataDir()}-${Number(profile)}`;
+}
+function accountPort(profile) {
+  // 与 src/profile.js 的 portOffset 口径一致：主 3210，N 号 3210 + N*100。
+  return 3210 + Number(profile) * 100;
+}
+function accountProtocolPorts(profile) {
+  const off = Number(profile) * 100;
+  return { http: 3000 + off, ws: 3001 + off, webui: 5099 + off };
+}
+
+/** 从 data-N/config.json 读协议端端点（只回 URL，不碰令牌）。 */
+function accountProtocolEndpoints(profile) {
+  try {
+    const file = path.join(accountDataDir(profile), 'config.json');
+    const cfg = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+    return {
+      wsUrl: String(cfg?.protocol?.wsUrl || ''),
+      httpUrl: String(cfg?.protocol?.httpUrl || ''),
+      webuiPort: Number(cfg?.protocol?.webuiPort) || accountProtocolPorts(profile).webui
+    };
+  } catch {
+    return { wsUrl: '', httpUrl: '', webuiPort: accountProtocolPorts(profile).webui };
+  }
+}
+
+/** 调某个账号 worker 的本地 API（只用它自己的 port/token）。 */
+async function workerFetch(entry, apiPath, { method = 'GET', body, timeoutMs = 2500 } = {}) {
+  if (!entry || !entry.workerPort || !entry.workerToken) throw new Error('worker 未就绪');
+  const headers = { 'x-console-token': entry.workerToken };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  const res = await fetch(`http://127.0.0.1:${entry.workerPort}${apiPath}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!res.ok) {
+    const message = data?.error || data?.hint || `HTTP ${res.status}`;
+    throw new Error(String(message));
+  }
+  return data;
+}
+
+/**
+ * 单次 worker 状态请求（不修改 entry 状态）。
+ * probeAccount 用它做正常探活；stopAccount 用它做“停止后是否真的死了”的最终确认。
+ * 失败原因只回文本，不抛：调用方需要区分 401 / dataDir 不匹配 / 超时并展示。
+ */
+async function workerStatusSnapshot(entry, timeoutMs = 1500) {
+  if (!entry || !entry.workerPort || !entry.workerToken) {
+    return { ok: false, reachable: false, ours: false, error: '未找到 console-port/console-token' };
+  }
+  try {
+    const res = await fetch(`http://127.0.0.1:${entry.workerPort}/api/status`, {
+      headers: { 'x-console-token': entry.workerToken },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    // HTTP 401/403 也说明端口上有人应答，但**不能证明**应答者就是本账号 worker
+    // （可能是别的服务，或 worker 已轮换令牌）。停止最终确认只能把它当 reachable，
+    // 不能当 ours；否则端口被占时 stop 会永远 busy，remove 也跟着卡死。
+    if (!res.ok) return { ok: false, reachable: true, ours: false, error: `HTTP ${res.status}` };
+    const data = await res.json();
+    const want = path.resolve(accountDataDir(entry.profile)).toLowerCase();
+    const got = String(data.dataDir || '').toLowerCase();
+    if (got && got !== want) {
+      return { ok: false, reachable: true, ours: false, error: 'dataDir 不匹配' };
+    }
+    // 旧版 worker 可能没有 dataDir：探活仍按成功处理（避免误判成死亡后重复 spawn），
+    // 但身份无法证明，ours 为 false，停止确认只能依赖自己的 child / 锁 PID。
+    return { ok: true, reachable: true, ours: got === want, data };
+  } catch (error) {
+    const message = error?.name === 'TimeoutError' ? '探活超时' : (error?.message || String(error));
+    return { ok: false, reachable: false, ours: false, error: String(message).slice(0, 200) };
+  }
+}
+
+/**
+ * 停止的最终存活判定：只认三种“确定是本账号”的证据。
+ *   · 本进程手里仍活着的 child（exitCode === null）
+ *   · 锁文件里的 PID 仍活着（accountLockPid 已核对镜像名，PID 复用不算）
+ *   · /api/status 返回 200 且 dataDir 与本账号匹配（ours === true）
+ * 端口上“有人应答”(reachable) 不算：401/403、dataDir 不匹配都可能是别的进程。
+ * 取舍：401 且 child/锁都证明不了时按“已停”放行，宁可少判活也不让 remove
+ * 永久卡死；代价是“收养的 worker 恰好丢了锁文件、令牌又被轮换”的极端场景
+ * 可能漏判（正常收养流程会保留锁文件）。
+ */
+function stopTargetStillAlive({ child, status, lockAlive } = {}) {
+  if (child && child.exitCode === null) return true;
+  if (status && status.ours === true) return true;
+  return lockAlive === true;
+}
+
+/**
+ * 某个窗口属于哪个账号 profile。
+ * 桌面 IPC（打开协议端控制台、日志目录、背景图）必须按**发起窗口**算，
+ * 不能按主进程的 activeAccountId 猜：切号瞬间、两个窗口同时存在时都会串到
+ * 另一个账号的数据/端口上。
+ */
+function accountProfileForWindow(win) {
+  if (win && mainWindow && !mainWindow.isDestroyed() && win === mainWindow) return 0;
+  for (const entry of accountRuntime.values()) {
+    if (entry.window && !entry.window.isDestroyed() && entry.window === win) return entry.profile;
+  }
+  // 拿不到窗口（启动早期/已销毁）时退回当前账号，至少不会永远指向主账号。
+  const active = accountRuntime.get(activeAccountId);
+  return active ? active.profile : 0;
+}
+
+/** 协议端 WebUI 地址：端口必须按账号 profile 偏移，不能用主进程的 env（恒 0）。 */
+function protocolConsoleUrl(which, profile) {
+  const off = Number(profile) * 100;
+  switch (String(which || '')) {
+    case 'snowluma': return `http://localhost:${5099 + off}`;
+    case 'napcat': return `http://127.0.0.1:${6099 + off}/webui`;
+    default: return '';
+  }
+}
+function pocSleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
+function pocReadText(file) {
+  try { return String(fs.readFileSync(file, 'utf8')).trim(); } catch { return ''; }
+}
+function pocLog(message) {
+  try { logKey('accounts', message); } catch { /* 日志失败不影响主链路 */ }
+}
+function killPidTree(pid) {
+  if (!pid) return;
+  try {
+    const child = spawn('taskkill', ['/pid', String(pid), '/t', '/f'], {
+      windowsHide: true,
+      stdio: 'ignore'
+    });
+    child.on?.('error', () => {});
+    child.unref?.();
+  } catch { /* ignore */ }
+}
+
+function waitChildExit(child, ms) {
+  if (!child || child.exitCode !== null) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, ms);
+    child.once('exit', () => { clearTimeout(timer); resolve(); });
+  });
+}
+
+/**
+ * 收养的 worker 没有 child 句柄，停止时只能按 qq-agent.lock 里的 PID 强杀。
+ * 硬崩溃留下的陈旧锁 + Windows 把 PID 复用给无关进程时，直接 taskkill 会误杀
+ * 用户别的程序。锁里记了进程镜像名，先核对；查不到镜像名（tasklist 失败）
+ * 时退回旧行为，宁可多杀一次自家 worker，也不把“停止账号”变成永久卡住。
+ */
+function accountLockPid(profile) {
+  try {
+    const raw = pocReadText(path.join(accountDataDir(profile), 'qq-agent.lock'));
+    if (!raw) return 0;
+    let lock = null;
+    try { lock = JSON.parse(raw); } catch { lock = null; }
+    // 兼容 v1 纯 PID 文本：JSON.parse('123') 是 number，不能当对象取 .pid。
+    if (!lock || typeof lock !== 'object') lock = { pid: Number(raw) || 0 };
+    const pid = Number(lock?.pid) || 0;
+    if (!pid || pid === process.pid) return 0;
+    const want = String(lock?.image || '').trim().toLowerCase();
+    if (want) {
+      const image = processImageName(pid);
+      if (image && image !== want) return 0;   // PID 已被无关程序复用
+    }
+    return pid;
+  } catch { return 0; }
+}
+
+/** 锁文件里的 PID 是否还活着（accountLockPid 已做镜像名核对）。 */
+function accountLockPidAlive(profile) {
+  const pid = accountLockPid(profile);
+  return Boolean(pid && isProcessAlive(pid));
+}
+
+// 账号“曾真的连上过 OneBot（接过 QQ）”的唯一真源：data-N 目录里的标记文件。
+// 不靠注册表字段，也不靠 config 里有没有配置 —— 点 + 新建、填了协议端但一次
+// 都没连上，都还是空壳。只有 probeAccount 亲眼看到 connected 才落这个文件。
+function accountEverOnlineFile(profile) {
+  return path.join(accountDataDir(profile), '.ever-online');
+}
+function accountEverOnline(profile) {
+  try { return fs.existsSync(accountEverOnlineFile(profile)); } catch { return false; }
+}
+
+// ── 账号注册表（accounts.json）────────────────────────────────────────────
+// 只存 id / name / profile / autoStart；worker 状态、登录态一律现场探测，不落盘。
+// 最近一次损坏/读失败要跨启动保留给 UI 横幅：损坏在 init 时就被修复成空表，
+// 之后 registry-status 再读已经是正常文件，若不缓存就永远看不到“曾经损坏”。
+let accountRegistryIssue = null;
+// 启动时注册表读失败（文件被占用/磁盘错误）：本次只加载主账号。后续
+// registry-status 读到文件恢复可读时补载一次（只 ensureRuntime，不启动 worker）。
+let accountRegistryLoadFailed = false;
+let accountRegistryReloading = false;
+function accountRegistryFile() {
+  return path.join(pocMainDataDir(), ACCOUNTS_FILE);
+}
+
+/**
+ * 读注册表并区分「文件不存在 / 内容损坏 / 读失败」。
+ * 旧实现把所有异常都吞成 []，下一次 add/remove/rename 就会拿空表覆盖原文件 ——
+ * 杀毒软件/编辑器短暂独占（EBUSY/EPERM）或磁盘错误都能把用户其它账号全部抹掉。
+ * 现在：
+ *   · ENOENT      → ok + missing（唯一允许运行 data-2 迁移的状态）
+ *   · 解析/形状坏 → 备份原文件、写回显式空表、ok + corrupt（不再当成“缺失”）
+ *   · 读失败      → ok:false，调用方必须放弃本次修改，绝不能写盘
+ */
+function readAccountRegistryDetailed() {
+  const file = accountRegistryFile();
+  let buf;
+  try {
+    buf = fs.readFileSync(file);
+  } catch (error) {
+    if (error?.code === 'ENOENT') {
+      return { ok: true, rows: [], missing: true, corrupt: false, backup: '', error: '' };
+    }
+    const reason = error?.code || 'read';
+    accountRegistryIssue = { kind: 'read', corrupt: false, backup: '', error: String(reason), at: Date.now() };
+    return {
+      ok: false, rows: [], missing: false, corrupt: false,
+      reason, backup: '', error: String(reason)
+    };
+  }
+  // 用户可能用记事本改过注册表：UTF-8 / UTF-16 LE / UTF-16 BE 的 BOM 都要认。
+  // 旧实现只把 utf8 解码后的 \uFEFF 去掉，UTF-16 文件会被当成“损坏”并清空。
+  let text;
+  try {
+    if (buf.length >= 2 && buf[0] === 0xFF && buf[1] === 0xFE) {
+      text = buf.toString('utf16le');
+    } else if (buf.length >= 4 && buf.length % 2 === 0 && buf[0] === 0xFE && buf[1] === 0xFF) {
+      buf.swap16();
+      text = buf.toString('utf16le');
+    } else {
+      text = buf.toString('utf8');
+    }
+  } catch {
+    text = buf.toString('utf8');
+  }
+  text = String(text).replace(/^\uFEFF/, '');
+  const backupCorrupt = () => {
+    const stamp = `${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}`;
+    const backup = `${file}.corrupt-${stamp}`;
+    // 先复制再覆盖：写回失败时原坏文件还在，下次启动仍按“损坏”处理，
+    // 不会被误判成“注册表缺失”而触发 data-2 迁移。
+    let backedUp = false;
+    try { fs.copyFileSync(file, backup); backedUp = true; } catch { /* 备份失败不阻塞恢复 */ }
+    // 用当前运行期账号表重建，而不是直接写空：损坏可能发生在 App 已经加载了
+    // 5 个账号之后，直接写空会让下一次 add/remove 把仍在运行的账号从注册表里
+    // 永久抹掉。启动早期 runtime 只有主账号，这时的行为仍是“显式空表”。
+    const recovered = [...accountRuntime.values()]
+      .filter((entry) => entry && entry.profile !== 0)
+      .sort((a, b) => a.profile - b.profile)
+      .map(({ id, profile, name, autoStart }) => {
+        const row = { id, profile, name: String(name || `账号 ${profile}`) };
+        if (autoStart === false) row.autoStart = false;
+        return row;
+      });
+    const recoveredOk = atomicWriteJson(file, { version: 1, accounts: recovered });
+    accountRegistryIssue = {
+      kind: 'corrupt', corrupt: true, backup: backedUp ? backup : '',
+      error: recoveredOk ? '' : 'restore-failed', at: Date.now()
+    };
+    pocLog(`账号注册表损坏，已备份为 ${backup} 并从运行期恢复 ${recovered.length} 个账号`
+      + (recoveredOk ? '' : '（写回失败，保留原文件）'));
+    if (!recoveredOk) {
+      // 写回失败时原坏文件还在，不能给调用方一个“空表可写”的假基线：
+      // 明确 ok:false 让 add/rename/remove 放弃本次修改；rows 仍返回内存里
+      // 已恢复的行，任何无意的后续写盘也不会把其它账号抹掉。
+      return {
+        ok: false, rows: recovered, missing: false, corrupt: true,
+        backup: backedUp ? backup : '',
+        error: 'restore-failed'
+      };
+    }
+    return {
+      ok: true, rows: recovered, missing: false, corrupt: true,
+      backup: backedUp ? backup : '',
+      error: ''
+    };
+  };
+  let data;
+  try {
+    // 用户可能用记事本改过注册表，Windows 记事本会加 UTF-8 BOM；
+    // JSON.parse 见到 BOM 直接抛，账号会全部消失。
+    data = JSON.parse(String(text).replace(/^\uFEFF/, ''));
+  } catch {
+    return backupCorrupt();
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.accounts)) {
+    return backupCorrupt();
+  }
+  const rows = data.accounts;
+  const seen = new Set([0]);
+  const out = [];
+  for (const row of rows) {
+    const profile = Number(row?.profile);
+    const id = String(row?.id || '');
+    // profile 2..MAX_ACCOUNTS（含）：主账号占 profile 0，子账号共 MAX_ACCOUNTS-1 个。
+    if (!Number.isInteger(profile) || profile < 2 || profile > MAX_ACCOUNTS) continue;
+    if (seen.has(profile) || !/^acct-\d+$/.test(id) || id !== `acct-${profile}`) continue;
+    seen.add(profile);
+    // 名字来自用户可手改的文件：清控制字符/折行并截断，避免写进窗口标题或日志。
+    const name = String(row?.name ?? '')
+      .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 24);
+    out.push({
+      id, profile,
+      name: name || `账号 ${profile}`,
+      // everOnline 以标记文件为准：注册表里残留的旧字段不再可信
+      // （旧实现点 + 就写 true，导致一堆空壳被当成真账号显示）。
+      everOnline: accountEverOnline(profile),
+      // 默认跟随主程序开机自启；用户可在托盘里单独关掉某个账号。
+      autoStart: row.autoStart !== false
+    });
+  }
+  // 按 profile 升序：账号牌堆、+ 号复用都按 2、3、4… 走，不会因为
+  // 早期迁移把 data-2 放到文件末尾就出现“3、4、2”这种反直觉顺序。
+  out.sort((a, b) => a.profile - b.profile);
+  // 读失败是瞬时状态：本次读取成功即清掉 read 横幅；损坏恢复的横幅保留到
+  // 用户成功写一次注册表或重启（否则 init 修复后 UI 永远看不到曾经损坏）。
+  if (accountRegistryIssue && accountRegistryIssue.kind === 'read') accountRegistryIssue = null;
+  return { ok: true, rows: out, missing: false, corrupt: false, backup: '', error: '' };
+}
+function readAccountRegistry() {
+  return readAccountRegistryDetailed().rows;
+}
+/**
+ * 给 UI 的注册表健康状态：文件当下正常但启动时曾损坏并自动恢复，也要如实上报，
+ * 否则用户永远看不到“账号列表曾经损坏、已恢复”的提示。
+ */
+function accountRegistryStatus() {
+  const reg = readAccountRegistryDetailed();
+  // 启动读失败后的自愈：此刻文件已可读，补一次运行期加载（不自动启动 worker）。
+  // 用刚读到的 reg 直接补载，避免再读一次文件，也不存在状态读取的递归。
+  if (reg.ok && accountRegistryLoadFailed) {
+    reloadAccountRuntimeAfterRegistryRecovery(reg);
+  }
+  const issue = accountRegistryIssue && accountRegistryIssue.kind === 'corrupt' ? accountRegistryIssue : null;
+  return {
+    ok: reg.ok === true,
+    missing: reg.missing === true,
+    corrupt: reg.corrupt === true || !!issue,
+    backup: String(reg.backup || issue?.backup || ''),
+    error: reg.ok ? String(issue?.error || '') : String(reg.error || reg.reason || 'read')
+  };
+}
+function writeAccountRegistry(rows) {
+  try {
+    const file = accountRegistryFile();
+    // 落盘也保持 profile 升序：否则“读取时排序”只修了内存，文件里仍是
+    // 3、4、2，下次迁移/手工编辑很容易又带回反直觉顺序。
+    const sorted = [...rows]
+      .sort((a, b) => Number(a.profile) - Number(b.profile))
+      // 注册表只存身份 + 自启开关；everOnline 只认 .ever-online 标记文件，
+      // 不能把旧字段写回去让下一个人误以为它可信。
+      .map(({ id, profile, name, autoStart }) => {
+        const row = { id, profile, name };
+        // 默认 true 不落盘，保持文件干净；只有用户明确关掉才写 false。
+        if (autoStart === false) row.autoStart = false;
+        return row;
+      });
+    const ok = atomicWriteJson(file, { version: 1, accounts: sorted });
+    if (!ok) pocLog(`写账号注册表失败：${file}`);
+    else accountRegistryIssue = null;
+    return ok;
+  } catch (error) {
+    pocLog(`写账号注册表失败：${error?.message || error}`);
+    return false;
+  }
+}
+// 主程序实例的 data-2 是老 POC 留下的账号：首次升级时迁移进注册表，不丢配置。
+// ⚠️ 只在 accounts.json **不存在** 时迁移。文件存在但 accounts: [] 是用户明确的
+// “清空账号表”决定，不能被 data-2 的历史目录重新复活；损坏文件也会先写回显式空表。
+function migrateLegacyAccounts(rows, { registryMissing = false } = {}) {
+  try {
+    if (!registryMissing) return rows;
+    if (rows.some((r) => r.profile === 2)) return rows;
+    const legacy = accountDataDir(2);
+    if (!fs.existsSync(path.join(legacy, 'config.json'))) return rows;
+    // 配置里有 wsUrl/token 不代表真的连上过 QQ，只有 .ever-online 标记才算；
+    // 没有标记就是空壳（用户点 + 会复用再现场启动）。不能一律写 false ——
+    // 老 data-2 若已经留下标记，迁移后当次启动就该按已登录账号自动拉起。
+    const next = [{ id: 'acct-2', profile: 2, name: '账号 2', everOnline: accountEverOnline(2) }, ...rows];
+    if (writeAccountRegistry(next)) pocLog('已把 data-2 迁移为账号 2（空壳，待登录）');
+    else pocLog('data-2 迁移写账号注册表失败：本次只在内存中保留，重启后可能再次尝试');
+    return next;
+  } catch { return rows; }
+}
+function ensureRuntime(id, profile, name, everOnline, autoStart) {
+  let entry = accountRuntime.get(id);
+  if (!entry) {
+    entry = {
+      id, profile, name, worker: null, workerPort: 0, workerToken: '',
+      workerState: profile === 0 ? 'running' : 'stopped', spawnedByUs: false,
+      selfId: '', nickname: '', window: null, windowPort: 0, startPromise: null,
+      windowPromise: null, everOnline: everOnline === true, logStream: null,
+      // startEpoch：每次启动/停止都 +1。停止时先作废在途启动，避免 stop 返回后
+      // 旧启动流程又把 worker 拉起来（孤儿进程 + 数据目录被改名后又被重建）。
+      // stopping：停止过程进行中；此时任何新的 start/切号都必须被拒绝，否则
+      // 新 worker 会在 stop 清空 entry.worker 时被当成旧进程丢掉引用（孤儿）。
+      startEpoch: 0, stopEpoch: 0, stopping: false, removing: false,
+      // 探活代次/连续失败/最近成功：一次超时不能降级在线状态；成功必须能
+      // 覆盖/作废更早发出的失败响应。
+      probeSeq: 0, probeAppliedSeq: 0, probeFailures: 0, probeError: '',
+      lastLiveAt: 0, lastProbeFailAt: 0,
+      autoStart: autoStart !== false, paused: false, wsUrl: '', httpUrl: ''
+    };
+    accountRuntime.set(id, entry);
+  } else {
+    entry.name = name;
+    if (everOnline === true) entry.everOnline = true;
+    if (typeof autoStart === 'boolean') entry.autoStart = autoStart;
+  }
+  return entry;
+}
+function initAccountRuntime(preloaded) {
+  ensureRuntime(MAIN_ACCOUNT_ID, 0, '主账号', true, true);
+  const reg = preloaded || readAccountRegistryDetailed();
+  if (!reg.ok) {
+    // 读失败（文件被锁/磁盘错误）时不能拿空表去迁移或写盘：那会把注册表抹掉。
+    accountRegistryLoadFailed = true;
+    pocLog(`读取账号注册表失败（${reg.reason}），本次不加载子账号，也不迁移/写盘`);
+    return false;
+  }
+  for (const row of migrateLegacyAccounts(reg.rows, { registryMissing: reg.missing })) {
+    ensureRuntime(row.id, row.profile, row.name, row.everOnline, row.autoStart !== false);
+  }
+  accountRegistryLoadFailed = false;
+  return true;
+}
+
+/**
+ * 启动读失败后的补载：只 ensureRuntime / 迁移校验，绝不 startAccount/spawn。
+ * 用状态读取刚拿到的 reg，避免中间文件再变化导致“状态说读成功、运行期却没加载”。
+ * 返回是否完成了一次补载；标志已清或正在补载时直接 no-op（防止递归/重复加载）。
+ */
+function reloadAccountRuntimeAfterRegistryRecovery(reg) {
+  if (!accountRegistryLoadFailed || accountRegistryReloading) return false;
+  accountRegistryReloading = true;
+  try {
+    if (!initAccountRuntime(reg)) return false;   // 又读失败：保留标志，下次轮询再试
+    accountRegistryLoadFailed = false;
+    try {
+      if (typeof notifyAccountsChanged === 'function') notifyAccountsChanged();
+    } catch { /* 列表通知失败不影响已加载的账号 */ }
+    return true;
+  } finally {
+    accountRegistryReloading = false;
+  }
+}
+
+// 账号真的连上 OneBot 后落标记文件，之后重启才会自动拉起它、UI 才会给它留牌位。
+function markAccountOnline(entry) {
+  // removing：移除流程已经把 data-N 改名隔离，此时在途探针若再写 .ever-online
+  // 会把刚隔离掉的目录重新 mkdir 出来（数据目录“复活”）。
+  if (!entry || entry.profile === 0 || entry.everOnline || entry.removing) return;
+  entry.everOnline = true;
+  try {
+    const file = accountEverOnlineFile(entry.profile);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, new Date().toISOString(), 'utf8');
+  } catch { /* 落盘失败下次连上再补 */ }
+}
+// 主账号条目必须尽早存在：isConsoleFrame / 导航白名单 / UI_BG_DIR 等
+// 在主窗口建好前就会读 accountRuntime。worker 子进程不需要账号池。
+if (!process.env.QQ_AGENT_ACCOUNT_WORKER) ensureRuntime(MAIN_ACCOUNT_ID, 0, '主账号');
+
+/** 首次启动创建 data-N/config.json：只复制模型/人设，不复制群、记忆、存档。 */
+function ensureAccountConfig(entry) {
+  const dir = accountDataDir(entry.profile);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'config.json');
+  if (fs.existsSync(file)) return;
+  const main = core?.getConfig?.() || {};
+  const clone = (key) => {
+    try { return main[key] === undefined ? undefined : JSON.parse(JSON.stringify(main[key])); }
+    catch { return undefined; }
+  };
+  const pp = accountProtocolPorts(entry.profile);
+  const next = {
+    api: clone('api'),
+    providers: clone('providers'),
+    dshProviderKeys: clone('dshProviderKeys'),
+    providersImported: main.providersImported,
+    providersSourceYaml: main.providersSourceYaml,
+    modelPrices: clone('modelPrices'),
+    persona: clone('persona'),
+    webSearch: clone('webSearch'),
+    allow: { groups: [], private: [] },
+    deny: { groups: [], private: [] },
+    onboarding: { seen: true, version: 2 },
+    // 新账号未接 QQ 前不要后台烧 token/流量：关掉缓存预热、主动发言、
+    // 更新检查和匿名遥测。
+    cacheWarm: { enabled: false },
+    proactive: { enabled: false },
+    update: { disabled: true },
+    telemetry: { enabled: false },
+    server: { port: accountPort(entry.profile), token: '' },
+    protocol: {
+      wsUrl: `ws://127.0.0.1:${pp.ws}`,
+      httpUrl: `http://127.0.0.1:${pp.http}`,
+      accessToken: '',
+      httpAccessToken: '',
+      launcher: { dir: '', autoLaunch: false }
+    },
+    autoReply: { enabled: true }
+  };
+  for (const key of Object.keys(next)) {
+    if (next[key] === undefined) delete next[key];
+  }
+  fs.writeFileSync(file, JSON.stringify(next, null, 2), 'utf8');
+  pocLog(`已创建 ${file}（只复制模型/人设，群与记忆为空）`);
+}
+
+/** 探活失败：只在仍是同一代且没有更晚的成功时累计；child 活着不降级。 */
+function applyProbeFailure(entry, probeId, startedAt, startEpochAtProbe, stopEpochAtProbe, message) {
+  if (!entry || entry.profile === 0 || entry.removing || entry.stopping) return;
+  if (entry.startEpoch !== startEpochAtProbe || entry.stopEpoch !== stopEpochAtProbe) return;
+  // 更晚的探活已经成功：这次失败是迟到的，不能覆盖 live。
+  if (probeId < (entry.probeAppliedSeq || 0)) return;
+  if ((entry.lastLiveAt || 0) >= startedAt) return;
+  entry.probeError = String(message || '探活失败').slice(0, 200);
+  entry.lastProbeFailAt = Date.now();
+  entry.probeFailures = Math.min(99, (entry.probeFailures || 0) + 1);
+  const childAlive = Boolean(entry.worker && entry.worker.exitCode === null);
+  if (childAlive) {
+    // 进程还在：只记录错误，不把 online/running 降级（最多把旧 error 恢复成 running）。
+    if (entry.workerState === 'error' || entry.workerState === 'stopped') entry.workerState = 'running';
+    return;
+  }
+  if ((entry.workerState === 'online' || entry.workerState === 'running')
+    && entry.probeFailures >= PROBE_FAIL_THRESHOLD) {
+    entry.workerState = 'error';
+  }
+}
+
+/** 读 worker 的 console-port/console-token，并请求它的 /api/status。 */
+async function probeAccount(entry) {
+  if (!entry || entry.profile === 0 || entry.removing) return null;
+  const startEpochAtProbe = entry.startEpoch || 0;
+  const stopEpochAtProbe = entry.stopEpoch || 0;
+  const probeId = (entry.probeSeq || 0) + 1;
+  entry.probeSeq = probeId;
+  const startedAt = Date.now();
+  const dir = accountDataDir(entry.profile);
+  // 每次都从文件读：用户点过“重新生成控制台令牌”后内存里的旧 token 会一直 401。
+  const fileToken = pocReadText(path.join(dir, 'console-token'));
+  const filePort = pocReadText(path.join(dir, 'console-port'));
+  const nextPort = Number(filePort) || entry.workerPort || accountPort(entry.profile);
+  const authChanged = Boolean(fileToken) && (fileToken !== entry.workerToken || nextPort !== entry.workerPort);
+  if (fileToken) entry.workerToken = fileToken;
+  if (filePort) entry.workerPort = nextPort;
+  if (!entry.workerPort) entry.workerPort = accountPort(entry.profile);
+  // 令牌/端口变化时注册进同一个 webRequest 注入表；主窗口 origin 不会被顶掉。
+  if (authChanged) installConsoleRequestAuth(entry.workerPort, entry.workerToken);
+  if (!entry.workerToken || !entry.workerPort) {
+    applyProbeFailure(entry, probeId, startedAt, startEpochAtProbe, stopEpochAtProbe,
+      '未找到 console-port/console-token');
+    return null;
+  }
+  // 只发一次请求；失败原因保留给 listAccounts / UI，不再用 catch 静默吞掉。
+  const snap = await workerStatusSnapshot(entry, 1500);
+  // 探活期间可能开始停止/移除/新一轮启动：结果只适用于发起探测时的那一代，
+  // 否则旧响应会把刚停掉的账号又写回 online（收养 worker 没有 exit 事件时
+  // 界面会一直显示在线）。
+  if (entry.removing || entry.stopping
+    || entry.startEpoch !== startEpochAtProbe
+    || entry.stopEpoch !== stopEpochAtProbe) return null;
+  if (!snap.ok) {
+    applyProbeFailure(entry, probeId, startedAt, startEpochAtProbe, stopEpochAtProbe, snap.error);
+    return null;
+  }
+  const data = snap.data;
+  // 成功的探活必须能覆盖更早发出的失败响应，并清空连续失败计数。
+  entry.probeAppliedSeq = probeId;
+  entry.probeFailures = 0;
+  entry.probeError = '';
+  entry.lastLiveAt = Date.now();
+  // /api/status 的身份信息在 onebot.self 下：{ userId, nickname }。
+  // 旧实现读 onebot.selfId / onebot.nickname（这两个字段从未存在过），
+  // 子账号永远拿不到 QQ 号和昵称 —— 头像退化成首字、管理页一直显示“QQ 未登录”。
+  // 保留顶层 selfId/nickname 兜底，兼容以后状态接口再扁平化的可能。
+  const self = data.onebot?.self || {};
+  const selfId = String(self.userId || data.onebot?.selfId || '').trim();
+  if (selfId) entry.selfId = selfId;
+  const nickname = String(self.nickname || data.onebot?.nickname || '').trim();
+  if (nickname) entry.nickname = nickname;
+  entry.workerState = data.onebot?.connected ? 'online' : 'running';
+  entry.paused = data.paused === true;
+  entry.wsUrl = String(data.protocol?.wsUrl || '');
+  entry.httpUrl = String(data.protocol?.httpUrl || '');
+  if (data.onebot?.connected) markAccountOnline(entry);
+  return data;
+}
+
+/**
+ * 启动某个账号的 worker。优先收养已经在跑的 worker（重启/上次没杀干净），
+ * 否则 spawn 一个 headless Node worker；主账号（profile=0）无需启动。
+ */
+function startAccount(id) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry || entry.profile === 0) return Promise.resolve(!entry);
+  if (entry.removing || entry.stopping) return Promise.resolve(false);
+  if (entry.startPromise) return entry.startPromise;
+  // 每次启动分配一个代次；stop/remove 会把 startEpoch +1 作废在途启动。
+  const epoch = (entry.startEpoch || 0) + 1;
+  entry.startEpoch = epoch;
+  entry.startPromise = startAccountInner(entry, epoch).finally(() => { entry.startPromise = null; });
+  return entry.startPromise;
+}
+
+async function startAccountInner(entry, epoch) {
+  // 取消点：stop/remove/退出都会推进 startEpoch 或置 stopping/removing。旧实现
+  // 没有取消，stop 先把 worker/窗口收掉后，在途启动还能在 250ms 的等待里把它重建起来。
+  const canceled = () => entry.removing === true || entry.stopping === true
+    || entry.startEpoch !== epoch || quitting || shuttingDown;
+  if (canceled()) return false;
+  const dir = accountDataDir(entry.profile);
+  // 停用开关：data-N/.disabled 存在就不拉起，也不允许手动启动。
+  if (fs.existsSync(path.join(dir, '.disabled'))) {
+    entry.workerState = 'stopped';
+    return false;
+  }
+  if (entry.workerState === 'online' || entry.workerState === 'running') {
+    const data = await probeAccount(entry);
+    if (canceled()) return false;
+    if (data) return true;
+  }
+  if (await probeAccount(entry)) {
+    if (canceled()) return false;
+    entry.spawnedByUs = false;
+    return true;
+  }
+  if (canceled()) return false;
+  if (entry.worker && entry.worker.exitCode === null) {
+    // 已有活着的 child，但上面的探活没通过：不能直接 return true 假报“已启动”。
+    // 状态仍 online/running（短时失败）→ 启动请求视为已满足；已经降级/启动中
+    // → 返回 unreachable，让界面按失败处理，绝不并发再 spawn 第二个 worker。
+    if (entry.workerState === 'online' || entry.workerState === 'running') return true;
+    entry.workerState = 'error';
+    if (!entry.probeError) entry.probeError = 'worker 进程存在但无法连接（可能仍在启动或已挂起）';
+    pocLog(`账号 ${entry.profile} 启动不可达：${entry.probeError}`);
+    return false;
+  }
+
+  try {
+    ensureAccountConfig(entry);
+    fs.mkdirSync(path.join(dir, 'logs'), { recursive: true });
+  } catch (error) {
+    if (!canceled()) entry.workerState = 'error';
+    pocLog(`账号 ${entry.profile} 准备数据目录失败：${error?.message || error}`);
+    return false;
+  }
+  const logDir = path.join(dir, 'logs');
+  let logStream = null;
+  try {
+    logStream = fs.createWriteStream(path.join(logDir, 'worker.log'), { flags: 'a' });
+  } catch { /* 日志写不了也要能起 */ }
+  entry.logStream = logStream;
+
+  const env = { ...process.env };
+  env.ELECTRON_RUN_AS_NODE = '1';
+  env.QQ_AGENT_PROFILE = String(entry.profile);
+  env.QQ_AGENT_DATA_DIR = dir;
+  env.QQ_AGENT_PORT = String(accountPort(entry.profile));
+  env.QQ_AGENT_ACCOUNT_WORKER = '1';
+  // 主进程崩溃/被结束时不经过 before-quit/will-quit，worker 会变孤儿。
+  // 把父 PID 带过去，worker 自己每 5 秒探活，父进程没了就优雅退出。
+  env.QQ_AGENT_PARENT_PID = String(process.pid);
+  delete env.QQ_AGENT_RELAUNCH_CHILD;
+
+  entry.workerState = 'starting';
+  let child;
+  try {
+    child = spawn(process.execPath, [path.join(app.getAppPath(), 'src/server.js')], {
+      cwd: app.getAppPath(),
+      env,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe']
+    });
+  } catch (error) {
+    if (!canceled()) entry.workerState = 'error';
+    try { logStream?.end(); } catch { /* ignore */ }
+    if (entry.logStream === logStream) entry.logStream = null;
+    pocLog(`账号 ${entry.profile} spawn 失败：${error?.message || error}`);
+    return false;
+  }
+  entry.worker = child;
+  entry.spawnedByUs = true;
+  // 收掉这个启动尝试留下的进程引用：只有 entry.worker 仍是它时才清，避免
+  // 误清新一轮启动刚挂上的 child。
+  const reapChild = () => {
+    try { if (child.exitCode === null) killPidTree(child.pid); } catch { /* ignore */ }
+    if (entry.worker === child) entry.worker = null;
+  };
+  if (logStream) {
+    // 磁盘写满/权限变化时 WriteStream 会发 error；没有监听器会变成
+    // uncaughtException，把整个主进程带走。出错后必须把子进程的 stdout/stderr
+    // 重新 resume，否则管道背压会把 worker 的 console.log 卡死。
+    logStream.on('error', () => {
+      try {
+        child.stdout?.unpipe(logStream);
+        child.stderr?.unpipe(logStream);
+        child.stdout?.resume();
+        child.stderr?.resume();
+      } catch { /* ignore */ }
+    });
+    try {
+      child.stdout?.pipe(logStream);
+      child.stderr?.pipe(logStream);
+    } catch { /* ignore */ }
+  } else {
+    // 没有日志文件也必须把管道读空，否则 worker 输出多了会阻塞在 stdout 上。
+    try {
+      child.stdout?.resume();
+      child.stderr?.resume();
+    } catch { /* ignore */ }
+  }
+  let spawnError = null;
+  child.on('error', (error) => {
+    spawnError = error;
+    if (!entry.removing && entry.startEpoch === epoch) entry.workerState = 'error';
+    pocLog(`账号 ${entry.profile} 进程错误：${error?.message || error}`);
+  });
+  child.on('exit', (code, signal) => {
+    pocLog(`账号 ${entry.profile} 进程退出（code=${code ?? ''} signal=${signal || ''}）`);
+    if (entry.worker === child) {
+      entry.worker = null;
+      entry.workerState = code === 0 ? 'stopped' : 'error';
+    }
+  });
+  // close 在 stdio 全部结束后才触发，能保证最后几行日志落盘再关文件句柄。
+  child.on('close', () => {
+    try { logStream?.end(); } catch { /* ignore */ }
+    if (entry.logStream === logStream) entry.logStream = null;
+  });
+
+  // 等 worker 写出 console-port / console-token，再确认 /api/status 可访问。
+  let exitedCleanly = false;
+  for (let i = 0; i < 80; i += 1) {
+    await pocSleep(250);
+    if (canceled()) {
+      reapChild();
+      return false;
+    }
+    const port = pocReadText(path.join(dir, 'console-port'));
+    if (port) entry.workerPort = Number(port) || entry.workerPort;
+    const token = pocReadText(path.join(dir, 'console-token'));
+    if (token) entry.workerToken = token;
+    if (entry.workerPort && entry.workerToken) {
+      if (await probeAccount(entry)) {
+        if (canceled()) {
+          reapChild();
+          return false;
+        }
+        return true;
+      }
+    }
+    if (spawnError || child.exitCode !== null) {
+      exitedCleanly = !spawnError && child.exitCode === 0;
+      break;
+    }
+  }
+  if (canceled()) {
+    reapChild();
+    return false;
+  }
+  // 超时后不能把半死的 worker 留在后台：它既不给窗口用，又会占着端口/锁，
+  // 下一次 + 还会因为 worker 活着被误判成“可复用”。直接收掉，留给用户重试。
+  reapChild();
+  if (entry.startEpoch === epoch && !entry.removing) {
+    entry.workerState = exitedCleanly ? 'stopped' : 'error';
+  }
+  pocLog(exitedCleanly
+    ? `账号 ${entry.profile} 启动期间自行退出（code=0），未就绪`
+    : `账号 ${entry.profile} 启动超时：没有等到 console-port/console-token 或 /api/status`);
+  return false;
+}
+
+async function stopAccount(entry) {
+  if (!entry || entry.profile === 0) return { ok: true };
+  // stopping 闸门 + stopEpoch：停止期间任何新的 start/切号都会被拒绝；并发两次
+  // stop 只有最后一次负责清状态，先结束的那次不能把后一次刚挂上的 worker 清掉。
+  const stopToken = (entry.stopEpoch || 0) + 1;
+  entry.stopEpoch = stopToken;
+  entry.stopping = true;
+  // 先作废在途启动，再杀进程/拆窗口；否则 startAccountInner 可能在 stop 返回后
+  // 又把这个账号的 worker 拉起来（留下孤儿进程占着端口/锁）。
+  entry.startEpoch = (entry.startEpoch || 0) + 1;
+  const stopStartEpoch = entry.startEpoch;
+  const pendingStart = entry.startPromise;
+  const child = entry.worker;
+  try {
+    // 用户可能在运行中重新生成过控制台令牌/端口（或换版本重启过 worker）。
+    // 内存里的旧值会让 /api/app/quit 和最终确认一路 401，把本可停止的 worker
+    // 永远判成 busy。停止前按 data-N 的实际文件刷新一次（不信任其它来源）。
+    // 已 stopped 的条目不再刷新：残留的 console-port 可能已被别的服务占用。
+    if (entry.workerState !== 'stopped') {
+      const tokenNow = pocReadText(path.join(accountDataDir(entry.profile), 'console-token'));
+      const portNow = Number(pocReadText(path.join(accountDataDir(entry.profile), 'console-port')));
+      if (tokenNow) entry.workerToken = tokenNow;
+      if (Number.isInteger(portNow) && portNow > 0) entry.workerPort = portNow;
+    }
+    // 先请 worker 自己 app.stop() 落盘；Windows 的 child.kill/taskkill 都是强杀。
+    // 这里只等“请求被接收”，真正给 worker 的 touch 时间在下面 ACCOUNT_STOP_GRACE_MS。
+    if (entry.workerState !== 'stopped' && entry.workerPort && entry.workerToken) {
+      try {
+        await workerFetch(entry, '/api/app/quit', { method: 'POST', body: {}, timeoutMs: 2000 });
+      } catch { /* 旧 worker / 已退出：走下面的强杀兜底 */ }
+    }
+    const deadline = Date.now() + ACCOUNT_STOP_GRACE_MS;
+    if (child && child.exitCode === null) {
+      await waitChildExit(child, Math.max(1000, deadline - Date.now()));
+      if (child.exitCode === null) {
+        try { child.kill(); } catch { /* ignore */ }
+        await pocSleep(1000);
+        if (child.exitCode === null) killPidTree(child.pid);
+        // 强杀也要给它一点时间把 exitCode 写回来，别把仍在退出的进程误判成活。
+        if (child.exitCode === null) await waitChildExit(child, 800);
+      }
+    } else if (entry.workerPort) {
+      // 没有 child 句柄（收养的 worker，或本进程的 child 已退出但锁没清）：
+      // 轮询状态/锁 PID 直到真正退出，最长 ACCOUNT_STOP_GRACE_MS；不是固定睡 1.2s。
+      // 锁 PID 先做一次镜像名核对，避免 PID 已被无关程序复用时误杀。
+      const lockPid = accountLockPid(entry.profile);
+      while (Date.now() < deadline) {
+        const status = await workerStatusSnapshot(entry, 600);
+        const lockAlive = Boolean(lockPid && isProcessAlive(lockPid));
+        if (!status.reachable && !lockAlive) break;
+        await pocSleep(250);
+      }
+      const pid = accountLockPid(entry.profile) || lockPid;
+      if (pid && isProcessAlive(pid)) {
+        killPidTree(pid);
+        await pocSleep(900);
+      }
+    }
+    // 在途启动的取消检查点最多 250ms；等它真正收尾后再拆窗口，避免它刚建的
+    // 窗口在 stop 之后才挂到 entry.window 上变成收不掉的幽灵窗口。
+    if (pendingStart) {
+      await Promise.race([pendingStart.catch(() => {}), pocSleep(2000)]);
+    }
+    // 最终确认：child 仍活、HTTP 200 且 dataDir 匹配（ours）、或锁 PID 仍活，
+    // 三者任一都视为“停止未确认”。端口上有 401/403/别的服务应答不算本账号存活，
+    // 否则端口被占用时 remove 会被永久卡死；不能在这种情况下销毁窗口/隔离数据。
+    let alive = Boolean(child && child.exitCode === null);
+    if (!alive) {
+      const status = await workerStatusSnapshot(entry, 700);
+      const lockAlive = accountLockPidAlive(entry.profile);
+      alive = stopTargetStillAlive({ child, status, lockAlive });
+    }
+    if (alive) {
+      if (entry.stopEpoch === stopToken) {
+        entry.workerState = 'error';
+        entry.probeError = '停止未确认：worker 仍存活，请稍后重试';
+      }
+      return { ok: false, reason: 'busy', state: entry.workerState, alive: true };
+    }
+    // 已经有更新的一次 stop / 新启动接管：本次不能再清共享状态。
+    if (entry.stopEpoch !== stopToken || entry.startEpoch !== stopStartEpoch) {
+      return { ok: false, reason: 'busy', state: entry.workerState };
+    }
+    // 只有“仍然是最新一次 stop，且期间没有新 start”时才清状态。正常路径下
+    // stopping 闸门已经保证不会有新 start，这里是最后一道防孤儿兜底。
+    if (entry.stopEpoch === stopToken && entry.startEpoch === stopStartEpoch) {
+      // 先把 worker 日志流收掉：removeAccount 紧接着要 rename data-N，
+      // Windows 上还开着的 worker.log 句柄会让目录改名 EBUSY。
+      try { entry.logStream?.end(); } catch { /* ignore */ }
+      entry.logStream = null;
+      // 显式“停止账号”必须销毁窗口，不能走 close()：close 事件会被
+      // “关闭 = 隐藏到后台”的守卫 preventDefault，窗口没死，entry.window 又被置空，
+      // 下次启动会再建一个 —— 同一账号两个窗口（其中一个是永远收不掉的幽灵）。
+      try {
+        if (entry.window && !entry.window.isDestroyed()) entry.window.destroy();
+      } catch { /* ignore */ }
+      entry.window = null;
+      entry.windowPort = 0;
+      entry.worker = null;
+      entry.workerState = 'stopped';
+      entry.paused = false;
+      entry.probeError = '';
+      entry.probeFailures = 0;
+    }
+    return { ok: true, state: entry.workerState };
+  } finally {
+    if (entry.stopEpoch === stopToken) entry.stopping = false;
+  }
+}
+
+async function listAccounts() {
+  const out = [];
+  let mainCfg = {};
+  try { mainCfg = core?.getConfig?.() || {}; } catch { mainCfg = {}; }
+  const mainProtocol = {
+    wsUrl: String(mainCfg.protocol?.wsUrl || ''),
+    httpUrl: String(mainCfg.protocol?.httpUrl || ''),
+    webuiPort: accountProtocolPorts(0).webui
+  };
+  // 探活按账号并行：串行时 9 个账号里只要有几个 worker 已死，每个都要等满
+  // 1.5s 超时，管理页一次轮询能卡十几秒。并行最多也只等一轮超时。
+  const subEntries = [...accountRuntime.values()]
+    .filter((entry) => entry.profile !== 0)
+    .sort((a, b) => a.profile - b.profile);
+  await Promise.all(subEntries.map(async (entry) => {
+    if (entry.workerState === 'stopped' || entry.removing || entry.stopping) return;
+    // 降级/恢复统一由 probeAccount 的连续失败策略处理：一次超时不能把 live
+    // 账号打成 error，child 仍活着时更不能降级（只记录 probeError）。
+    await probeAccount(entry);
+  }));
+  // 主账号固定在前，其余按 profile 升序；UI 的牌堆顺序不跟注册表/Map 插入顺序走。
+  for (const entry of [...accountRuntime.values()].sort((a, b) => a.profile - b.profile)) {
+    if (entry.profile === 0) {
+      out.push({
+        id: entry.id, name: entry.name, profile: 0,
+        state: core?.onebot?.connected ? 'online' : (core ? 'running' : 'stopped'),
+        active: activeAccountId === entry.id,
+        selfId: String(core?.onebot?.selfId || ''),
+        nickname: String(core?.onebot?.selfInfo?.nickname || ''),
+        everOnline: true,
+        autoStart: !!mainCfg.server?.autoStart,
+        paused: core?.orchestrator?.paused === true,
+        busy: false, stopping: false, removing: false, starting: false,
+        probeError: '', probeFailures: 0,
+        wsUrl: mainProtocol.wsUrl,
+        httpUrl: mainProtocol.httpUrl,
+        webuiPort: mainProtocol.webuiPort
+      });
+    } else {
+      // 停着的账号也能在管理页看到自己的端点建议值（只读配置，不碰令牌）。
+      const endpoints = (!entry.wsUrl || !entry.httpUrl)
+        ? accountProtocolEndpoints(entry.profile) : null;
+      out.push({
+        id: entry.id, name: entry.name, profile: entry.profile, state: entry.workerState,
+        active: activeAccountId === entry.id,
+        selfId: entry.selfId, nickname: entry.nickname,
+        everOnline: entry.everOnline === true,
+        autoStart: entry.autoStart !== false,
+        paused: entry.paused === true,
+        busy: Boolean(entry.stopping || entry.removing),
+        stopping: entry.stopping === true,
+        removing: entry.removing === true,
+        starting: Boolean(entry.startPromise || entry.workerState === 'starting'),
+        probeError: entry.probeError || '',
+        probeFailures: Number(entry.probeFailures) || 0,
+        wsUrl: entry.wsUrl || endpoints?.wsUrl || '',
+        httpUrl: entry.httpUrl || endpoints?.httpUrl || '',
+        webuiPort: accountProtocolPorts(entry.profile).webui
+      });
+    }
+  }
+  return out;
+}
+
+function pocWindowBounds() {
+  const from = (activeConsoleWindow && !activeConsoleWindow.isDestroyed()) ? activeConsoleWindow : mainWindow;
+  return (from && !from.isDestroyed()) ? from.getBounds() : null;
+}
+
+/**
+ * 子账号的常驻窗口（每个账号一个）：启动后预加载一次，之后切号只 show/hide。
+ * 不再 loadURL —— 整页重载会让 UI 重新走加载遮罩、重新拉配置/会话，必然卡顿闪屏。
+ */
+function ensureAccountWindow(entry) {
+  if (entry.profile === 0) return Promise.resolve(mainWindow);
+  // 并发去重：启动恢复和用户切号可能同时进来。旧实现两次都看到 window=null，
+  // 会各建一个 BrowserWindow，其中一个变成永远收不掉的幽灵窗口。
+  if (entry.windowPromise) return entry.windowPromise;
+  entry.windowPromise = ensureAccountWindowInner(entry).finally(() => {
+    entry.windowPromise = null;
+  });
+  return entry.windowPromise;
+}
+
+async function ensureAccountWindowInner(entry) {
+  if (quitting || shuttingDown || entry.removing || entry.stopping) return null;
+  if (!entry.workerPort || !entry.workerToken) return null;
+  if (entry.window && !entry.window.isDestroyed()) {
+    if (entry.windowPort !== entry.workerPort) {
+      const reloadWin = entry.window;
+      entry.windowPort = entry.workerPort;
+      installConsoleRequestAuth(entry.workerPort, entry.workerToken);
+      try {
+        await reloadWin.loadURL(`http://127.0.0.1:${entry.workerPort}/`);
+      } catch (error) {
+        pocLog(`账号 ${entry.profile} 窗口重新加载失败：${error?.message || error}`);
+        // 不能把半死的旧窗口留在 entry.window 里：windowPort 已经更新，
+        // 下一次会误判成“已加载”直接 show 出来。
+        entry.windowPort = 0;
+        try { reloadWin.destroy(); } catch { /* ignore */ }
+        if (entry.window === reloadWin) entry.window = null;
+        return null;
+      }
+      if (quitting || shuttingDown || entry.removing || entry.stopping) {
+        try { reloadWin.destroy(); } catch { /* ignore */ }
+        if (entry.window === reloadWin) entry.window = null;
+        return null;
+      }
+    }
+    return entry.window;
+  }
+
+  const bounds = pocWindowBounds();
+  installConsoleRequestAuth(entry.workerPort, entry.workerToken);
+  const accWin = new BrowserWindow({
+    ...(bounds || { width: WINDOW_DEFAULT_W, height: WINDOW_DEFAULT_H }),
+    minWidth: WINDOW_MIN_W,
+    minHeight: WINDOW_MIN_H,
+    title: `QQ Agent · ${entry.name}`,
+    transparent: false,
+    hasShadow: false,
+    backgroundColor: '#141821',
+    roundedCorners: true,
+    autoHideMenuBar: true,
+    icon: ICON_PATH,
+    show: false,
+    skipTaskbar: true,
+    frame: false,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+      preload: PRELOAD_PATH
+    }
+  });
+  entry.window = accWin;
+  entry.windowPort = entry.workerPort;
+  const accWcId = accWin.webContents.id;
+  accWin.on('close', (event) => {
+    if (quitting || shuttingDown) return;
+    event.preventDefault();
+    try { accWin.hide(); accWin.setSkipTaskbar(true); } catch { /* ignore */ }
+    if (activeConsoleWindow === accWin || activeAccountId === entry.id) {
+      // 关掉当前账号窗口 = 回主窗口，别让用户面对一个没有界面的程序。
+      // 同时作废在途切号：用户已经明确关窗，慢启动的另一个账号不能再抢前台。
+      accountSwitchGen += 1;
+      showConsoleWindow('main', { animate: false }).catch(() => {});
+    }
+  });
+  accWin.on('closed', () => {
+    // 账号窗口自己的面板 iframe 身份随窗口销毁，不能留给同一个 wc 复用/其它窗口。
+    clearPanelFrames(accWcId);
+    if (entry.window === accWin) entry.window = null;
+    if (!entry.window) entry.windowPort = 0;
+    // 已经有替身窗口（重载/重建/新启动）时，旧窗口的迟到 closed 不能把
+    // 当前账号和托盘状态收回去。
+    if (entry.window && !entry.window.isDestroyed()) return;
+    // 窗口被 destroy()（不是用户点 ✕，那条已被 close 守卫拦下）时也要把
+    // 当前账号状态收回主账号，否则托盘/账号卡会指向一个已经不存在的窗口。
+    if (quitting || shuttingDown || entry.removing) return;
+    if (activeConsoleWindow === accWin || activeAccountId === entry.id) {
+      accountSwitchGen += 1;
+      activeAccountId = MAIN_ACCOUNT_ID;
+      activeConsoleWindow = (mainWindow && !mainWindow.isDestroyed()) ? mainWindow : null;
+      if (activeConsoleWindow) {
+        windowHidden = false;
+        showConsoleWindow(MAIN_ACCOUNT_ID, { animate: false }).catch(() => {});
+      }
+    }
+  });
+  // preload 的 onMaximizeChange 只订阅 win:maximized-changed；旧代码发的是
+  // accWin:maximized-changed，账号窗口用系统双击/贴边最大化时标题栏图标不更新。
+  accWin.on('maximize', () => { try { accWin.webContents.send('win:maximized-changed', true); } catch { /* ignore */ } });
+  accWin.on('unmaximize', () => { try { accWin.webContents.send('win:maximized-changed', false); } catch { /* ignore */ } });
+  // 账号窗口的顶层只允许停在自己的控制台入口（/ 或 /index.html）。
+  // 旧实现只比 origin：同源插件面板可以 `top.location = '/plugin-panel/...'`
+  // 把自己变成主框架，随后拿到主框架的 /api 令牌；外部 30x 也能把窗口带走
+  // （will-redirect 不经过 will-navigate，必须单独拦）。
+  const ownOrigin = () => `http://127.0.0.1:${entry.workerPort}`;
+  const isOwnConsoleEntry = (raw) => {
+    try {
+      const u = new URL(String(raw || ''));
+      return u.origin === ownOrigin() && (u.pathname === '/' || u.pathname === '/index.html');
+    } catch { return false; }
+  };
+  accWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (!isOwnConsoleEntry(url)) {
+      try { openExternalChecked(url, 'account-window.open'); } catch { /* 初始化竞态 */ }
+    }
+    return { action: 'deny' };
+  });
+  accWin.webContents.on('will-navigate', (event, url) => {
+    if (isOwnConsoleEntry(url)) return;
+    event.preventDefault();
+    // 与主窗口同口径：顶层外链交系统浏览器。账号窗口原来直接吞掉，
+    // 用户在账号 2 的聊天里点链接会毫无反应。
+    try { openExternalChecked(url, 'account-will-navigate'); } catch { /* 初始化竞态 */ }
+  });
+  accWin.webContents.on('will-redirect', (event, url, _isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
+    if (isMainFrame === false) {
+      if (String(url) === 'about:blank') return;
+      try {
+        const u = new URL(String(url || ''));
+        if (u.origin === ownOrigin()
+          && u.pathname.startsWith('/plugin-panel/')
+          && !isPanelDataPath(url)) {
+          // 30x 进面板页同样要登记（按本窗口 webContents 分组），否则该 iframe
+          // 的 @data 请求会被 frame 身份校验拦成 403（will-frame-navigate 不会补发）。
+          registerPanelFrame(accWcId, url, frameProcessId, frameRoutingId);
+          return;
+        }
+      } catch { /* malformed */ }
+      forgetPanelFrame(accWcId, frameProcessId, frameRoutingId);
+      event.preventDefault();
+      return;
+    }
+    if (isOwnConsoleEntry(url)) return;
+    event.preventDefault();
+    // 与 will-navigate 同口径：服务端 30x 把顶层带到外站时也交给系统浏览器，
+    // 否则用户在账号窗口点短链会“毫无反应”。
+    try { openExternalChecked(url, 'account-will-redirect'); } catch { /* 初始化竞态 */ }
+  });
+  // 插件面板 iframe 也要登记 panelFrameIds，否则 @data 请求会被
+  // “面板 id 对不上”拦成 403（主窗口在 createWindow 里有一套同样的逻辑）。
+  accWin.webContents.on('will-frame-navigate', (event, url, _isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
+    if (isMainFrame) return;   // 主框架交给 will-navigate / will-redirect
+    // 与主窗口同口径：子框架只允许 about:blank 和同源静态面板页；
+    // 根页面 / 与 /api、@data 都不许嵌。旧实现放行子框架加载 `/`，
+    // 等于给同源面板一个“整页控制台”的 iframe。
+    if (String(url) === 'about:blank') return;
+    try {
+      const u = new URL(url);
+      if (u.origin === ownOrigin()
+        && u.pathname.startsWith('/plugin-panel/')
+        && !isPanelDataPath(url)) {
+        registerPanelFrame(accWcId, url, frameProcessId, frameRoutingId);
+        return;
+      }
+      forgetPanelFrame(accWcId, frameProcessId, frameRoutingId);
+      event.preventDefault();
+    } catch {
+      forgetPanelFrame(accWcId, frameProcessId, frameRoutingId);
+      event.preventDefault();
+    }
+  });
+  accWin.webContents.on('render-process-gone', (_event, details) => {
+    pocLog(`账号 ${entry.profile} 窗口渲染进程退出：${details?.reason || ''}`);
+    try { accWin.destroy(); } catch { /* ignore */ }
+    if (entry.window === accWin) entry.window = null;
+    if (activeAccountId === entry.id || activeConsoleWindow === accWin) {
+      accountSwitchGen += 1;
+      showConsoleWindow(MAIN_ACCOUNT_ID, { animate: false }).catch(() => {});
+    }
+  });
+  // A-2：loadURL 没有自带超时，worker 仍应答但首页挂起时会永久卡住，
+  // 串行自启下还会拖住后面所有账号。这里 15 秒兜底，失败只影响本窗口。
+  let loadTimer = null;
+  try {
+    await Promise.race([
+      accWin.loadURL(`http://127.0.0.1:${entry.workerPort}/`),
+      new Promise((_resolve, reject) => {
+        loadTimer = setTimeout(() => reject(new Error('窗口加载超时')), 15000);
+      })
+    ]);
+  } catch (error) {
+    pocLog(`账号 ${entry.profile} 窗口加载失败：${error?.message || error}`);
+    try { accWin.destroy(); } catch { /* ignore */ }
+    if (entry.window === accWin) entry.window = null;
+    return null;
+  } finally {
+    clearTimeout(loadTimer);
+  }
+  // 加载期间可能已经开始退出/停止/移除：不要让一个刚建好的窗口越过 stop。
+  if (quitting || shuttingDown || entry.removing || entry.stopping) {
+    try { accWin.destroy(); } catch { /* ignore */ }
+    if (entry.window === accWin) entry.window = null;
+    return null;
+  }
+  return accWin;
+}
+
+function syncWindowPlacement(target, from) {
+  if (!target || !from || target === from) return;
+  try { target.setSkipTaskbar(false); } catch { /* ignore */ }
+  try {
+    if (from.isFullScreen()) {
+      if (target.isMaximized()) target.unmaximize();
+      target.setFullScreen(true);
+    } else if (from.isMaximized()) {
+      if (target.isFullScreen()) target.setFullScreen(false);
+      target.maximize();
+    } else {
+      if (target.isFullScreen()) target.setFullScreen(false);
+      if (target.isMaximized()) target.unmaximize();
+      target.setBounds(from.getBounds());
+    }
+  } catch { /* 窗口在操作瞬间销毁 */ }
+}
+
+/**
+ * 切到某个账号的窗口：只 show/hide，不重载页面。
+ * @param {'main'|'acct-N'} id
+ * @param {{animate?: boolean, gen?: number}} [opts]
+ */
+async function showConsoleWindow(id, { animate = true, gen = 0 } = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (quitting || shuttingDown) return false;
+  // 调用方带了代次时，先确认这次切号还没被更晚的切号/停止/移除作废。
+  if (gen && gen !== accountSwitchGen) return false;
+  const targetId = String(id || MAIN_ACCOUNT_ID);
+  const entry = accountRuntime.get(targetId);
+  if (!entry || entry.removing || entry.stopping) return false;
+  let target = null;
+  if (entry.profile === 0) {
+    target = mainWindow;
+  } else {
+    // 快路径：worker 在跑且窗口已预加载时，直接 show/hide，不再走
+    // startAccount 的 /api/status 探测 —— 那一步 300~1000ms，正是“切号卡一下”的来源。
+    const alreadyUp = (entry.workerState === 'running' || entry.workerState === 'online')
+      && !entry.stopping
+      && entry.window && !entry.window.isDestroyed()
+      // 端口变了说明 worker 重启过：旧窗口还停在上一个端口，必须走
+      // ensureAccountWindow 的重新加载分支，不能直接 show 旧页面。
+      && entry.windowPort === entry.workerPort;
+    if (!alreadyUp) {
+      // 启动前再检查一次：上面的 alreadyUp 是同步的，但 startAccount 是异步的，
+      // 期间 stop/remove 可能已经推进代次。
+      if (gen && gen !== accountSwitchGen) return false;
+      const ok = await startAccount(entry.id);
+      if (gen && gen !== accountSwitchGen) return false;
+      if (!ok || entry.removing) return false;
+      try {
+        target = await ensureAccountWindow(entry);
+      } catch (error) {
+        pocLog(`账号 ${entry.id} 建窗异常：${error?.message || error}`);
+        return false;
+      }
+      if (gen && gen !== accountSwitchGen) return false;
+      if (!target || target.isDestroyed() || entry.removing || entry.stopping) return false;
+    } else {
+      target = entry.window;
+    }
+  }
+  const from = (activeConsoleWindow && !activeConsoleWindow.isDestroyed())
+    ? activeConsoleWindow
+    : mainWindow;
+  if (target === from && target.isVisible()) {
+    // 旧实现这里直接 return：target 已经在前台时 activeAccountId/activeConsoleWindow
+    // 不更新，状态机可能与托盘菜单、账号卡片不一致，也不能保证任务栏按钮已恢复。
+    activeAccountId = targetId;
+    activeConsoleWindow = target;
+    if (target === mainWindow) {
+      windowHidden = false;
+      windowEverShown = true;
+    } else {
+      windowHidden = true;
+    }
+    try {
+      if (target.isMinimized()) target.restore();
+      target.setSkipTaskbar(false);
+      target.show();
+      target.focus();
+    } catch { /* 窗口在操作瞬间销毁 */ }
+    return true;
+  }
+  syncWindowPlacement(target, from);
+  // target===from 的隐藏窗口（例如主窗口缩在托盘后又走这条路径）不会进
+  // syncWindowPlacement 的 setSkipTaskbar(false)，这里统一补一次。
+  try { target.setSkipTaskbar(false); } catch { /* 窗口在操作瞬间销毁 */ }
+  activeAccountId = targetId;
+  activeConsoleWindow = target;
+  if (target === mainWindow) windowHidden = false;
+  if (from && from !== target && !from.isDestroyed()) {
+    if (from === mainWindow) windowHidden = true;   // 切到子账号时主窗口按“托盘隐藏”对待
+    // 先摘掉旧窗口的任务栏按钮，再 show 新窗口：避免两枚图标闪一下。
+    try { from.setSkipTaskbar(true); } catch { /* ignore */ }
+  }
+  try {
+    if (target.isMinimized()) target.restore();
+    target.show();
+    target.focus();
+  } catch { /* 窗口在操作瞬间销毁 */ }
+  if (from && from !== target && !from.isDestroyed()) {
+    try { from.hide(); } catch { /* ignore */ }
+  }
+  try { target.webContents.send('win:maximized-changed', target.isMaximized()); } catch { /* ignore */ }
+  if (animate) {
+    try { target.webContents.send('qqa-account:shown', { id: targetId }); } catch { /* ignore */ }
+  }
+  return true;
+}
+
+async function switchToAccount(id) {
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, reason: 'window' };
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.removing || entry.stopping) return { ok: false, reason: 'busy' };
+  const gen = ++accountSwitchGen;
+  if (entry.profile !== 0) {
+    // 快路径：worker 在跑且窗口已预加载 → 直接 show/hide。
+    const alreadyUp = (entry.workerState === 'running' || entry.workerState === 'online')
+      && entry.window && !entry.window.isDestroyed()
+      && entry.windowPort === entry.workerPort;
+    if (!alreadyUp) {
+      const ok = await startAccount(entry.id);
+      if (gen !== accountSwitchGen) return { ok: false, reason: 'stale' };
+      if (!ok) return { ok: false, reason: entry.stopping || entry.removing ? 'busy' : 'start' };
+      let win = null;
+      try {
+        win = await ensureAccountWindow(entry);
+      } catch (error) {
+        pocLog(`账号 ${entry.id} 切号建窗异常：${error?.message || error}`);
+        win = null;
+      }
+      if (gen !== accountSwitchGen) return { ok: false, reason: 'stale' };
+      if (!win || entry.removing || entry.stopping) return { ok: false, reason: 'window' };
+    }
+  }
+  const shown = await showConsoleWindow(entry.id, { animate: true, gen });
+  if (!shown) {
+    if (gen !== accountSwitchGen) return { ok: false, reason: 'stale' };
+    if (entry.removing || entry.stopping) return { ok: false, reason: 'busy' };
+    return { ok: false, reason: 'window' };
+  }
+  return { ok: true };
+}
+
+/**
+ * 还能不能新增：有空 profile，或有“停着/上次失败”的空壳可复用。
+ * 不能只比 accountRuntime.size —— 空壳也占 size，占满 10 个后 + 会消失，
+ * 但那些空壳既没登录、界面里又不可见，用户会被彻底卡死。
+ */
+function canAddAccount() {
+  if (accountRuntime.size < MAX_ACCOUNTS) return true;
+  for (const entry of accountRuntime.values()) {
+    if (accountShellReusable(entry)) return true;
+  }
+  return false;
+}
+
+/** 添加一个新账号：分配 profile → 写注册表 → 起 worker → 开窗。返回新账号 id。 */
+async function addAccount() {
+  if (quitting || shuttingDown) return { ok: false, reason: 'busy' };
+  // 主账号占 profile 0，子账号用 2..MAX_ACCOUNTS（含），共 MAX_ACCOUNTS 个账号。
+  // 优先复用“停着/上次失败的空壳”：不白占 profile 槽位。但**正在跑的空壳不能复用**
+  // —— 那是用户刚点 + 拉起来的账号，再点 + 应该继续加下一个，而不是把自己再
+  // “添加”一遍（旧实现会让 + 永远只返回同一个账号 2）。
+  let profile = 0;
+  const candidates = [...accountRuntime.values()].sort((a, b) => a.profile - b.profile);
+  for (const entry of candidates) {
+    if (accountShellReusable(entry)) {
+      profile = entry.profile;
+      break;
+    }
+  }
+  if (!profile) {
+    for (let p = 2; p <= MAX_ACCOUNTS; p += 1) {
+      if (![...accountRuntime.values()].some((e) => e.profile === p)) { profile = p; break; }
+    }
+  }
+  if (!profile) return { ok: false, reason: 'limit', max: MAX_ACCOUNTS };
+  const id = `acct-${profile}`;
+  // 复用已有空壳时保留它现在的名字（以后加改名功能，点 + 不能把名字冲掉）。
+  const existingEntry = accountRuntime.get(id);
+  const reused = Boolean(existingEntry);
+  const name = (existingEntry && existingEntry.name) || `账号 ${profile}`;
+  const reg = readAccountRegistryDetailed();
+  if (!reg.ok || reg.corrupt) return { ok: false, reason: 'read', corrupt: !!reg.corrupt };
+  const regRows = reg.rows;
+  const wasRegistered = regRows.some((r) => r.profile === profile);
+  // 新增只是“占个 profile + 起 worker”，不标 everOnline：用户还没接 QQ，
+  // 它在牌堆里不算数（不占牌位），等真的连上 OneBot 才由标记文件转正。
+  // 必须在读注册表成功之后再建运行期条目，否则读失败会留下一个列表可见、
+  // 但注册表里并不存在的幽灵空壳。
+  const entry = ensureRuntime(id, profile, name, false);
+  const oldRow = regRows.find((r) => r.profile === profile);
+  const rows = regRows.filter((r) => r.profile !== profile);
+  const nextRow = { id, profile, name };
+  // 复用空壳时保留用户关掉的自启开关，别让“点 + 启动一次”把它重置成 true。
+  if ((oldRow && oldRow.autoStart === false) || entry.autoStart === false) {
+    nextRow.autoStart = false;
+  }
+  rows.push(nextRow);
+  if (!writeAccountRegistry(rows)) {
+    // 注册表写失败：本次新建的运行期空壳不能留在列表里假装“已添加”。
+    // 已有空壳（wasRegistered）保留，用户修好磁盘后还能重试。
+    if (!wasRegistered) accountRuntime.delete(id);
+    return { ok: false, reason: 'persist' };
+  }
+  const ok = await startAccount(id);
+  if (!ok) {
+    if (!quitting && !shuttingDown && !entry.removing) entry.workerState = 'error';
+    return { ok: false, reason: 'start', id };
+  }
+  let win = null;
+  try {
+    win = await ensureAccountWindow(entry);
+  } catch (error) {
+    pocLog(`账号 ${id} 建窗异常：${error?.message || error}`);
+    win = null;
+  }
+  if (!win) {
+    // 窗口没起来就把 worker 收掉：否则账号在后台跑着、界面里又切不过去，
+    // 白占进程和端口，用户点 + 还会跳过它去开下一个。
+    try {
+      const stopped = await stopAccount(entry);
+      if (stopped && stopped.ok === false) pocLog(`账号 ${id} 建窗失败后停止未确认：${stopped.reason || 'busy'}`);
+    } catch { /* ignore */ }
+    return { ok: false, reason: 'window', id };
+  }
+  pocLog(`${reused ? '已启动' : '已添加'}账号 ${id}（profile=${profile}）`);
+  notifyAccountsChanged();
+  return { ok: true, id, profile, name, reused };
+}
+
+/**
+ * 空壳可复用条件收在一处：停着/上次失败、没登录过、不是当前账号，且**没有**
+ * 在途启动或存活子进程。旧实现只看 workerState，一个刚 spawn 还没就绪的账号
+ * 若探活超时被标成 error，+ 号会把同一个 profile 再“添加”一遍。
+ */
+function accountShellReusable(entry) {
+  if (!entry || entry.profile === 0 || entry.everOnline || entry.id === activeAccountId) return false;
+  if (entry.removing || entry.stopping || entry.startPromise) return false;
+  if (entry.worker && entry.worker.exitCode === null) return false;
+  return entry.workerState === 'stopped' || entry.workerState === 'error';
+}
+
+/** 账号列表发生变化时广播给所有控制台窗口，管理页/牌堆不用等 5 秒轮询。 */
+function notifyAccountsChanged() {
+  if (quitting || shuttingDown) return;
+  const wins = [];
+  if (mainWindow && !mainWindow.isDestroyed()) wins.push(mainWindow);
+  for (const entry of accountRuntime.values()) {
+    if (entry.window && !entry.window.isDestroyed()) wins.push(entry.window);
+  }
+  for (const win of wins) {
+    try { win.webContents.send('qqa-accounts:changed', { at: Date.now() }); } catch { /* ignore */ }
+  }
+}
+
+function normalizeAccountName(raw) {
+  return String(raw == null ? '' : raw)
+    .replace(/[\u0000-\u001f\u007f\u2028\u2029]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 24);
+}
+
+/** 单个账号的开机自启（子账号；主账号仍走 config.server.autoStart）。 */
+function setAccountAutoStart(id, on) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.profile === 0) return { ok: false, reason: 'main' };
+  if (entry.removing) return { ok: false, reason: 'busy' };
+  const reg = readAccountRegistryDetailed();
+  if (!reg.ok || reg.corrupt) return { ok: false, reason: 'read', corrupt: !!reg.corrupt };
+  const rows = reg.rows;
+  const row = rows.find((r) => r.profile === entry.profile);
+  if (!row) return { ok: false, reason: 'not-found' };
+  const prev = entry.autoStart !== false;
+  const next = !!on;
+  entry.autoStart = next;
+  row.autoStart = next;
+  if (!writeAccountRegistry(rows)) {
+    entry.autoStart = prev;
+    return { ok: false, reason: 'persist' };
+  }
+  return { ok: true, autoStart: next };
+}
+
+/** 暂停/恢复当前正在用的账号：主账号走本地 core，子账号走它自己的 /api/pause。 */
+async function setAccountPaused(id, paused) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.removing || entry.stopping) return { ok: false, reason: 'busy' };
+  // A-3：与 HTTP /api/pause 同口径，只认真布尔值。'false'/'0' 不能强转成 true。
+  if (paused !== true && paused !== false) return { ok: false, reason: 'invalid' };
+  const next = paused;
+  if (entry.profile === 0) {
+    try {
+      if (!core?.orchestrator?.setPaused) return { ok: false, reason: 'stopped' };
+      const wasPaused = core.orchestrator.paused === true;
+      core.orchestrator.setPaused(next);
+      // 与 /api/pause 路由同口径：恢复时把暂停期间积压的消息放出来。
+      if (wasPaused && !next) {
+        try { core?.orchestrator?.drainBacklogAfterResume?.(); } catch { /* ignore */ }
+      }
+      return { ok: true, paused: next };
+    } catch (error) {
+      return { ok: false, reason: error?.message || String(error) };
+    }
+  }
+  if (entry.workerState === 'stopped' || !entry.workerPort || !entry.workerToken) {
+    return { ok: false, reason: 'stopped' };
+  }
+  try {
+    const data = await workerFetch(entry, '/api/pause', { method: 'POST', body: { paused: next } });
+    entry.paused = data?.paused === true || next;
+    return { ok: true, paused: entry.paused };
+  } catch (error) {
+    return { ok: false, reason: error?.message || String(error) };
+  }
+}
+
+async function stopAccountById(id) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.profile === 0) return { ok: false, reason: 'main' };
+  if (entry.removing || entry.stopping) return { ok: false, reason: 'busy' };
+  // 停止是用户明确动作：作废所有在途切号/接入，否则慢启动的 openAccountConnection
+  // 可能在 stop 之后又把同一个账号启动并显示出来。
+  accountSwitchGen += 1;
+  // 先回主窗口再销毁账号窗口：destroy() 不走 close 守卫，若等 stopAccount
+  // 杀完 worker 再切，屏幕上会有 1 秒左右“一个窗口都没有”的空档。
+  if (activeAccountId === entry.id) {
+    await showConsoleWindow(MAIN_ACCOUNT_ID, { animate: false }).catch(() => {});
+  }
+  let stopResult = null;
+  try {
+    stopResult = await stopAccount(entry);
+  } catch (error) {
+    stopResult = { ok: false, reason: error?.message || String(error) };
+  }
+  if (!stopResult || stopResult.ok === false) {
+    // worker 仍存活时不能假装停止成功；回主窗口已经做过，保留账号窗口/worker
+    // 让用户稍后重试，也为 remove 的“不隔离数据”提供依据。
+    notifyAccountsChanged();
+    return {
+      ok: false,
+      reason: stopResult?.reason || 'busy',
+      state: entry.workerState,
+      alive: stopResult?.alive === true || entry.workerState !== 'stopped'
+    };
+  }
+  if (activeAccountId === entry.id) {
+    // showConsoleWindow 极小概率失败时也不能让 active 指向已停账号。
+    activeAccountId = MAIN_ACCOUNT_ID;
+    activeConsoleWindow = mainWindow;
+    windowHidden = false;
+  }
+  notifyAccountsChanged();
+  return { ok: true, state: entry.workerState };
+}
+
+function renameAccount(id, rawName) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.profile === 0) return { ok: false, reason: 'main' };
+  if (entry.removing) return { ok: false, reason: 'busy' };
+  const name = normalizeAccountName(rawName);
+  if (!name) return { ok: false, reason: 'invalid' };
+  const reg = readAccountRegistryDetailed();
+  if (!reg.ok || reg.corrupt) return { ok: false, reason: 'read', corrupt: !!reg.corrupt };
+  const rows = reg.rows;
+  const row = rows.find((r) => r.profile === entry.profile);
+  if (!row) return { ok: false, reason: 'not-found' };
+  const prev = entry.name;
+  entry.name = name;
+  row.name = name;
+  if (!writeAccountRegistry(rows)) {
+    entry.name = prev;
+    return { ok: false, reason: 'persist' };
+  }
+  // 账号窗口标题在创建时写死，改名后同步一次（任务栏/Alt+Tab 会用到）。
+  try {
+    if (entry.window && !entry.window.isDestroyed()) entry.window.setTitle(`QQ Agent · ${name}`);
+  } catch { /* 窗口已销毁 */ }
+  notifyAccountsChanged();
+  return { ok: true, name };
+}
+
+/** 移除账号时把 data-N 改名隔离，不直接删 —— 聊天记录/配置还能人工找回。 */
+async function quarantineAccountData(profile) {
+  const dir = accountDataDir(profile);
+  if (!fs.existsSync(dir)) return { ok: true, target: '' };
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-`
+    + `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  let target = `${dir}.removed-${stamp}`;
+  for (let n = 2; fs.existsSync(target); n += 1) target = `${dir}.removed-${stamp}-${n}`;
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    try {
+      fs.renameSync(dir, target);
+      return { ok: true, target };
+    } catch (error) {
+      const code = error?.code || '';
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(code) || attempt === 5) {
+        return { ok: false, reason: code || error?.message || String(error) };
+      }
+      await pocSleep(250);
+    }
+  }
+  return { ok: false, reason: 'busy' };
+}
+
+async function removeAccount(id) {
+  if (quitting || shuttingDown) return { ok: false, reason: 'busy' };
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry) return { ok: false, reason: 'not-found' };
+  if (entry.profile === 0) return { ok: false, reason: 'main' };
+  if (entry.removing || entry.stopping) return { ok: false, reason: 'busy' };
+  // removing 让在途启动/探活/开窗全部刹车：否则 stop 之后它们还能把 worker
+  // 或窗口重新建出来，而注册表/运行期条目已经删掉，变成永远收不到的幽灵。
+  entry.removing = true;
+  // 不论当前是否 active，都作废在途切号/接入（它们可能在 stop 之后又启动本账号）。
+  accountSwitchGen += 1;
+  try {
+    if (activeAccountId === entry.id) {
+      await showConsoleWindow(MAIN_ACCOUNT_ID, { animate: false }).catch(() => {});
+    }
+    let stopResult = null;
+    try {
+      stopResult = await stopAccount(entry);
+    } catch (error) {
+      stopResult = { ok: false, reason: error?.message || String(error) };
+    }
+    // 停止未确认（worker 仍应答/child 仍活/锁 PID 仍活）时绝不能隔离数据：
+    // 否则 rename 后的 data-N 可能被仍在运行的 worker 重新创建，注册表又已删行。
+    if (!stopResult || stopResult.ok === false) {
+      return { ok: false, reason: stopResult?.reason || 'busy', detail: 'stop-unconfirmed' };
+    }
+    const q = await quarantineAccountData(entry.profile);
+    if (!q.ok) return { ok: false, reason: 'data', detail: q.reason };
+    // 隔离完成后再读注册表：期间用户可能在别的窗口改了别的账号的自启/名字。
+    const reg = readAccountRegistryDetailed();
+    if (!reg.ok || reg.corrupt) {
+      const rb = rollbackQuarantine(q, entry.profile);
+      return {
+        ok: false, reason: 'read', corrupt: !!reg.corrupt,
+        ...(rb.ok ? {} : { rollbackFailed: true, quarantineTarget: q.target })
+      };
+    }
+    const rows = reg.rows.filter((r) => r.profile !== entry.profile);
+    if (!writeAccountRegistry(rows)) {
+      // 注册表写失败就把数据目录改回去，别留下“列表有、数据没了”的半截状态。
+      const rb = rollbackQuarantine(q, entry.profile);
+      return {
+        ok: false, reason: 'persist',
+        ...(rb.ok ? {} : { rollbackFailed: true, quarantineTarget: q.target })
+      };
+    }
+    accountRuntime.delete(entry.id);
+    if (activeAccountId === entry.id) {
+      activeAccountId = MAIN_ACCOUNT_ID;
+      activeConsoleWindow = mainWindow;
+      windowHidden = false;
+    }
+    notifyAccountsChanged();
+    pocLog(`已移除账号 ${entry.id}（数据目录已隔离：${q.target || '原本不存在'}）`);
+    return { ok: true };
+  } finally {
+    // 成功时条目已从 accountRuntime 删除；失败时恢复可操作状态，允许用户重试。
+    if (accountRuntime.get(entry.id) === entry) entry.removing = false;
+  }
+}
+
+/** 移除流程的补偿：注册表没写成/读不出时把已改名的数据目录改回去。 */
+function rollbackQuarantine(q, profile) {
+  if (!q?.target) return { ok: true };
+  const target = accountDataDir(profile);
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      fs.renameSync(q.target, target);
+      return { ok: true };
+    } catch (error) {
+      // 2026-12-13（T3）：回滚失败不能只写日志。把隔离目录路径带回给界面，
+      // 用户至少知道去哪里找回数据，并可重试移除/手动改名。
+      if (!['EBUSY', 'EPERM', 'EACCES'].includes(error?.code) || attempt === 2) {
+        pocLog(`账号 ${profile} 数据目录回滚失败（隔离目录：${q.target}）：${error?.message || error}`);
+        return { ok: false, reason: error?.code || error?.message || String(error) };
+      }
+    }
+  }
+  return { ok: false, reason: 'busy' };
+}
+
+/** 一键接入：切到该账号的窗口，并让页面直接落到「连接 QQ」分区。 */
+async function openAccountConnection(id) {
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry || entry.removing) return { ok: false, reason: 'not-found' };
+  const gen = ++accountSwitchGen;
+  if (entry.profile !== 0) {
+    const ok = await startAccount(entry.id);
+    if (gen !== accountSwitchGen) return { ok: false, reason: 'stale' };
+    if (!ok) return { ok: false, reason: 'start' };
+    if (entry.removing || entry.stopping) return { ok: false, reason: 'not-found' };
+    let win = null;
+    try {
+      win = await ensureAccountWindow(entry);
+    } catch (error) {
+      pocLog(`账号 ${entry.id} 建窗异常：${error?.message || error}`);
+      win = null;
+    }
+    if (gen !== accountSwitchGen) return { ok: false, reason: 'stale' };
+    if (!win || entry.removing || entry.stopping) return { ok: false, reason: 'window' };
+  }
+  const shown = await showConsoleWindow(entry.id, { animate: true, gen });
+  if (!shown) return { ok: false, reason: 'switch' };
+  const target = entry.profile === 0 ? mainWindow : entry.window;
+  try {
+    target?.webContents?.send('qqa-account:open-section', { section: 'accounts', focus: 'settings-onebot' });
+  } catch { /* 页面可能刚好销毁 */ }
+  return { ok: true };
+}
+
+function isMainFrameIpc(event) {
+  try { return event.senderFrame === event.sender.mainFrame; } catch { return false; }
+}
+function isMainWindowIpc(event) {
+  try {
+    if (!event || !event.sender) return false;
+    if (mainWindow && !mainWindow.isDestroyed() && event.sender.id === mainWindow.webContents.id) return true;
+    for (const entry of accountRuntime.values()) {
+      if (entry.window && !entry.window.isDestroyed()
+        && event.sender.id === entry.window.webContents.id) return true;
+    }
+    return false;
+  } catch { return false; }   // 窗口/渲染进程正在销毁的瞬间
+}
+
+ipcMain.handle('accounts:list', async (event) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return [];
+  return listAccounts();
+});
+ipcMain.handle('accounts:switch', async (event, id) => {
+  const sender = event?.sender?.id;
+  const allowed = isMainWindowIpc(event) && isMainFrameIpc(event);
+  pocLog(`收到切号请求：${String(id || '')} sender=${sender} allowed=${allowed}`);
+  if (!allowed) return { ok: false, reason: 'forbidden' };
+  return switchToAccount(String(id || ''));
+});
+ipcMain.handle('accounts:registry-status', async (event) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) {
+    return { ok: false, missing: false, corrupt: false, backup: '', error: 'forbidden' };
+  }
+  const reg = accountRegistryStatus();
+  return reg;
+});
+ipcMain.handle('accounts:start', async (event, id) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, state: 'forbidden' };
+  const entry = accountRuntime.get(String(id || ''));
+  if (!entry || entry.profile === 0) return { ok: false, state: 'not-found' };
+  const ok = await startAccount(entry.id);
+  notifyAccountsChanged();
+  return { ok, state: entry.workerState, error: entry.probeError || '' };
+});
+ipcMain.handle('accounts:stop', async (event, id) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  return stopAccountById(String(id || ''));
+});
+ipcMain.handle('accounts:rename', async (event, id, name) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  return renameAccount(String(id || ''), name);
+});
+ipcMain.handle('accounts:remove', async (event, id) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  return removeAccount(String(id || ''));
+});
+ipcMain.handle('accounts:open-connection', async (event, id) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  return openAccountConnection(String(id || ''));
+});
+ipcMain.handle('accounts:set-auto-start', async (event, id, on) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  const result = setAccountAutoStart(String(id || ''), !!on);
+  if (result.ok) notifyAccountsChanged();
+  return result;
+});
+ipcMain.handle('accounts:set-paused', async (event, id, paused) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  const result = await setAccountPaused(String(id || ''), paused);
+  if (result.ok) notifyAccountsChanged();
+  return result;
+});
+ipcMain.handle('accounts:add', async (event) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return { ok: false, reason: 'forbidden' };
+  return addAccount();
+});
+ipcMain.handle('accounts:can-add', async (event) => {
+  if (!isMainWindowIpc(event) || !isMainFrameIpc(event)) return false;
+  return canAddAccount();
+});
+
+// 退出时先请 worker 自己 app.stop() 落盘，再强杀兜底。
+// Windows 上 child.kill()/taskkill 都是强制终止，直接 /f 会把会话索引、
+// 存档的最后一次 flush 切掉；worker 的 /api/app/quit 会走和 SIGTERM 同一条清理链。
+let workersGracefulPromise = null;
+function stopWorkersGracefully(ms = 8000) {
+  if (workersGracefulPromise) return workersGracefulPromise;
+  workersGracefulPromise = (async () => {
+    const entries = [...accountRuntime.values()].filter((e) => e.profile !== 0);
+    if (!entries.length) return;
+    const deadline = Date.now() + Math.max(500, Number(ms) || 0);
+    const remaining = () => Math.max(100, deadline - Date.now());
+    // 先作废所有在途启动：否则退出清理等超时后放行 app.quit，
+    // 而 startAccountInner 还可能在这段时间里 spawn 出一个新的孤儿 worker。
+    for (const entry of entries) entry.startEpoch = (entry.startEpoch || 0) + 1;
+    const pendingStarts = entries.map((entry) => entry.startPromise).filter(Boolean);
+    const jobs = entries.map((entry) => {
+      if (entry.workerState === 'stopped' || !entry.workerPort || !entry.workerToken) return Promise.resolve(null);
+      return workerFetch(entry, '/api/app/quit', { method: 'POST', body: {}, timeoutMs: 2000 })
+        .catch(() => null);
+    });
+    // /api/app/quit 只是“请求已接收”，真正的存档 flush 发生在 worker 的
+    // app.stop()。整个等待必须共享一个 deadline，不能先是 2.5s 再 2.5s。
+    await Promise.race([Promise.allSettled(jobs), pocSleep(remaining())]);
+    // 等子进程真正退出；收养的孤儿没有 child 句柄，给一段有意义的固定宽限。
+    const waits = entries.map((entry) => {
+      const child = entry.worker;
+      if (child && child.exitCode === null) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(resolve, remaining());
+          child.once('exit', () => { clearTimeout(timer); resolve(); });
+        });
+      }
+      if (!entry.spawnedByUs && entry.workerState !== 'stopped'
+        && entry.workerPort && entry.workerToken) {
+        return pocSleep(Math.min(5000, remaining()));
+      }
+      return Promise.resolve();
+    });
+    for (const start of pendingStarts) waits.push(Promise.resolve(start).catch(() => {}));
+    await Promise.race([Promise.all(waits), pocSleep(remaining())]);
+  })().catch(() => {});
+  return workersGracefulPromise;
+}
+
+// 退出主程序时把后台号一起收掉，避免留下没有窗口的孤儿进程。
+// 先 stopWorkersGracefully()，这段强杀是兜底：will-quit / before-quit 超时都会走它，
+// killPidTree 对已死 PID 是幂等的。
+function killPocOnQuit() {
+  if (process.env.QQ_AGENT_PROFILE) return;
+  for (const entry of accountRuntime.values()) {
+    if (entry.profile === 0) continue;
+    try {
+      if (entry.worker && entry.worker.exitCode === null) killPidTree(entry.worker.pid);
+      else {
+        // 没有 child 句柄（收养 / 已退出但锁残留）时按锁文件 PID 兜底；
+        // 锁里的镜像名不对说明 PID 已被无关程序复用，不能误杀。
+        const pid = accountLockPid(entry.profile);
+        if (pid) killPidTree(pid);
+      }
+    } catch { /* ignore */ }
+  }
+}
+app.on('will-quit', killPocOnQuit);
+
 // R76：用户主动缩到托盘后窗口应保持隐藏。重载/重建窗口都会触发 ready-to-show
 // 与 did-finish-load，旧代码在这两处无条件 show()+focus()，等于把缩进托盘的
 // 窗口又弹出来 —— 任务栏按钮随之消失/出现，即群友反馈的"任务栏莫名闪烁"。
@@ -1765,23 +3852,75 @@ function checkDuplicateAutoStart(openAtLogin) {
 }
 
 function showWindow() {
+  // 用户主动唤出 = 明确要看到窗口。windowHidden 只描述**主窗口**是否缩在托盘：
+  // 若当前账号是子账号，不能在这里清掉它，否则主窗口一旦重建/重载就会在子账号
+  // 前台上自己弹出来抢焦点。真正要显示/重建主窗口的分支会单独清。
+  // 多账号：托盘/二次启动唤出的是**当前账号窗口**，不是永远主窗口。
+  // activeAccountId 可能指向一个已被移除的条目（极端的移除/切号竞态），也可能
+  // 指向一个窗口已经销毁的子账号：两种都要先收回到主账号，否则会出现
+  // “显示的是主窗口，但 active 仍指向账号 2”的状态错位（托盘暂停/自启会打错号）。
+  let activeEntry = accountRuntime.get(activeAccountId);
+  if (activeEntry && activeEntry.profile !== 0
+    && (!activeEntry.window || activeEntry.window.isDestroyed())) {
+    accountSwitchGen += 1;
+    activeAccountId = MAIN_ACCOUNT_ID;
+    activeConsoleWindow = mainWindow;
+    activeEntry = accountRuntime.get(MAIN_ACCOUNT_ID);
+  }
+  if (!activeEntry) {
+    activeAccountId = MAIN_ACCOUNT_ID;
+    activeConsoleWindow = mainWindow;
+    activeEntry = accountRuntime.get(MAIN_ACCOUNT_ID);
+  }
+  const active = (activeEntry && activeEntry.window && !activeEntry.window.isDestroyed())
+    ? activeEntry.window
+    : mainWindow;
   // 2026-11-23 修（P3）：与 createWindow 的幂等守卫口径统一——窗口已 destroy 但
   // closed 事件尚未把引用置 null 的间隙，直接 show()/focus() 会抛 "Object has been
   // destroyed"，冒泡到 uncaughtException → 弹致命框 → app.exit(1)。
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    windowHidden = false;
+  if (active && !active.isDestroyed()) {
+    if (active === mainWindow) windowHidden = false;
+    else windowHidden = true;   // 子账号在前台时主窗口应保持“托盘隐藏”语义
     windowEverShown = true;   // r93：用户主动唤出 = 已显示过（见 did-finish-load 的守卫）
     focusedOnce = true;       // r94：用户主动唤出，"该给的那次焦点"已经给过
     try {
-      mainWindow.show();
+      if (active.isMinimized()) active.restore();
+      active.show();
       // 缩托盘时曾把窗口从任务栏/切换器注销（见 close 里的 setSkipTaskbar(true)），
       // 这里要注册回来 —— show 之后立刻恢复，任务栏图标与 Alt+Tab 条目才不会缺席。
-      try { mainWindow.setSkipTaskbar(false); } catch { /* 老版本无此 API 时忽略 */ }
-      mainWindow.focus();
+      try { active.setSkipTaskbar(false); } catch { /* 老版本无此 API 时忽略 */ }
+      active.focus();
+      try { active.webContents.send('win:maximized-changed', active.isMaximized()); } catch { /* ignore */ }
     } catch { /* 窗口在操作瞬间被销毁：忽略，交给下一次唤出重建 */ }
+    return;
+  }
+  const fallbackEntry = accountRuntime.get(activeAccountId);
+  if (fallbackEntry && fallbackEntry.profile !== 0) {
+    // 子账号窗口不在了（崩溃/被销毁）：回主窗口，别让托盘点不出界面。
+    // 同时作废在途切号，避免刚回主界面又被慢启动的账号抢走。
+    accountSwitchGen += 1;
+    activeAccountId = MAIN_ACCOUNT_ID;
+    activeConsoleWindow = mainWindow;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    windowHidden = false;
+    windowEverShown = true;
+    focusedOnce = true;
+    try {
+      mainWindow.show();
+      try { mainWindow.setSkipTaskbar(false); } catch { /* ignore */ }
+      mainWindow.focus();
+    } catch { /* 窗口在操作瞬间被销毁 */ }
   } else {
     mainWindow = null;        // 清掉已销毁的悬空引用
-    createWindowWhenCoreReady();
+    // 要重建主窗口了：必须清掉“缩在托盘/子账号在前台”的隐藏标记，否则
+    // createWindow 的 ready-to-show / did-finish-load 都会把新窗口继续藏着。
+    windowHidden = false;
+    try { createWindowWhenCoreReady(); } catch (error) {
+      // 托盘/二次启动的回调里同步抛会变成致命框；建窗失败已由 logCritical 留痕，
+      // 下一次用户唤出还能再试。
+      logCritical('window', `[唤出建窗失败] ${describeError(error)}`);
+    }
   }
 }
 
@@ -1801,35 +3940,67 @@ function showWindow() {
  */
 function buildTrayMenu() {
   const cfg = (() => { try { return core?.getConfig() || {}; } catch { return {}; } })();
-  const paused = (() => { try { return !!core?.orchestrator?.paused; } catch { return false; } })();
+  // 托盘唤出的是当前账号窗口；标签不能永远写“主界面”，否则在账号 2 里
+  // 点“显示主界面”弹出的是账号 2，用户会以为点错了。
+  const activeEntry = accountRuntime.get(activeAccountId);
+  const isSub = Boolean(activeEntry && activeEntry.profile !== 0);
+  const showLabel = isSub ? `显示${activeEntry.name}` : '显示主界面';
+  // 暂停/自启也按当前账号显示：主账号走本地 core/config，子账号走 worker/注册表。
+  const paused = isSub ? activeEntry.paused === true
+    : (() => { try { return !!core?.orchestrator?.paused; } catch { return false; } })();
+  const subLive = isSub
+    && (activeEntry.workerState === 'running' || activeEntry.workerState === 'online')
+    && Boolean(activeEntry.workerPort && activeEntry.workerToken);
+  const autoStartChecked = isSub ? activeEntry.autoStart !== false : !!cfg.server?.autoStart;
   return Menu.buildFromTemplate([
     {
-      label: '显示主界面',
-      click: () => { console.log('[tray] 显示主界面'); showWindow(); }
+      label: showLabel,
+      click: () => { console.log(`[tray] ${showLabel}`); showWindow(); }
     },
     { type: 'separator' },
     {
       // 勾选 = 当前已暂停。旧标签是「暂停 / 恢复」—— 一个标题同时表示两个相反动作，
       // 点之前根本不知道会发生什么；checkbox 让"现在到底是暂停还是运行"一眼可见。
-      label: '暂停机器人',
+      label: isSub ? `暂停机器人（${activeEntry.name}）` : '暂停机器人',
       type: 'checkbox',
       checked: paused,
+      enabled: !isSub || subLive,
       // r94 的教训保留：托盘回调里抛异常 = uncaughtException = 闪退，
       // 而退出/启动竞态下 core / orchestrator 完全可能已经不可用。
-      click: (item) => { try { core?.orchestrator?.setPaused(!!item.checked); } catch { /* 竞态忽略 */ } }
+      click: (item) => {
+        if (isSub) {
+          void setAccountPaused(activeEntry.id, !!item.checked)
+            .then((r) => {
+              if (!r.ok) logKey('tray', `暂停${activeEntry.name}失败：${r.reason}`);
+              else notifyAccountsChanged();
+            });
+          return;
+        }
+        try { core?.orchestrator?.setPaused(!!item.checked); } catch { /* 竞态忽略 */ }
+      }
     },
     {
-      label: '开机自启',
+      // 子账号的 autoStart 只决定“QQ Agent 启动后是否自动拉起它”，
+      // 不是系统开机自启；主账号那一项才写登录项。
+      label: isSub ? `随程序启动（${activeEntry.name}）` : '开机自启',
       type: 'checkbox',
-      checked: !!cfg.server?.autoStart,
+      checked: autoStartChecked,
+      // 从未登录过的空壳 boot 不会拉起，开了也没意义；首次登录后再允许设置。
+      enabled: !isSub || activeEntry.everOnline === true,
       click: (item) => {
+        if (isSub) {
+          const r = setAccountAutoStart(activeEntry.id, !!item.checked);
+          if (!r.ok) logKey('tray', `设置${activeEntry.name}开机自启失败：${r.reason}`);
+          else notifyAccountsChanged();
+          return;
+        }
         try { core?.updateConfig?.({ server: { autoStart: item.checked } }); } catch { /* 竞态忽略 */ }
         applyAutoStart();
       }
     },
     {
       // 关窗行为以前只能在设置页改（config.server.closeToTray 早就有），托盘里没入口
-      label: '关闭窗口时缩到托盘',
+      label: '关闭主窗口时缩到托盘',
       type: 'checkbox',
       checked: cfg.server?.closeToTray !== false,
       click: (item) => {
@@ -1928,7 +4099,13 @@ ipcMain.handle('win:is-maximized', (event) => Boolean(windowOf(event)?.isMaximiz
 // 背景图为什么必须复制进 data/ui/：
 //   页面跑在 http://127.0.0.1，file:// 图片会被 Chromium 以"跨源本地文件"拦下，
 //   CSP 也不放行 file:。复制进来后由 GET /api/ui-bg 同源吐出（见 src/routes.js）。
-const UI_BG_DIR = () => path.join(process.env.QQ_AGENT_DATA_DIR || '.', 'ui');
+// 多账号 POC：背景图属于“当前窗口显示的账号”，必须写进那个账号自己的 data/ui，
+// 否则在账号 2 里换背景会改到主账号的文件（写进去后也是账号 2 的 /api/ui-bg 在吐图）。
+const UI_BG_DIR = (event) => {
+  const win = event ? BrowserWindow.fromWebContents(event.sender) : null;
+  const profile = accountProfileForWindow(win);
+  return path.join(accountDataDir(profile), 'ui');
+};
 
 ipcMain.handle('win:set-opacity', (event, value) => {
   const win = windowOf(event);
@@ -1942,8 +4119,18 @@ ipcMain.handle('win:set-opacity', (event, value) => {
   //    LWA_ALPHA 与真透明窗口的逐像素 alpha 互斥 —— 打上去之后窗口只画第一帧。
   //    渲染进程原来每次启动都无条件调一次 setOpacity(1)，于是"真透明窗口"
   //    必挂，还被误判成"系统侧坏了"。渲染进程那边也已改成值不变就不发。
-  if (op >= 1 && !mainWinLayered) return true;
-  if (op < 1) mainWinLayered = true;
+  // 多账号（2026-12-11）：mainWinLayered 只描述主窗口。账号窗口调一次 <1 不能
+  // 把主窗口的“从未分层”状态带偏，否则主窗口下一次调 1.0 会被迫再打一层
+  // WS_EX_LAYERED，又回到 R46 的冻结现场。
+  if (win === mainWindow) {
+    if (op >= 1 && !mainWinLayered) return true;
+    if (op < 1) mainWinLayered = true;
+  } else {
+    // 账号窗口同样遵守 R46：第一次就是 1.0 时不打分层样式；
+    // 之后从 <1 调回 1.0 的调用照常放行（窗口已经吃过分层样式）。
+    if (op >= 1 && !accountWinLayered.has(win)) return true;
+    if (op < 1) accountWinLayered.add(win);
+  }
   win.setOpacity(op);
   return true;
 });
@@ -1961,17 +4148,29 @@ ipcMain.handle('ui:pick-bg-image', async (event) => {
   if (!['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].includes(ext)) {
     return { ok: false, error: `不支持的图片格式：${ext || '未知'}` };
   }
-  const destDir = UI_BG_DIR();
+  const destDir = UI_BG_DIR(event);
   fs.mkdirSync(destDir, { recursive: true });
   const name = `bg-${Date.now()}.${ext}`;
   fs.copyFileSync(src, path.join(destDir, name));
-  // 顺手清掉上一张，避免 data/ui/ 里堆一堆旧背景图
-  try {
-    for (const f of fs.readdirSync(destDir)) {
-      if (f.startsWith('bg-') && f !== name) fs.rmSync(path.join(destDir, f), { force: true });
-    }
-  } catch { /* 清理失败不影响使用 */ }
+  // 2026-12-13（T1）：这里只负责复制新图，不再立刻删旧图。
+  // 配置保存可能 409/写失败，旧配置仍指向旧图；先删就会留下破图。
+  // 渲染进程保存成功后再调 ui:prune-bg-images 清理。
   return { ok: true, name };
+});
+
+// 保存成功后清理旧背景图：只保留调用方明确指定的那张。
+ipcMain.handle('ui:prune-bg-images', (event, keepName) => {
+  try {
+    const keep = path.basename(String(keepName || ''));
+    if (!/^bg-\d+\.(png|jpg|jpeg|webp|gif|bmp)$/i.test(keep)) return { ok: false, error: '背景图名称非法' };
+    const destDir = UI_BG_DIR(event);
+    for (const f of fs.readdirSync(destDir)) {
+      if (f.startsWith('bg-') && f !== keep) fs.rmSync(path.join(destDir, f), { force: true });
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false };   // 清理失败不影响已经生效的背景图
+  }
 });
 
 // ── 本地导入技能/插件（R41）────────────────────────────────────────────────
@@ -2021,9 +4220,9 @@ ipcMain.handle('file:path-for', (event, file) => {
   }
 });
 
-ipcMain.handle('ui:clear-bg-image', () => {
+ipcMain.handle('ui:clear-bg-image', (event) => {
   try {
-    const destDir = UI_BG_DIR();
+    const destDir = UI_BG_DIR(event);
     for (const f of fs.readdirSync(destDir)) {
       if (f.startsWith('bg-')) fs.rmSync(path.join(destDir, f), { force: true });
     }
@@ -2038,8 +4237,11 @@ ipcMain.handle('ui:clear-bg-image', () => {
 // 路径与启动失败原生错误框（下方 app.whenReady 的 catch）保持一致：data/logs。
 
 // 「打开日志目录」：在系统文件管理器里打开 data/logs。
-ipcMain.handle('boot:open-log-dir', async () => {
-  const dir = path.join(process.env.QQ_AGENT_DATA_DIR || '.', 'logs');
+ipcMain.handle('boot:open-log-dir', async (event) => {
+  // 账号窗口打开的是自己的 data-N/logs；主窗口仍是 data/logs。
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const profile = accountProfileForWindow(win);
+  const dir = path.join(accountDataDir(profile), 'logs');
   try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 建不成也照常尝试打开 */ }
   shell.openPath(dir).catch(() => {});
   return { ok: true, dir };
@@ -2054,11 +4256,12 @@ ipcMain.handle('boot:open-log-dir', async () => {
 // relDir 来自渲染进程，按不可信输入处理 —— 校验见 ./module-dir.js。
 ipcMain.handle('modules:open-dir', async (_event, kind, relDir) => {
   const base = path.resolve(__dirname, '..');
-  const r = resolveModuleDir({ base, kind, relDir });
+  // 2026-12-06（P2）：不能只做字符串包含。realpath 挡 symlink/junction 越界，
+  // statSync 必须确认目标真的是目录 —— shell.openPath 对文件走的是 Windows
+  // ShellExecute（.wsf/.hta/.js 等会按文件关联执行），等于把渲染进程的
+  // `openModuleDir` 变成任意代码执行入口。
+  const r = resolveExistingModuleDir({ base, kind, relDir });
   if (!r.ok) return { ok: false, dir: r.dir, reason: r.reason };
-  if (!fs.existsSync(r.dir)) {
-    return { ok: false, dir: r.dir, reason: relDir ? '这个模块的文件夹不存在（可能已被删除）' : '目录不存在' };
-  }
   const err = await shell.openPath(r.dir);   // 成功返回空串
   return err ? { ok: false, dir: r.dir, reason: err } : { ok: true, dir: r.dir };
 });
@@ -2071,16 +4274,24 @@ ipcMain.handle('modules:open-dir', async (_event, kind, relDir) => {
 ipcMain.on('boot-failure', (_event, payload) => {
   const senderWin = _event?.sender ? BrowserWindow.fromWebContents(_event.sender) : null;
   if (!senderWin || senderWin.isDestroyed()) return;
+  // 启动失败卡片只存在于主控制台；别让桌宠/工单/面板借这条通道灌主日志。
+  if (!mainWindow || mainWindow.isDestroyed() || senderWin !== mainWindow) return;
   // 2026-11-23 修（P3）：alive 来自渲染进程，此前无长度约束，可注入百万级文本 +
   // 换行伪造日志行（logs 有上限但 alive 没有），与本次"日志投毒防护"口径不一致。
-  const alive = String(payload && typeof payload.alive !== 'undefined' ? payload.alive : 'unknown')
-    .replace(/[\r\n]+/g, ' ').slice(0, 40) || 'unknown';
+  // 2026-12-06（P3）：logs 数组项此前只做长度/昵称掩码，没有清洗换行 —— 渲染进程
+  // 传一条 "正常\n[fatal] 伪造" 就能在日志里多出独立行。所有进入日志的字段统一
+  // 压成单行（含 U+2028/U+2029），再截断。
+  const oneLine = (value, max) => String(value ?? '')
+    .replace(/[\r\n\u2028\u2029]+/g, ' ')
+    .slice(0, max);
+  const alive = oneLine(payload && typeof payload.alive !== 'undefined' ? payload.alive : 'unknown', 40)
+    || 'unknown';
   const rawLogs = Array.isArray(payload?.logs) ? payload.logs : [String(payload?.logs || '')];
   // 2026-11-27 BUGHUNT-T1 BUG-4：bootLogs 里可能含机器人昵称/群名片（「xxx」形态），
   // 在入日志前掩码，避免昵称+QQ号组合成可识别身份。
   const logs = rawLogs
     .slice(0, 200)
-    .map((l) => String(l ?? '').slice(0, 400).replace(/「[^」\n]{1,40}」/g, '「[已脱敏]」'))
+    .map((l) => oneLine(l, 400).replace(/「[^」\n]{1,40}」/g, '「[已脱敏]」'))
     .join('\n')
     .slice(0, 20 * 1024);
   logCritical('boot', `[启动失败卡片] 服务是否可达=${alive}\n${logs}`);
@@ -2091,14 +4302,16 @@ ipcMain.on('boot-failure', (_event, payload) => {
    配 OneBot 网络，用户不该自己猜端口。外链白名单那条「本机地址不外开」
    （external-link.js 的 INTERNAL_HOSTS）**不放松** —— 渲染进程只能传一个枚举键，
    真正打开的地址在这里写死；除下表之外任何本机地址依然打不开。 */
-const PROTOCOL_CONSOLE_URLS = Object.freeze({
-  // SnowLuma：默认 WebUI，初始账号 admin，密码在启动日志里
-  snowluma: 'http://localhost:5099',
-  // NapCat：默认 WebUI；首次启动会打印带 token 的完整地址（config/webui.json 里也有）
-  napcat: 'http://127.0.0.1:6099/webui'
-});
-ipcMain.handle('app:open-protocol-console', async (_event, which) => {
-  const url = PROTOCOL_CONSOLE_URLS[String(which || '')];
+// SnowLuma：默认 WebUI，初始账号 admin，密码在启动日志里。
+// NapCat：默认 WebUI；首次启动会打印带 token 的完整地址（config/webui.json 里也有）。
+// 端口跟着窗口所属账号的 profile 偏移（#2 → 5299 / 6299）：多开时点「打开控制台」
+// 必须打开**自己那份**协议端，否则用户会在 #1 的控制台里误操作另一个实例的号。
+// ⚠️ 地址不能在这里冻结：主进程没有 QQ_AGENT_PROFILE，portOffset() 恒为 0；
+//    必须等到 IPC 时按 event.sender 反查窗口账号再拼 URL。
+ipcMain.handle('app:open-protocol-console', async (event, which) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const profile = accountProfileForWindow(win);
+  const url = protocolConsoleUrl(which, profile);
   if (!url) return { ok: false, error: '未知的控制台' };
   try {
     await shell.openExternal(url);
@@ -2220,7 +4433,10 @@ function flushWindowState() {
 // R67：设置页「保存当前排布」把窗口几何也一并落盘 —— 与 moved/resize 的防抖
 // 写盘共用同一条路径，只是这里**不等防抖**、当场写，并把结果回给页面显示。
 // 无参数（与 preload 既有的安全边界一致：渲染进程指不了任何窗口）。
-ipcMain.handle('win:save-geometry', () => {
+ipcMain.handle('win:save-geometry', (event) => {
+  const win = windowOf(event);
+  // 副窗口（账号 2）的几何不写主窗口存档：两份窗口位置互相覆盖会让下次启动乱跳。
+  if (win && mainWindow && win !== mainWindow) return { ok: false, ignored: true };
   const saved = flushWindowState();
   if (!saved) return { ok: false };
   return { ok: true, ...saved };
@@ -2239,7 +4455,65 @@ let localConsolePort = 0;
 const isLocalConsole = (u) => {
   const m = /^http:\/\/(127\.0\.0\.1|localhost|\[::1\]):(\d+)\//.exec(String(u || ''));
   if (!m) return false;
-  return localConsolePort ? Number(m[2]) === localConsolePort : true;
+  if (!localConsolePort) return true;
+  const port = Number(m[2]);
+  if (port === localConsolePort) return true;
+  // 多账号：任一账号 worker 在跑时，允许导航到它自己的控制台端口。
+  // 只放行正在运行的那些端口，不是任意 127.0.0.1 端口。
+  for (const entry of accountRuntime.values()) {
+    if (entry.profile === 0) continue;
+    const workerLive = (entry.worker && entry.worker.exitCode === null)
+      || entry.workerState === 'running' || entry.workerState === 'online' || entry.workerState === 'starting';
+    if (workerLive && port === entry.workerPort) return true;
+  }
+  return false;
+};
+
+/** 从 URL 取 pathname；坏 URL 返回空串，不抛。 */
+const pathnameOf = (raw) => {
+  try { return new URL(String(raw || '')).pathname; } catch { return ''; }
+};
+
+/**
+ * 主窗口只允许停留在控制台入口（`/` 或 `/index.html`）。
+ * 2026-12-06（P2）：同源面板页曾可 `top.location = '/plugin-panel/...'` 把自己
+ * 变成主框架，随后拿到主框架的 /api 令牌。顶层导航必须白名单化；面板页只能
+ * 在 iframe 里活着（`will-frame-navigate` 单独允许 /plugin-panel/）。
+ */
+const isConsoleEntryUrl = (raw) => {
+  if (!isLocalConsole(raw)) return false;
+  const p = pathnameOf(raw);
+  if (p !== '/' && p !== '/index.html') return false;
+  // 主窗口只认自己真正监听的端口。isLocalConsole 为了多账号放行了所有存活
+  // worker 端口；若这里不收紧，主窗口可被导航到账号 N 的控制台，随后
+  // installConsoleRequestAuth 会按 requestOrigin 把**那个账号**的令牌注入进来
+  // （主窗口 webContents 仍在信任名单里）—— 跨账号数据越权。
+  // 账号窗口有自己的 ownOrigin 守卫，不依赖这个函数。
+  if (!localConsolePort) return true;
+  try { return Number(new URL(String(raw)).port) === Number(localConsolePort); }
+  catch { return false; }
+};
+
+/**
+ * 子框架只允许同源**静态面板页**和 about:blank；/api、/ui、@data 都不允许被
+ * 嵌成导航页。
+ * 2026-12-06（P2）：如果允许 iframe 直接导航到另一个面板的 @data，同源父面板
+ * 虽然 fetch 会被 frame-id 绑定拦住，但 `iframe.contentDocument` 能直接读
+ * JSON 响应 —— 所以 @data 只允许 fetch，不允许导航。
+ */
+const isAllowedSubframeUrl = (raw) => {
+  const s = String(raw || '');
+  if (s === 'about:blank') return true;
+  if (!isLocalConsole(s)) return false;
+  // 子框架也必须停在**本窗口自己的**控制台 origin。isLocalConsole 为多账号
+  // 放行了所有存活 worker 端口；不收紧的话，主窗口/悬浮窗可以嵌另一个账号的
+  // 面板页，而 installConsoleRequestAuth 会按 requestOrigin 注入**那个账号**的令牌。
+  if (localConsolePort) {
+    try { if (Number(new URL(s).port) !== Number(localConsolePort)) return false; }
+    catch { return false; }
+  }
+  const p = pathnameOf(s);
+  return p.startsWith('/plugin-panel/') && !isPanelDataPath(s);
 };
 
 // 外部链接白名单（外链检查用）。模块级：createWindow（主窗口）与
@@ -2251,6 +4525,21 @@ const externalAllowHosts = () => {
       ? [...DEFAULT_ALLOW_HOSTS, ...extra.map(String)]
       : DEFAULT_ALLOW_HOSTS;
   } catch { return DEFAULT_ALLOW_HOSTS; }
+};
+
+// 外链统一入口（主窗口 / 悬浮小窗 / 账号窗口共用）。
+// 判据走 external-link.js：协议白名单 + 拒绝 userinfo + 拒绝本机地址 + 主机白名单。
+// 被拦时一定落日志，否则用户看到的是“点了链接没反应”。
+const openExternalChecked = (raw, where) => {
+  const r = checkExternalUrl(raw, externalAllowHosts());
+  if (!r.ok) {
+    logKey('外链拦截', `${where}：${r.reason} → ${String(raw ?? '').slice(0, 200)}`);
+    return false;
+  }
+  Promise.resolve(shell.openExternal(r.url)).catch((error) => {
+    logKey('外链打开失败', `${where}：${String(error?.message || error).slice(0, 200)}`);
+  });
+  return true;
 };
 
 /**
@@ -2283,7 +4572,16 @@ function createWindowWhenCoreReady(tries = 0, isRetry = false) {
     coreReadyRetryTimer = null;
     return;
   }
-  coreReadyRetryTimer = setTimeout(() => createWindowWhenCoreReady(tries + 1, true), 300);
+  coreReadyRetryTimer = setTimeout(() => {
+    try {
+      createWindowWhenCoreReady(tries + 1, true);
+    } catch (error) {
+      // 定时器里同步抛会变成 uncaughtException → 致命框。BrowserWindow 构造
+      // 失败（显卡/会话异常）不能把一次"延迟建窗"升级成"程序崩溃"。
+      coreReadyRetryTimer = null;
+      logCritical('window', `[延迟建窗失败] ${describeError(error)}`);
+    }
+  }, 300);
   coreReadyRetryTimer.unref?.();
 }
 
@@ -2298,6 +4596,9 @@ function createWindow(port) {
   // 2026-11-19 修（第四轮 P3）：登记真实控制台端口，isLocalConsole 只认它
   // （rebuildWindow / boot 三个创建入口都从这里过 —— 一处登记全口径生效）。
   localConsolePort = Number(port) || localConsolePort;
+  // 只清旧主窗口的 panel frame 身份；账号窗口有各自的 webContentsId 前缀，
+  // 主窗口重建不能把他们的插件面板映射一并清掉。
+  clearPanelFrames(mainPanelFrameOwnerId);
   // R76：记下窗口诞生时刻。second-instance 据此判断"还在正常启动中"与"真卡住了"。
   windowBornAt = Date.now();
   // 新窗口是干净的：没吃过 WS_EX_LAYERED，标记必须一起归位，否则"从没调低过"
@@ -2372,18 +4673,29 @@ function createWindow(port) {
     }
   });
   Menu.setApplicationMenu(null);
+  // 本窗口的稳定引用：看门狗重建会先把 mainWindow 指向新窗口，旧 webContents
+  // 的迟到事件（did-fail-load / did-finish-load / render-process-gone）不能拿全局
+  // mainWindow 当自己，否则会把重载/重建打到健康的替身窗口上。
+  const windowRef = mainWindow;
+  const ownerWcId = windowRef.webContents.id;
+  mainPanelFrameOwnerId = ownerWcId;
   // 窗口打开先显示 loading 壳，等页面真正加载完成再亮相，避免白屏和用户反复双击
   // r93：本窗口是新的，"显示过"标志要跟着重置（重建窗口后仍要能正常亮相）。
   windowEverShown = false;
   mainWindow.once('ready-to-show', () => {
+    // 迟到的旧窗口事件 / 窗口在加载期间被销毁：不能对已销毁对象 show()，
+    // 否则会从事件回调冒到 uncaughtException（致命框）。
+    if (mainWindow !== windowRef || windowRef.isDestroyed()) return;
     // R76：缩在托盘时（用户点过 ✕）不亮相 —— 重建/重载窗口也要保持隐藏
     if (windowHidden) return;
     windowEverShown = true;   // r93
-    mainWindow?.show();
-    // 任务栏图标兜底（2026-09-20）：部分 Windows 上无边框透明窗口的任务栏图标
-    // 不吃 BrowserWindow 的 icon 选项（表现为空白页图标）。show 之后显式
-    // setIcon 一次，两条路都喂到。
-    try { mainWindow?.setIcon(ICON_PATH); } catch { /* 图标缺失时忽略 */ }
+    try {
+      windowRef.show();
+      // 任务栏图标兜底（2026-09-20）：部分 Windows 上无边框透明窗口的任务栏图标
+      // 不吃 BrowserWindow 的 icon 选项（表现为空白页图标）。show 之后显式
+      // setIcon 一次，两条路都喂到。
+      windowRef.setIcon(ICON_PATH);
+    } catch { /* 窗口在操作瞬间销毁 / 图标缺失 */ }
   });
   // R76：只有首次加载完成才 focus。看门狗重载/失败重试也会触发本事件，
   // 此时用户可能正在全屏游戏或别的窗口里 —— 无条件 focus 会抢焦点。
@@ -2398,22 +4710,60 @@ function createWindow(port) {
   let rendererCrashCount = 0;
   let rendererHealthyTimer = null;
   let loadFailRetries = 0;   // R80（BUG-15）：加载失败重试计数，成功后归零
+  // 2026-12-06（P1）：did-finish-load 在主框架加载失败后也会为 Chromium 错误页
+  // 触发（先 did-fail-load 再 did-finish-load）。只有成功的 finish 才能清预算，
+  // 否则 did-fail-load 的 5 次上限和 render-process-gone 的 5 次崩溃上限都会被
+  // 错误页无限重置，形成 2 秒/1.5 秒一轮的重载循环。判定见 navigation-outcome.js。
+  const loadOutcome = createLoadOutcomeTracker();
+  let loadRetryTimer = null;
+  let crashReloadTimer = null;
+  let unresponsiveProbeInFlight = false;
+  const isCurrentWindow = () => !windowRef.isDestroyed() && mainWindow === windowRef;
+  const clearWindowLoadTimers = () => {
+    if (loadRetryTimer) { clearTimeout(loadRetryTimer); loadRetryTimer = null; }
+    if (crashReloadTimer) { clearTimeout(crashReloadTimer); crashReloadTimer = null; }
+  };
+  // 2026-12-06（回归复查 P1）：Chromium 不是每次 did-fail-load 都会补 did-finish-load。
+  // 实测 ERR_CONTENT_LENGTH_MISMATCH (-354) 只发 did-fail-load 就结束：失败记录会
+  // 一直挂在 navigation-outcome 里，把**下一次真正成功**的 finish 误判成错误页，
+  // 于是 loadFailRetries/rendererCrashCount 永不清零，2 秒的重试定时器还会在恢复后
+  // 打断新页面。did-navigate（主框架真正提交了新文档）是"上一个导航已经收场"的
+  // 权威信号；错误页不会发它，被 will-navigate 拦掉的导航也不会发它 —— 所以在这里
+  // 丢弃旧账、撤掉旧导航的定时器，既不会误清错误页的失败记录，也不会因为用户点了
+  // 一个被拦的本机/外链而白白取消正在等待的重试。
+  mainWindow.webContents.on('did-navigate', () => {
+    if (!isCurrentWindow()) return;
+    loadOutcome.reset();
+    clearWindowLoadTimers();
+  });
   mainWindow.webContents.on('did-finish-load', () => {
-    // R80（BUG-16）：加载成功 = 渲染进程恢复健康，两个"失败预算"一起归零。
-    // 旧逻辑 rendererCrashCount 只增不减，注释写的"连崩 5 次就放弃"实际变成
-    // "累计崩 5 次就放弃"——长跑实例历史上崩过 5 次后，第 6 次真崩溃没人救。
-    //
-    // ⚠️ 2026-11-22 修（P2）：不能每次 did-finish-load 立刻清零。页面加载成功
-    //   后立刻崩溃（crashed/oom，非 killed/IMMEDIATE_CRASH）时，下一次崩溃计数
-    //   永远是 1，`<=5` 恒真，窗口每 1.5 秒无限 reload。改成"稳定 60 秒后才恢复
-    //   健康预算"；60 秒内再崩会继续累加，达到 5 次就停止重载。
-    if (rendererHealthyTimer) clearTimeout(rendererHealthyTimer);
-    rendererHealthyTimer = setTimeout(() => {
-      rendererHealthyTimer = null;
-      rendererCrashCount = 0;
-    }, 60_000);
-    rendererHealthyTimer.unref?.();
-    loadFailRetries = 0;
+    // 迟到的旧窗口事件（看门狗已重建）：不碰新窗口的预算/显示状态。
+    if (!isCurrentWindow()) return;
+    const loadSucceeded = loadOutcome.consumeFinish();
+    if (!loadSucceeded) {
+      // 错误页也要让窗口露出来（用户得看到"无法访问"和页面自己的 45s 失败卡片），
+      // 但绝不清预算 —— 下面的 show/focus 逻辑两边共用。
+      logKey('window', '[页面加载] 本次 did-finish-load 来自 Chromium 错误页（前面有 did-fail-load），保留重试/崩溃预算');
+    } else {
+      // R80（BUG-16）：加载成功 = 渲染进程恢复健康，两个"失败预算"一起归零。
+      // 旧逻辑 rendererCrashCount 只增不减，注释写的"连崩 5 次就放弃"实际变成
+      // "累计崩 5 次就放弃"——长跑实例历史上崩过 5 次后，第 6 次真崩溃没人救。
+      //
+      // ⚠️ 2026-11-22 修（P2）：不能每次 did-finish-load 立刻清零。页面加载成功
+      //   后立刻崩溃（crashed/oom，非 killed/IMMEDIATE_CRASH）时，下一次崩溃计数
+      //   永远是 1，`<=5` 恒真，窗口每 1.5 秒无限 reload。改成"稳定 60 秒后才恢复
+      //   健康预算"；60 秒内再崩会继续累加，达到 5 次就停止重载。
+      // 成功加载后，之前排定的失败重试/崩溃重载都不该再打进来（否则会 abort 掉
+      // 刚刚恢复的健康页面，看日志就是"页面好了又自己刷新一次"）。
+      clearWindowLoadTimers();
+      if (rendererHealthyTimer) clearTimeout(rendererHealthyTimer);
+      rendererHealthyTimer = setTimeout(() => {
+        rendererHealthyTimer = null;
+        rendererCrashCount = 0;
+      }, 60_000);
+      rendererHealthyTimer.unref?.();
+      loadFailRetries = 0;
+    }
     // R76：缩在托盘时不弹回前台；非首次完成不抢焦点（理由见 firstFinish 注释）
     if (windowHidden) return;
     // r93：**最小化**这条路也要一起挡。旧逻辑只挡了 windowHidden（点 ✕ 缩托盘），
@@ -2425,18 +4775,33 @@ function createWindow(port) {
     // 首次亮相仍在这里兜底（万一 ready-to-show 没触发）。
     if (!windowEverShown) {
       windowEverShown = true;
-      mainWindow?.show();
+      try { mainWindow?.show(); } catch { /* 窗口在瞬间销毁 */ }
     }
     if (!focusedOnce) {
       focusedOnce = true;
-      mainWindow?.focus();
+      try { mainWindow?.focus(); } catch { /* 窗口在瞬间销毁 */ }
     }
   });
   // 第 5 参 isMainFrame 必须判：插件面板里的 iframe 加载失败同样会触发本事件，
   // 旧实现丢掉它直接整窗 loadURL —— 用户正在填的表单/控制台状态全没（R14 P2）。
   mainWindow.webContents.on('did-fail-load', (_e, code, desc, url, isMainFrame) => {
+    if (!isCurrentWindow()) return;
     logCritical('window', `[页面加载失败] code=${code} desc=${desc} url=${url} mainFrame=${isMainFrame !== false}`);
     if (isMainFrame === false) return;   // 子框架失败：只记日志，绝不动整窗
+    // ERR_ABORTED：看门狗 reload / whenReady 改址 / 退出都会主动取消在途导航。
+    // 把这种取消也计进重试预算会自己触发自己（reload 的 -3 又排一次 loadURL）。
+    // 主窗口只有本应用自己的导航入口，忽略 -3 不会掩盖真实的网络失败。
+    // 注意：-3 通常不提交文档，因此也不登记 loadOutcome —— 否则下一次真正成功的
+    // finish 会被误当成错误页，白白晚一轮恢复预算。
+    if (code === -3) {
+      // 新的导航已经接管（reload/改址）。之前排的失败重试如果还活着，到点会把
+      // 这次新导航再 abort 一次 —— 取消它，交给新导航自己的 finish/fail 收场。
+      if (loadRetryTimer) { clearTimeout(loadRetryTimer); loadRetryTimer = null; }
+      logKey('window', '[页面加载失败] -3（导航被主动取消，通常是重载/改址），不计入自动重试');
+      return;
+    }
+    // 记下"这次 finish 是错误页"：did-finish-load 随后会到，不能让它清预算。
+    loadOutcome.markFailure();
     // R80（BUG-15）：固定 2 秒无限重试 → 加上限 + 退避。服务真起不来时，
     // 旧逻辑是无限请求风暴 + 用户永远停在失败页。2s→4s→8s→16s 封顶，5 次后放弃
     // （放弃时页面自身的 45s showBootFailure 兜底会展示"重新加载界面"按钮）。
@@ -2453,8 +4818,25 @@ function createWindow(port) {
     // 2026-11-28 修（审查 P3）：定时器创建时捕获目标窗口引用 —— 原来 setTimeout
     // 回调到点才读模块级 mainWindow，重试链在途期间窗口被看门狗重建后，重载会打到
     // 健康的**替身窗口**上，瞬间打断正在使用的界面。
-    const winAtSchedule = mainWindow;
-    setTimeout(() => winAtSchedule?.loadURL(`http://127.0.0.1:${core?.lastPort ?? port}/`).catch(() => {}), delay);
+    // 2026-12-06 修（P2）：同一窗口只保留一条重试定时器（旧实现每次失败都新排一条，
+    // 多条定时器会互相 abort），且回调里先确认窗口仍活着/仍是当前窗口；loadURL 在
+    // 已销毁的 BrowserWindow 上会同步抛 "Object has been destroyed" —— 旧代码只在
+    // 后面 .catch()，同步抛会直接冒到 uncaughtException 弹致命框。
+    if (loadRetryTimer) clearTimeout(loadRetryTimer);
+    loadRetryTimer = setTimeout(() => {
+      loadRetryTimer = null;
+      if (quitting || shuttingDown) return;
+      if (!isCurrentWindow() || windowRef.webContents.isDestroyed()) return;
+      const targetPort = Number(core?.lastPort) || port;
+      try {
+        windowRef.loadURL(`http://127.0.0.1:${targetPort}/`).catch((error) => {
+          logKey('window', `[页面加载重试失败] ${describeError(error)}`);
+        });
+      } catch (error) {
+        logCritical('window', `[页面加载重试异常] ${describeError(error)}`);
+      }
+    }, delay);
+    loadRetryTimer.unref?.();
   });
   // 渲染进程崩溃自动重载：renderer 一死窗口就变成"定格的最后一帧"——
   // 用户看到的是应用卡死（R44：卡在启动画面就是这么来的），且没有任何提示。
@@ -2462,11 +4844,12 @@ function createWindow(port) {
   // 连崩 5 次就放弃重载，避免真有代码级崩溃时陷入死循环。
   // （r92：rendererCrashCount / loadFailRetries 的声明已挪到上方事件注册之前）
   mainWindow.webContents.on('render-process-gone', (_e, details) => {
-    // 正常退出 / 自愈重启时渲染进程必然被杀 —— 那不是崩溃（D1，2026-11-12 审查）。
-    // 不加这个判断的后果：用户每次从托盘退出都被记一条"[渲染进程崩溃] reason=killed"，
-    // 连着退出几次就会凑够 noteRendererCrash 的"60 秒内 3 次"，于是把本机判成
-    // "沙箱不可用"并**永久**写 sandbox:false —— 这就是本机长期无沙箱的来源之一。
-    if (quitting) return;
+    // 正常退出 / 自愈重启 / 看门狗重建窗口时渲染进程必然被杀 —— 那不是崩溃
+    // （D1，2026-11-12 审查）。旧实现只判 quitting：看门狗 destroy 旧窗口产生的
+    // reason=killed 会被计进 noteRendererCrash（3 次即写 sandbox:false 并重启），
+    // 也会给已经销毁的旧窗口排 1.5s 重载。这里同时排除重建态和"旧窗口迟到事件"。
+    if (quitting || shuttingDown || rebuilding) return;
+    if (!isCurrentWindow()) return;
     // R70：改 logCritical（原先 console.error 不落盘，崩了等于没发生）。
     logCritical('window', `[渲染进程崩溃] ${JSON.stringify(details)}`);
     // 2026-10-28：只对"被外部拦杀"的特征码触发沙箱降级 ——
@@ -2478,14 +4861,29 @@ function createWindow(port) {
     if (details?.reason === 'killed' || details?.exitCode === -2147483645) noteRendererCrash('main-window');
     // 崩溃期间健康计时器作废；60 秒稳定窗口内连续崩溃会累加到 5 次后停止重载。
     if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
+    // 渲染进程都没了，之前排的"加载失败重试"没有意义；留着会和下面的崩溃重载
+    // 互相 abort（两个 loadURL 抢同一个 webContents）。
+    if (loadRetryTimer) { clearTimeout(loadRetryTimer); loadRetryTimer = null; }
     if (++rendererCrashCount <= 5) {
       // 2026-11-28 修（审查 P3）：捕获崩溃时的窗口引用（同 did-fail-load）——
       // 1.5 秒后窗口若已被看门狗重建，不能把重载打到健康的替身窗口上。
-      const winAtCrash = mainWindow;
-      setTimeout(() => {
-        // H8：同上，运行时读真实端口，避免幽灵窗口闭包捕获的 3210 导致重载失败
-        try { winAtCrash?.webContents.loadURL(`http://127.0.0.1:${core?.lastPort ?? port}/`); } catch { /* 窗口已销毁 */ }
+      // 2026-12-06 修（P2）：单飞 + 回调前复核窗口归属/销毁状态；旧实现每次崩溃
+      // 都新排一条，且对旧窗口的 webContents 取属性时可能抛同步异常。
+      if (crashReloadTimer) clearTimeout(crashReloadTimer);
+      crashReloadTimer = setTimeout(() => {
+        crashReloadTimer = null;
+        if (quitting || shuttingDown || rebuilding) return;
+        if (!isCurrentWindow() || windowRef.webContents.isDestroyed()) return;
+        // H8：运行时读真实端口，避免幽灵窗口闭包捕获的 3210 导致重载失败
+        try {
+          windowRef.webContents.loadURL(`http://127.0.0.1:${Number(core?.lastPort) || port}/`).catch((error) => {
+            logKey('window', `[崩溃后重载失败] ${describeError(error)}`);
+          });
+        } catch (error) {
+          logCritical('window', `[崩溃后重载异常] ${describeError(error)}`);
+        }
       }, 1500);
+      crashReloadTimer.unref?.();
     }
   });
   // R69：Electron 自带的"无响应"事件。它只在**窗口可见且有持续输入事件**时才会触发，
@@ -2493,10 +4891,24 @@ function createWindow(port) {
   // 但它是"用户此刻正在点、正在着急"的最强信号，收到了就立刻复核一次，不等下一轮 5 秒轮询。
   mainWindow.webContents.on('unresponsive', () => {
     logCritical('window', '[渲染进程无响应] unresponsive：主线程约 15s 未处理输入');
-    probePage(mainWindow).then(async (probe) => {
+    // 2026-12-06（P2）：unresponsive 不经过看门狗 tick 的静默期/退出态检查。
+    // 系统休眠恢复、锁屏解锁、缩托盘/被遮挡时，Electron 仍可能补发一次 unresponsive；
+    // 旧实现会立刻 archive 并 heal —— 正好绕过 suspendWatchdogBriefly 想避免的
+    // "睡醒回来窗口自己重建一下"。这里补齐与 watchdogTick 同口径的门禁 + 单飞。
+    if (quitting || shuttingDown || rebuilding) return;
+    if (!isCurrentWindow()) return;
+    if (Date.now() < resumeGraceUntil || Date.now() < watchdogSuppressedUntil) {
+      logKey('window', '[unresponsive] 处于电源/放弃自愈静默期，跳过本轮复核');
+      return;
+    }
+    if (unresponsiveProbeInFlight) return;
+    unresponsiveProbeInFlight = true;
+    probePage(windowRef).then(async (probe) => {
       logCritical('window', `[unresponsive 复核结果] ${probe.state}`);
+      if (!isCurrentWindow() || !windowJudgeable(probe)) return;
       if (probe.state === 'hung' || probe.state === 'boot') await healIfStuck('unresponsive 事件', probe.state);
-    }).catch((error) => logCritical('window', `[unresponsive 复核失败] ${describeError(error)}`));
+    }).catch((error) => logCritical('window', `[unresponsive 复核失败] ${describeError(error)}`))
+      .finally(() => { unresponsiveProbeInFlight = false; });
   });
   mainWindow.webContents.on('responsive', () => {
     console.log('[window] 渲染进程恢复响应');
@@ -2518,53 +4930,63 @@ function createWindow(port) {
   // 窗口也活着，只有页面永远停在 loading 壳上，用户没有任何反馈也没有任何出路。
   // 现在主进程每 5 秒问一句"你还活着吗"（probePage），据此分别采取重载 / 重建窗口。
   startBootWatchdog();
-  // 外部链接（金句墙/意见墙/上传成功提示里的网址等）一律交给系统默认浏览器，不在应用内弹新窗口。
-  //
-  // ⚠️ R129：这里**不能**只看 `/^https?:\/\//` 前缀。会被外开的目标有两个来源，都不完全受控：
-  //   ① 远端 JSON（金句墙/意见墙/更新提示）里的 <a href>（ui/app/09-community.js:37 直接渲染）；
-  //   ② 模型输出里的网址。
-  //   而 `shell.openExternal` 对非 http 协议是"让系统执行它"，不是"打开一个网页" ——
-  //   `file:///C:/x.exe`、`ms-msdt:` 之类等于一键执行。加上 `https://trusted@evil.com` 这种
-  //   userinfo 混淆，前缀判断完全挡不住。判据统一走 external-link.js（协议白名单 + 拒绝
-  //   userinfo + 拒绝本机地址 + 主机白名单），四条全过才放行。
-  // externalAllowHosts 已提升到模块级（悬浮小窗的导航守卫也用它）。
-  // 被拦时**一定要留日志**：否则用户看到的是"点了链接没反应"，无从判断是白名单拦的。
-  const openExternalChecked = (raw, where) => {
-    const r = checkExternalUrl(raw, externalAllowHosts());
-    if (!r.ok) {
-      // R206：被拦的外链落进 data/logs（原先只进主进程 stdout，打包后用户侧
-      // 完全无从取证 —— 外部 bug 报告实测「点了没反应」时日志里 0 条）。
-      logKey('外链拦截', `${where}：${r.reason} → ${String(raw ?? '').slice(0, 200)}`);
-      return false;
-    }
-    // X4 BUG-3：fire-and-forget 的拒绝会冒泡成全局 unhandledRejection，
-    // 被记成 [fatal] 污染崩溃现场，用户也得不到任何反馈。
-    Promise.resolve(shell.openExternal(r.url)).catch((error) => {
-      logKey('外链打开失败', `${where}：${String(error?.message || error).slice(0, 200)}`);
-    });
-    return true;
-  };
+  // 外部链接（金句墙/意见墙/上传成功提示里的网址等）一律交给系统默认浏览器，
+  // 不在应用内弹新窗口。openExternalChecked 已提升到模块级：账号窗口的导航
+  // 守卫也要用同一套判据，不能再各写一份。
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    // 同源控制台地址不能交给系统浏览器（127.0.0.1 本来也会被外链白名单拒绝）；
+    // 面板页的 window.open('/plugin-panel/...') 同样只允许 deny，不新开窗口。
+    if (isLocalConsole(url)) {
+      logKey('外链拦截', `window.open 本机页面被拒：${String(url).slice(0, 200)}`);
+      return { action: 'deny' };
+    }
     openExternalChecked(url, 'window.open');
     return { action: 'deny' };
   });
-  // 主窗口只应停留在本机控制台。没有这道拦截时，页面里一个普通 <a href> 或
+  // 主窗口只应停留在本机控制台入口。没有这道拦截时，页面里一个普通 <a href> 或
   // location.href=... 就能把主窗口导航到外部站点（脱离 127.0.0.1 源、
   // 控制台也不再指向本机）。外链改走系统浏览器。
+  // 2026-12-06（P2）：同源也要看 path —— 插件面板页不能把自己 top.location 到
+  // /plugin-panel/... 变成主框架；只放行控制台入口 / 与 /index.html。
   const guardNavigation = (event, url) => {
-    if (isLocalConsole(url)) return;
+    if (isConsoleEntryUrl(url)) return;
     event.preventDefault();
+    if (isLocalConsole(url)) {
+      logKey('导航拦截', `控制台顶层导航被拒：${String(url).slice(0, 200)}`);
+      return;
+    }
     openExternalChecked(url, 'will-navigate');
   };
   mainWindow.webContents.on('will-navigate', guardNavigation);
-  mainWindow.webContents.on('will-redirect', guardNavigation);
+  mainWindow.webContents.on('will-redirect', (event, url, _isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
+    // will-redirect 可能来自子框架（面板页 30x）；子框架按面板白名单走，
+    // 主框架仍必须停在控制台入口。
+    if (isMainFrame === false) {
+      if (isAllowedSubframeUrl(url)) {
+        // 30x 也要登记；will-frame-navigate 不会为 redirect 补发。
+        registerPanelFrame(ownerWcId, url, frameProcessId, frameRoutingId);
+        return;
+      }
+      forgetPanelFrame(ownerWcId, frameProcessId, frameRoutingId);
+      event.preventDefault();
+      logKey('子框架重定向拦截', String(url).slice(0, 200));
+      return;
+    }
+    guardNavigation(event, url);
+  });
   // 2026-11-27 BUGHUNT-X4：will-navigate/will-redirect 只覆盖主框架，子框架
   // （iframe）的导航完全绕过白名单。配合 CSP 的 frame-src 'self' https:，
-  // 恶意 iframe 可加载到任意 https 站点。子框架外部导航一律阻止；不转浏览器，
-  // 避免页面用隐藏 iframe 刷起一堆外部窗口。
-  mainWindow.webContents.on('will-frame-navigate', (event, url, isMainFrame) => {
-    if (isMainFrame || isLocalConsole(url)) return;   // 主框架交给上面的守卫
+  // 恶意 iframe 可加载到任意 https 站点。子框架只允许面板页和 about:blank；
+  // /api、/ui 等路径一律不嵌；外部导航也不转浏览器，避免隐藏 iframe 刷窗口。
+  mainWindow.webContents.on('will-frame-navigate', (event, url, _isInPlace, isMainFrame, frameProcessId, frameRoutingId) => {
+    if (isMainFrame) return;   // 主框架交给上面的守卫
+    if (isAllowedSubframeUrl(url)) {
+      // 只在真实导航时写入，pushState 不会触发这里，因此不能伪造 @data 身份。
+      registerPanelFrame(ownerWcId, url, frameProcessId, frameRoutingId);
+      return;
+    }
     event.preventDefault();
+    forgetPanelFrame(ownerWcId, frameProcessId, frameRoutingId);
     logKey('子框架导航拦截', String(url).slice(0, 200));
   });
   // 关窗默认缩到托盘（真正退出走托盘菜单），符合"常驻机器人"的使用习惯
@@ -2585,6 +5007,7 @@ function createWindow(port) {
       //    hide 前注销、show 时（showWindow）再注册回来，让 Explorer 干净地销毁旧条目。
       //    ⚠️ 这段注释曾写成"因为是透明分层窗口"，但 R46 起 transparent 已改成 false；
       //    而幽灵条目与窗口是否透明无关（只与"隐藏但仍注册"有关），所以代码保留。
+      //    多账号窗口同样遵守这条：隐藏时 setSkipTaskbar(true)，显示时再注册回来。
       try { mainWindow.setSkipTaskbar(true); } catch { /* 老版本无此 API 时忽略 */ }
       mainWindow.hide();
       console.log('[close] 已隐藏到托盘（进程继续运行）');
@@ -2596,6 +5019,15 @@ function createWindow(port) {
     // 若期间已重建窗口（showWindow/watchdog 先建了新窗），旧窗的异步 closed
     // 事件不能把新窗引用抹成 null。this 是触发事件的 BrowserWindow。
     const closedWin = this;
+    // 本窗口的迟到重试/健康定时器一并收掉：它们捕获的是当前窗口的闭包，正常
+    // 关闭后继续跑没有意义；rebuildWindow 会 removeAllListeners('closed')，那些
+    // 路径由每个定时器回调里的 isCurrentWindow()/isDestroyed() 守卫兜底。
+    if (closedWin === windowRef) {
+      clearPanelFrames(ownerWcId);
+      clearWindowLoadTimers();
+      if (rendererHealthyTimer) { clearTimeout(rendererHealthyTimer); rendererHealthyTimer = null; }
+      loadOutcome.reset();
+    }
     if (mainWindow !== closedWin) return;
     if (!rebuilding) {
       mainWindow = null;
@@ -2654,6 +5086,9 @@ const WIDGET_SIZES = {
 };
 const WIDGET_SIZE_ORDER = ['s', 'm', 'l'];
 let widgetSettingsSigCache = '';
+// 300ms 配置轮询句柄。旧实现是裸 setInterval：before-quit 之后仍会跑，
+// 若小窗已销毁而配置 enabled，它会在退出清理期间重新建窗（拖慢/打断退出）。
+let widgetSyncTimer = null;
 // 每个小窗自己的加载重试计数（建窗时归零；ESM 是严格模式，必须先声明再赋值）
 let widgetLoadRetries = 0;
 
@@ -3094,6 +5529,7 @@ function applyWidgetOption(patch) {
  */
 function createWidgetWindow(keepBounds, tries = 0) {
   if (!core) return;                              // 服务没起来（启动失败）时不开窗
+  if (quitting || shuttingDown) return;            // 退出清理期间不再新建窗口
   if (widgetWindow && !widgetWindow.isDestroyed()) return;
   const port = Number(core?.lastPort) || 0;
   if (!port) {
@@ -3190,11 +5626,15 @@ function createWidgetWindow(keepBounds, tries = 0) {
   win.webContents.on('preload-error', (_e, p, error) => {
     logKey('widget', `[preload 失败] ${p} :: ${describeError(error)}`);
   });
-  // 与主窗口同口径：小窗只应停留在本机控制台；被导航走就拉回来
-  //（will-navigate 在 setWindowOpenHandler 之外，双保险）
+  // 与主窗口同口径：小窗只应停留在自己的 /widget.html；被导航到同源其它页面
+  //（/api、/plugin-panel、/）也一律拒绝，避免小窗被当成第二个控制台页面。
   const guardWidgetNav = (event, url) => {
-    if (isLocalConsole(url)) return;
+    if (isLocalConsole(url) && pathnameOf(url) === '/widget.html') return;
     event.preventDefault();
+    if (isLocalConsole(url)) {
+      logKey('widget 导航拦截', `悬浮窗顶层导航被拒：${String(url).slice(0, 200)}`);
+      return;
+    }
     try {
       const r = checkExternalUrl(url, externalAllowHosts());
       if (r.ok) {
@@ -3206,9 +5646,9 @@ function createWidgetWindow(keepBounds, tries = 0) {
   };
   win.webContents.on('will-navigate', guardWidgetNav);
   win.webContents.on('will-redirect', guardWidgetNav);
-  // X4：子框架导航同样要拦（will-navigate 只管主框架）
-  win.webContents.on('will-frame-navigate', (event, url, isMainFrame) => {
-    if (isMainFrame || isLocalConsole(url)) return;
+  // X4：子框架导航同样要拦（will-navigate 只管主框架）；只允许 about:blank 与面板页。
+  win.webContents.on('will-frame-navigate', (event, url, _isInPlace, isMainFrame) => {
+    if (isMainFrame || isAllowedSubframeUrl(url)) return;
     event.preventDefault();
     logKey('widget 子框架导航拦截', String(url).slice(0, 200));
   });
@@ -3264,6 +5704,7 @@ function destroyWidgetWindow() {
  * 不透明度在 100 以下内部调整不重建：页面轮询 /api/config 改 CSS 透明度即可。
  */
 function syncWidget(force = false) {
+  if (quitting || shuttingDown) return;
   const w = widgetCfg();
   const sig = widgetSettingsSig(w);
   const alive = !!widgetWindow && !widgetWindow.isDestroyed();
@@ -3334,9 +5775,11 @@ function widgetPushPrefs() {
  *  1000ms → 300ms（R140）：这一轮是"设置页改动"到"小窗变色"的唯一链路。
  *  每轮只读内存（core.getConfig）拼一个签名串，成本可忽略。 */
 function startWidgetSync() {
-  setInterval(() => {
+  if (widgetSyncTimer) return;                    // 幂等：重复调用不留第二条轮询
+  widgetSyncTimer = setInterval(() => {
     try { syncWidget(); } catch (error) { logKey('widget', `同步失败：${error?.message ?? error}`); }
   }, 300);
+  widgetSyncTimer.unref?.();
 }
 
 // 2026-11-23 修（用户反馈「有时候卡片莫名其妙变宽很多」）：
@@ -3442,14 +5885,17 @@ app.whenReady().then(async () => {
         const notifyUpdateFailed = () => {
           try {
             if (!mainWindow && tries < 30) { tries += 1; setTimeout(notifyUpdateFailed, 500); return; }
-            showDialog({
+            // 2026-12-06（P3）：结果文件 janitor 读完即删，所以这里只该弹一次；
+            // 但仍要持有 Promise 的 catch —— 父窗口在 2s 等待期间销毁时
+            // showMessageBox 可能拒绝，旧实现会把它变成全局 unhandledRejection。
+            Promise.resolve(showDialog({
               type: partial ? 'error' : 'warning',
               title: partial ? '更新失败：部分文件未还原' : '更新没有完成',
               message,
               buttons: ['知道了'],
               defaultId: 0,
               noLink: true
-            }, { parent: mainWindow ?? null });
+            }, { parent: mainWindow ?? null })).catch(() => {});
           } catch (error) {
             console.log(`[self-update] 失败提示弹窗异常：${error?.message ?? error}`);
           }
@@ -3556,6 +6002,45 @@ app.whenReady().then(async () => {
         .catch((error) => logCritical('window', `[loadURL 失败] ${describeError(error)}`));
     } else {
       await createWindow(port);
+    }
+    // 多账号：主实例启动后，按注册表把所有已添加账号作为后台 worker 拉起。
+    // 只在主实例（没有 QQ_AGENT_PROFILE）执行；worker 自己不会再套娃。
+    if (!process.env.QQ_AGENT_PROFILE && !process.env.QQ_AGENT_ACCOUNT_WORKER) {
+      initAccountRuntime();
+      // 启动时注册表读失败：本次没有可自动拉起的账号。后续 registry-status
+      // 自愈只补运行期列表（账号保持 stopped），不补自动启动 —— 否则用户没操作
+      // 却会突然多出一批后台 worker。
+      if (!accountRegistryLoadFailed) setTimeout(async () => {
+        // 1.2 秒内用户就点了退出：不要再拉起新 worker，否则会跟退出清理抢时序。
+        if (quitting || shuttingDown) return;
+        const entries = [];
+        for (const entry of accountRuntime.values()) {
+          if (quitting || shuttingDown) break;
+          if (entry.profile === 0) continue;
+          // 只自动拉起“真的接过 QQ”且没被用户关掉自启的账号；从没配置过的
+          // 空壳不占进程/端口，等用户在牌堆里点 + 新增时再现场启动。
+          if (!entry.everOnline) continue;
+          if (entry.autoStart === false) continue;
+          if (entry.removing || entry.stopping) continue;
+          entries.push(entry);
+        }
+        // A-2：账号之间互不依赖，并发拉起；单个 worker/窗口卡住不再拖住后续账号。
+        // startAccount / ensureAccountWindow 都按 entry 去重，并发安全；失败只记日志。
+        await Promise.allSettled(entries.map(async (entry) => {
+          if (quitting || shuttingDown || entry.removing || entry.stopping) return;
+          try {
+            const ok = await startAccount(entry.id);
+            if (!ok || quitting || shuttingDown || entry.removing || entry.stopping) return;
+            // 预加载窗口：第一次切号也不用等整页初始化，show 即用。
+            await ensureAccountWindow(entry);
+          } catch (error) {
+            pocLog(`账号 ${entry.id} 后台启动失败：${error?.message || error}`);
+          }
+        }));
+      }, 1200);
+    }
+    if (!activeConsoleWindow || activeConsoleWindow.isDestroyed()) {
+      activeConsoleWindow = mainWindow;
     }
     // 自愈重启交接完成：窗口已经真正建出来，撤掉让路标记。
     // 此后用户再双击恢复原语义（唤出窗口 / 提示已在运行），不会被误判成"正在重启"。
@@ -3741,9 +6226,10 @@ app.whenReady().then(async () => {
 //    某个 await 不返回，app.quit() 就永不执行：进程既不退出也不干活，托盘图标点不了、
 //    窗口可能已经没了，用户唯一出路是任务管理器。报告实测过这种僵尸：1 线程、CPU 零
 //    增长、110–156MB、taskkill /F 都报"没有此任务"。
-//    现在用 Promise.race 给它 8 秒：超时就记 `[退出清理超时]` 并继续退出。
+//    现在用 Promise.race 给它 16 秒（多账号 worker 优雅 flush 需要时间）：超时就记
+//    `[退出清理超时]` 并继续退出。
 //    （报告同时诚实指出：僵尸的根因可能在内核/驱动层，应用层只能治"挂住不退"这一半。）
-const STOP_TIMEOUT_MS = 8000;
+const STOP_TIMEOUT_MS = 16000;
 // 退出收尾的最后一道保险：app.quit() 之后如果 4 秒还没退，直接结束进程。
 // 为什么需要（2026-10-17）：托盘里的「强制退出」已经合并进「退出」，用户不再有
 // "自己强杀"的入口 —— 那么"温和路径万一卡住"必须由程序自己接管，否则用户唯一的
@@ -3766,10 +6252,17 @@ app.on('before-quit', (event) => {
   // 还可能开新一轮 tick。已在途的 tick（正 await 在 1.2s 复核/探针上）清不掉，
   // 由 rebuildWindow 入口的 quitting/shuttingDown 守卫兜住。
   if (bootWatchdog) { clearInterval(bootWatchdog); bootWatchdog = null; }
+  // 多账号：正常路径在下面 stopDone 里先优雅停 worker（落盘），最后 finally
+  // 再 killPocOnQuit() 强杀兜底；不能在这里直接 /f，否则 worker 的最后一次 flush 被切掉。
+  // 小窗配置轮询也收掉：它每 300ms 调一次 syncWidget，退出清理期间若小窗已被
+  // 销毁而配置仍 enabled，会重新建窗、拖住 before-quit 的 16 秒/4 秒兜底链。
+  if (widgetSyncTimer) { clearInterval(widgetSyncTimer); widgetSyncTimer = null; }
   flushWindowState();                    // R66：真退出前把窗口几何落盘
   // R69：这里原本一行日志都没有，退出到底卡在哪一步全靠猜。现在进出都记，
   // 并给 core.stop() 计时 —— 万一真的挂住，日志里能直接看出是挂在 stop 上。
   if (!core) {
+    // core 不存在（启动失败/早期退出）：没有 stopDone 链，直接强杀残留 worker。
+    try { killPocOnQuit(); } catch { /* 清理失败不阻断退出 */ }
     logKey('quit', 'before-quit：放行（core 不存在）');
     return;
   }
@@ -3792,6 +6285,10 @@ app.on('before-quit', (event) => {
     .then(async () => {
       try { await desktopPetHost?.shutdown?.(); } catch (error) { logCritical('desktop-pet', `桌宠关闭失败：${describeError(error)}`); }
     })
+    // 先让各账号 worker 自己 app.stop()：会话索引/存档 flush 完之后再退。
+    // 8s 是单个账号停止（5s）之外给退出链的合理宽限；总 STOP_TIMEOUT 16s，
+    // 超时后 finally 里的 killPocOnQuit() 会强杀兜底。
+    .then(() => stopWorkersGracefully(8000))
     .then(() => core.stop())
     .then(() => 'ok')
     // 静态检查要求每条 .then 链自带 .catch；这里的 rejection 仍会传给下面的
@@ -3816,6 +6313,8 @@ app.on('before-quit', (event) => {
     .finally(() => {
       // 无论哪条路先到，都要把超时定时器清掉 —— 否则进程退出被这个未决 timer 拖着
       try { clearTimeout(stopTimer); } catch { /* 已触发就无需清 */ }
+      // 优雅停没成功的 worker 在这里强杀；已正常退出的条目是空操作。
+      try { killPocOnQuit(); } catch { /* 清理失败不阻断退出 */ }
       quitCleanupDone = true;
       app.quit();
       // ★ 最后一道（2026-10-17）：已经从托盘拿掉了"强制退出"，所以这里必须兜住
@@ -3835,7 +6334,7 @@ app.on('before-quit', (event) => {
 // 进程既不退也不走 before-quit → core.stop() 的存档 flush / abortAll / 花名册落盘
 // 全不执行，30 秒后保险丝 process.exit(1) 以「崩溃」结束（外层误判 + 数据丢失）。
 // 这里补上 SIGTERM/SIGINT：直接触发 app.quit() 走**同一条** before-quit 清理链
-//（8s 超时 + 4s 硬兜底 + shuttingDown/quitCleanupDone 双闸），不重复造轮子。
+//（16s 超时 + 4s 硬兜底 + shuttingDown/quitCleanupDone 双闸），不重复造轮子。
 // 与 instance-lock 的 30s 保险丝并存、互不冲突：正常路径下清理链先跑完并退出，
 // 保险丝 unref 不触发；只有清理链整个挂死时保险丝才作为最后兜底进程.exit(1)。
 function gracefulQuitFromSignal(signal) {

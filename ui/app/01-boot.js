@@ -26,6 +26,23 @@ let statusFailStreak = 0;
 // 失败计数还会乱序累加。每轮入口自增、写状态前比对，旧代一律丢弃。
 let statusSeq = 0;
 
+/** 用量页顶部「今日」速览：值真正变化时做一个 150ms 的轻淡入，避免数字直接跳。 */
+function setUsageStripText(el, text) {
+  if (!el || el.textContent === text) return;
+  el.textContent = text;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true) return;
+  // 2026-12-09：改走 qaAnimateOnce。顶栏这两个标签会被 refreshStatus 高频改写
+  // （SSE 每条消息都触发一次 + 15s 轮询），群活跃时一秒能变好几次 —— 旧实现
+  // 每次都新建一段淡入且互不取消，会叠出好几层半透明。
+  try {
+    qaAnimateOnce(
+      el,
+      [{ opacity: .45 }, { opacity: 1 }],
+      { duration: 150, easing: 'cubic-bezier(.33, 1, .68, 1)' }
+    );
+  } catch { /* WAAPI 不可用时直接显示 */ }
+}
+
 /** 顶栏进入"状态未知"态。 */
 function markStatusStale() {
   if (state.statusStale) return;
@@ -115,8 +132,8 @@ async function refreshStatus() {
     const costTxt = c && c.cost > 0 ? ` · ¥${c.cost.toFixed(3)}` : '';
     const rate = s.cacheHitRate;
     const rateTxt = rate > 0 ? ` · 缓存 ${Math.round(rate * 100)}%` : '';
-    $('#usage-label').textContent = `今日：${u.runs} 次运行 · ${fmtTokens(u.totalTokens)}${rateTxt}${costTxt}`;
-    $('#search-count-label').textContent = `搜索：${s.webSearchCount ?? u.webSearchCount ?? 0} 次`;
+    setUsageStripText($('#usage-label'), `今日：${u.runs} 次运行 · ${fmtTokens(u.totalTokens)}${rateTxt}${costTxt}`);
+    setUsageStripText($('#search-count-label'), `搜索：${s.webSearchCount ?? u.webSearchCount ?? 0} 次`);
     $('#pause-btn').textContent = state.paused ? '恢复' : '暂停';
     renderBanner();
     updateReadinessDots(s);
@@ -217,6 +234,10 @@ function updateReadinessDots(s) {
     if (dot) dot.className = 'rdot' + (d.ok ? ' on' : (d.wait ? ' wait' : ''));
     if (tag) tag.textContent = d.ok ? '' : (d.wait ? (d.waitText || '…') : d.off);
     item.title = d.title;
+    // 2026-12-10 a11y：静态 aria-label 会永远读「未就绪」，这里随状态重写。
+    const stateWord = d.ok ? '已就绪' : (d.wait ? '进行中' : '未就绪');
+    const jumpTo = item.dataset.target === 'settings' ? '设置' : '连接页';
+    item.setAttribute('aria-label', `${stateWord}：${d.title}${d.ok ? '' : `，点击前往${jumpTo}`}`);
   });
 }
 

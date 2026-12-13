@@ -12,7 +12,7 @@
 //   · 工厂函数（makeXxx）接收 deps/emit 而不是 import 全局单例 ——
 //     保持可测试，也避免模块级状态在拆分后变得不可追踪
 
-import { getConfig } from '../config.js';
+import { getConfig, getConfigWriteBlock, getLastConfigPersist } from '../config.js';
 import { skillManager } from '../skills/manager.js';
 import { effectiveVisionEnabled } from '../vision-scan.js';
 import { acquireForgeDraftLock } from '../forge-draft-lock.js';
@@ -49,6 +49,47 @@ export function lockForgeDraft(res, json, draftId, kind) {
   // 都会走 finish；断开后循环内部应自行检查 req.destroyed 收尾。
   res.once('finish', lock.release);
   return true;
+}
+
+/**
+ * 配置写盘结果（路由层统一口径）。
+ *
+ * updateConfig 在“启动时读配置失败”或 atomicWriteText 失败时只改内存、不抛错。
+ * 路由若直接回 ok:true，用户会以为设置已保存，重启后才发现密钥/开关还原。
+ * 这里紧接 updateConfig 调用之后读取持久化状态；调用方把它拼进响应即可。
+ *
+ * @returns {{saved:boolean, warning?:string}}
+ */
+export function configPersistStatus() {
+  const blocked = getConfigWriteBlock();
+  const persist = getLastConfigPersist();
+  const saved = !blocked && (!persist || persist.ok !== false);
+  if (saved) return { saved: true };
+  const reason = blocked?.code || persist?.reason || '磁盘写入失败';
+  return {
+    saved: false,
+    warning: `设置已生效，但没能写入磁盘（${reason}）。重启后可能还原，请检查磁盘空间/权限后重试。`
+  };
+}
+
+/**
+ * 外部路径的 Windows 入口闸：拒绝 UNC、设备路径与盘符根。
+ *
+ * 这些路径一旦交给 fs.statSync / fs.existsSync / fs.readdirSync，Windows 会
+ * 发起 SMB 连接（NTLM 凭据泄露风险）或打开设备命名空间。所有接受“用户指定
+ * 外部目录”的路由必须先过这里，再做任何文件系统探测。
+ *
+ * @param {unknown} raw
+ * @returns {boolean} true = 必须拒绝
+ */
+export function isUnsafeExternalPath(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return false;
+  // //server/share、\\server\share、\\.\device、\\?\volume
+  if (/^[\\/]{2}/.test(s)) return true;
+  // C: / C:\ / C:/：盘符根，遍历代价不可控
+  if (/^[A-Za-z]:[\\/]?$/.test(s)) return true;
+  return false;
 }
 
 // ── 状态接口热路径的短超时保护 ─────────────────────────────────────────

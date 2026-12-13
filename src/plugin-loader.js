@@ -34,6 +34,8 @@ import { skillManager } from './skills/manager.js';
 import { normalizeManifest, isManifestUsable, SKILL_API_VERSION, kindOfDir } from './skills/manifest.js';
 import { logger } from './logger.js';
 import { DANGEROUS_MODULE_PATTERN } from './dangerous-modules.js';
+// 全局对象 / process 别名规则：与 forge / fix 两道闸共享同一份正则真源（2026-12-05）。
+import { DANGER_PATTERNS, hitsAliasNoStrings } from './harness/danger-rules.mjs';
 // 插件界面契约（常量 / 路径校验 / URL 拼装 / CSP）—— 与 src/app.js 的静态服务、
 // ui/app/06-settings-render.js 的弹层共用同一份，见 src/skills/panel.js。
 import { PANEL_ROUTE_PREFIX, PANEL_DATA_FILE, normalizePanelAsset, panelUrl, panelDataUrl } from './skills/panel.js';
@@ -41,9 +43,13 @@ import { skillErrorText } from './skills/errors.js';
 import { getConfig, DATA_DIR } from './config.js';
 // 受保护 fetch（H3）：扩展的 api.fetch 必须走这里，不能给裸 globalThis.fetch
 import { guardedFetch } from './safe-fetch.js';
+import { sanitizeToolContext } from './plugin-context.js';
 import { atomicWriteText } from './atomic-write.js';
 // 注释剥离：危险模式正则只容忍空白，不容忍 token 之间的注释。详见 comment-strip.js。
 import { scrubComments } from './comment-strip.js';
+// 反混淆归一化（2026-12-05）：还原字符串里的转义、把 `'proc' + 'ess'` 折成一个字面量，
+// 让下面的规则能看见被拆开 / 转义过的名字。原文与归一化文本各跑一遍、取并集。
+import { deobfuscateLiterals, decodeIdentifierEscapes, stripStringLiterals } from './deobfuscate.js';
 
 // ⚠️ 必须以**模块自身位置**为锚点，不能用 process.cwd()。
 // 打包/安装版里 App 文件在 <install>/resources/app/，而快捷方式的"起始位置"
@@ -59,6 +65,8 @@ export const PLUGINS_DIR = path.resolve(APP_ROOT, 'plugins');
 
 // 由 app.js 在创建 OneBotClient 后注入，供声明了 qq_sticker 权限的插件调用 QQ 协议接口。
 let onebotClient = null;
+// qq_sticker 权限只暴露表情同步真正用到的两个只读接口（见 createSkillApi 的 qqCall）。
+const QQ_STICKER_CALL_METHODS = new Set(['fetch_custom_face_detail', 'get_image']);
 export function setOnebotClient(client) {
   onebotClient = client;
 }
@@ -141,6 +149,59 @@ function builtinModuleIds() {
  */
 export function isBuiltinModuleDir(dirName) {
   return builtinModuleIds().has(String(dirName || ''));
+}
+
+/**
+ * 读 forge 安装来源标记（2026-12-06）。
+ *
+ * 市场安装 / 锻造台安装都会在落盘后由 forge 写 `.forge-origin.json`；它记录
+ * generatedBy / source / confirmedBy / digest。这个文件是**安装器写的**，
+ * 不是插件包自带 —— zip-install 已把它从导入包里剥掉，forge 在拷贝完成后重写。
+ * 因此它可以作为"这个目录经过 forge（人类确认）安装"的标记，用于兼容市场插件：
+ * 这些插件历史上依赖 ctx.onebot / ctx.store / ctx.sender，如果按普通第三方
+ * 插件裁剪会全部失效。
+ */
+export function forgeOriginOf(dir) {
+  try {
+    const root = path.resolve(String(dir || ''));
+    // 2026-12-06（P1）：Windows 文件系统大小写不敏感，`.FORGE-ORIGIN.JSON`
+    // 会被 readFileSync 当成 `.forge-origin.json`。本地导入包只要带一个大写变体，
+    // 就能拿到 forge/市场插件的完整宿主上下文。必须按 readdir 的真实名字精确匹配。
+    const names = fs.readdirSync(root);
+    if (!names.includes('.forge-origin.json')) return null;
+    const p = path.join(root, '.forge-origin.json');
+    const st = fs.lstatSync(p);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const m = JSON.parse(fs.readFileSync(p, 'utf8'));
+    if (!m || typeof m !== 'object') return null;
+    if (String(m.generatedBy || '') !== 'extension-forge') return null;
+    return m;
+  } catch { return null; }
+}
+
+/**
+ * 一个模块目录的宿主访问级别。
+ * @param {string} dir 模块根目录
+ * @param {string[]} permissions manifest.permissions
+ * @returns {{builtin:boolean, trusted:boolean, forgeTrusted:boolean, forgeOrigin:object|null, fullHostAccess:boolean}}
+ */
+export function pluginHostAccess(dir, permissions = []) {
+  const resolved = path.resolve(String(dir || ''));
+  const dirName = path.basename(resolved);
+  const parent = path.dirname(resolved);
+  const builtin = isBuiltinModuleDir(dirName)
+    && [path.resolve(PLUGINS_DIR), path.resolve(SKILLS_DIR)].some((root) => root === parent);
+  let trusted = false;
+  try { trusted = (getConfig().trustedPlugins || []).map(String).includes(dirName); } catch { trusted = false; }
+  const forgeOrigin = forgeOriginOf(resolved);
+  const forgeTrusted = !!forgeOrigin;
+  // 2026-12-06（P1）：manifest.permissions 是插件作者自己写的，不能成为
+  // “原始 onebot/store/sender”的授权来源。只有随包内置、用户显式 trustedPlugins、
+  // 或经过 forge 安装（带来源标记）的模块才拿完整宿主对象；普通第三方一律走
+  // plugin-context 的当前会话门面。需要 QQ 原始能力的第三方插件应改用
+  // permissions: ["qq_sticker"] 的 api.qqCall（只读表情接口），而不是自声明 qq_raw。
+  const fullHostAccess = builtin || trusted || forgeTrusted;
+  return { builtin, trusted, forgeTrusted, forgeOrigin, fullHostAccess };
 }
 
 /** 递归列出模块目录下全部文件（相对路径，跳过 node_modules 与隐藏项，深度上限 8）。 */
@@ -379,6 +440,20 @@ const GET_BUILTIN_MODULE_RE = /process\s*\.\s*getBuiltinModule\b|process\s*\.\s*
 const MAIN_MODULE_RE = /\bmainModule\b/;
 /** ④-b module.require —— 与 mainModule.require 同一类 CJS 逃生门。 */
 const MODULE_REQUIRE_RE = /\bmodule\s*\.\s*require\b/;
+/**
+ * ④-c CommonJS 包装器逃生门（2026-12-06）。
+ *
+ * 插件虽然默认按 ESM `import()` 加载，但 `.cjs` 或带
+ * `package.json {"type":"commonjs"}` 的 `.js` 会走 CJS 包装器。CJS 包装器里
+ * `module` / `require` 是**局部变量**，不在任何 import/require 字面量规则里：
+ *   const fs = module['constructor']._load('fs');
+ *   const fs = require.cache[require.resolve('fs')].exports;
+ *   const fs = require.main.require('fs');
+ * 这些都能在不出现 `require('fs')` 的前提下拿到内置模块。实测
+ * `checkPluginTrust` 对第一行返回 ok:true。这里按"逃生门成员"而不是整个
+ * `module` 关键字拦截：正常 CJS 的 `module.exports` / `exports.setup` 不受影响。
+ */
+const CJS_ESCAPE_RE = /\bmodule\s*\[\s*['"](?:constructor|_load|parent|children)['"]|\bmodule\s*\.\s*(?:constructor|_load|parent|children)\b|\brequire\s*\.\s*(?:cache|main|extensions)\b/;
 /** ⑤ 动态加载：`require(name)` / `import(name)`。目标不是字面量，静态黑名单
  *  追不到（`require('node:'.concat('fs'))`、`require(String.fromCharCode(...))`
  *  都走这里）。与"拼接/模板串"同一口径：默认拒绝，确需动态加载走 trustedPlugins。 */
@@ -406,6 +481,25 @@ const EVAL_COMPUTED_RE = /(?:globalThis|global|window|self|process)\s*\[\s*['"](
 /** 凭据文件与进程环境（与 extension-forge/gate.js 同口径，两处都要守）。 */
 const CREDENTIAL_RE = /account\.json|config\.json|\.env\b|dshProviderKeys|accessToken|httpAccessToken|process\.env/;
 /**
+ * 2026-12-05（P1）：全局对象 / process 的"别名取得"。
+ *
+ * 上面的别名规则都锚在字面量上（`const x = globalThis;`、`const x = process;`、
+ * 连续的成员名 `getBuiltinModule` / `fetch` / `binding`）。实测这一组写法全部放行：
+ *   const g = (0, globalThis);          // 逗号表达式：`=\s*globalThis` 锚点落空
+ *   const p = g['proc' + 'ess'];        // 成员名拆成两段：没有任何规则认得
+ *   p['getBuiltin' + 'Module']('node:fs');
+ *   g['fe' + 'tch']('http://127.0.0.1:…');   // 绕过 safe-fetch 的 SSRF / 超时 / 大小限制
+ * 对策分两层：
+ *   ① 归一化（deobfuscate.js）把拆开 / 转义的名字还原，交给上面的既有规则；
+ *   ② 结构判定：globalThis / global / process 的裸出现，只要不是"直接 `.成员`"等一小组
+ *      明确无害的形态，就算"把对象本身取走"。实现与口径都在 harness/danger-rules.mjs 的
+ *      findGlobalTake()（与 forge / fix 两道闸共享；那里写了为什么不用正则去枚举形态 ——
+ *      同一天先写的两条正则实测既漏 `??` / 三元 / 跨文件，又误伤 `const { env } = process`）。
+ *      `global` 在 Node 的 ESM 里同样指向全局对象（`self` / `window` 在 Node 里不存在，不收）。
+ * 别名不可见时 `g.fetch(url)` 在本闸没有任何规则认得，所以 ② 是防直连网络的唯一防线。
+ * 确有需要请走 trustedPlugins。
+ */
+/**
  * 裸 fetch 绕过。createSkillApi 提供的 `api.fetch` 会走 guardedFetch（SSRF / DNS
  * 固定 / 超时 / 大小限制）；而插件直接调 Node 全局 `fetch` / `globalThis.fetch`
  * 就绕过了整套网络防线（读取 169.254.169.254 元数据、打本机管理接口）。
@@ -425,57 +519,9 @@ const FETCH_COMPUTED_RE = /(?:globalThis|global|window|self)\s*\[\s*['"]fetch['"
 //   2026-11-24 复审修：bind/call/apply 分支的 fetch 未锚定裸/全局——`api.fetch.bind(api)`
 //   是合法包装（api.fetch 本身就是受守卫的），不误伤。
 
-/**
- * 去掉字符串字面量（保留代码结构），用于「裸 fetch」检查。
- * 2026-11-23 补：直接扫原文时，插件日志/提示词里写 `fetch()` 也会被误判成
- * 绕过安全网 —— 这类误伤会让合法第三方插件装不上。模块说明符检查仍用原文
- * （它本来就在字符串里），只有 fetch 检查用这份去字符串文本。
- */
-function stripStringLiterals(code) {
-  const s = String(code ?? '');
-  let out = '';
-  let i = 0;
-  const skipQuote = (q) => {
-    i += 1;
-    while (i < s.length) {
-      const c = s[i];
-      if (c === '\\') { i += 2; continue; }
-      if (c === q) { i += 1; return; }
-      i += 1;
-    }
-  };
-  while (i < s.length) {
-    const c = s[i];
-    if (c !== "'" && c !== '"' && c !== '`') { out += c; i += 1; continue; }
-    const quote = c;
-    i += 1;
-    let expr = '';
-    while (i < s.length) {
-      const ch = s[i];
-      if (ch === '\\') { i += 2; continue; }
-      // 模板插值里的代码不能被当成"字符串内容"抹掉：`${fetch(...)}` 必须被检查到。
-      if (quote === '`' && ch === '$' && s[i + 1] === '{') {
-        i += 2;
-        let depth = 1;
-        const start = i;
-        while (i < s.length && depth > 0) {
-          const x = s[i];
-          if (x === "'" || x === '"' || x === '`') { skipQuote(x); continue; }
-          if (x === '{') depth += 1;
-          else if (x === '}') { depth -= 1; if (!depth) break; }
-          i += 1;
-        }
-        expr += s.slice(start, i);
-        if (s[i] === '}') i += 1;
-        continue;
-      }
-      if (ch === quote) { i += 1; break; }
-      i += 1;
-    }
-    out += expr || ' ';
-  }
-  return out;
-}
+// 去字符串文本（字符串内容抹掉、模板插值里的代码保留）：用于「裸 fetch」「全局对象别名」
+// 这类检查。实现已提到 deobfuscate.js，与 forge / fix 两道闸共用同一份（2026-12-05）——
+// 原先这里是 plugin-loader 的私有函数，两道闸要用只能再抄一份，正是规则漂移的老问题。
 
 /**
  * 递归读取入口所在目录下的所有 .js（跳过 node_modules）。
@@ -700,29 +746,37 @@ function collectImportedFiles(entryPath, moduleDir, out = [], visited = new Set(
   //   `import{evil}from'./node_modules/evil/index.js'` / `import'./.hidden/evil.js'` 抽不到
   //   specifier，而 node_modules / 隐藏目录本就被 readJsFiles 跳过、全靠这里兜底 → 扫描盲区。
   //   放宽为 `\s*`（含 from 前导 \s*），实测 4 种写法均能抽出 specifier。
-  const re = /(?:import|export)\s*(?:[^'";]*?\s*from\s*)?['"]([^'"\r\n]+)['"]|import\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)|require\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/g;
+  const re = /(?:import|export)\s*(?:[^'";]*?\s*from\s*)?(['"`])([^'"`\r\n]+)\1|import\s*\(\s*(['"`])([^'"`\r\n]+)\3\s*\)|require\s*\(\s*(['"`])([^'"`\r\n]+)\5\s*\)/g;
   // 2026-11-19 修（复核轮 P1 残余）：先剥注释再抽说明符 ——
   //   `import/*x*/{evil}/*x*/from/*x*/'./node_modules/evil/index.js'` 是合法 ESM，
   //   原实现会被注释卡住，依赖链扫描直接漏掉这个文件。
   const scanText = scrubComments(text, { collapse: true });
   let m;
-  while ((m = re.exec(scanText)) !== null) specs.push(m[1] || m[2] || m[3]);
+  while ((m = re.exec(scanText)) !== null) specs.push(m[2] || m[4] || m[6]);
   for (const spec of specs) {
+    // 2026-12-06（P1）：拼接/模板说明符静态不可知，直接 fail-closed。
+    if (spec.includes('${')) return { files: out, truncated: true };
+    // Node 的 ESM 允许说明符带 query/hash（`./x.js?t=1`），解析文件时必须剥掉。
+    // ⚠️ `#alias` 本身就是 package-imports 的 private specifier，不能把开头的
+    //    `#` 当 fragment 剥掉（否则 `#p` 变成空串，整条依赖链静默跳过）。
+    const cleanSpec = spec.startsWith('#') ? spec.replace(/\?.*$/, '') : spec.replace(/[?#].*$/, '');
     let target = null;
-    if (spec.startsWith('#')) {
+    if (/^node:/.test(cleanSpec)) continue;   // 内置模块由能力规则单独拦
+    if (/^(?:data|blob|file):/i.test(cleanSpec)) return { files: out, truncated: true };
+    if (cleanSpec.startsWith('#')) {
       // 2026-11-26 终审（P1）：`#alias` 走 package.json 的 imports 映射，
       //   解析不到就无法知道真实执行的是哪个文件 —— fail-closed。
-      target = resolvePackageImport(spec, abs, realRoot);
+      target = resolvePackageImport(cleanSpec, abs, realRoot);
       if (!target) return { files: out, truncated: true };
-    } else if (/^\.{1,2}\//.test(spec)) {
-      const base = path.resolve(path.dirname(abs), spec);
+    } else if (/^\.{1,2}\//.test(cleanSpec)) {
+      const base = path.resolve(path.dirname(abs), cleanSpec);
       // 解析到真实文件：先试原样，再试常见扩展名与 index（ESM 相对 import 通常带扩展名）
       const candidates = [base, `${base}.js`, `${base}.mjs`, `${base}.cjs`, path.join(base, 'index.js')];
       for (const c of candidates) {
         try { if (fs.statSync(c).isFile()) { target = c; break; } } catch { /* try next */ }
       }
     } else {
-      const bare = resolveBareSpecifier(spec, abs, realRoot);
+      const bare = resolveBareSpecifier(cleanSpec, abs, realRoot);
       if (bare?.entry) {
         target = bare.entry;
       } else if (bare?.pkgDir) {
@@ -735,11 +789,68 @@ function collectImportedFiles(entryPath, moduleDir, out = [], visited = new Set(
         continue;
       }
     }
-    if (!target) continue;
+    if (!target) {
+      // 2026-12-06（P1）复核：静态相对 import 解析不到时 Node 自身会加载失败，
+      // 动态 import 也可能永远不会执行 —— 这里不把"文件不存在"当成扫描截断，
+      // 否则 `import('./safe.js')` 这类正常插件会被误杀。真正要拦的是
+      // "文件存在、但 query/hash/反引号让旧解析错过它"：那会解析成功并在
+      // collectImportedFiles 的目录界检查里被拒绝。
+      continue;
+    }
     const r = collectImportedFiles(target, moduleDir, out, visited, depth + 1);
     if (r.truncated) return r;
   }
   return { files: out, truncated: false };
+}
+
+/**
+ * 第三方插件入口是否为 ESM（2026-12-06）。
+ *
+ * 为什么单独判：Node 对 `.js` 的模块格式由**最近一层 package.json 的 type**
+ * 决定；`.cjs` 恒为 CJS。CJS 包装器自带 `module` / `require`，静态正则再怎么
+ * 补都可能有新的成员写法，最稳的办法是让第三方插件只能走 ESM —— 内置模块
+ * 与 trustedPlugins 在调用本函数之前已经放行，不受影响。
+ *
+ * @returns {string} 空串 = 可确认是 ESM；否则返回拒绝原因
+ */
+function cjsEntryReason(entryPath, moduleDir) {
+  const entry = path.resolve(String(entryPath || ''));
+  const ext = path.extname(entry).toLowerCase();
+  if (ext === '.mjs') return '';
+  if (ext === '.cjs') return '入口是 .cjs';
+  // .js / 无扩展名：从入口目录向上找最近的 package.json，遇到 moduleDir 停。
+  const root = path.resolve(String(moduleDir || path.dirname(entry)));
+  let dir = path.dirname(entry);
+  for (;;) {
+    const pj = path.join(dir, 'package.json');
+    if (fs.existsSync(pj)) {
+      try {
+        const type = String(JSON.parse(fs.readFileSync(pj, 'utf8'))?.type || '').toLowerCase();
+        if (type === 'commonjs') return '最近的 package.json 声明 type=commonjs';
+        if (type === 'module') return '';
+      } catch { /* 坏清单：继续向上，最终按保守处理 */ }
+    }
+    if (path.resolve(dir) === root) break;
+    const parent = path.dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  // 没找到 type=module：若模块在 app 根内，app 根 package.json 的 type=module 生效。
+  try {
+    const appType = String(JSON.parse(fs.readFileSync(path.join(APP_ROOT, 'package.json'), 'utf8'))?.type || '').toLowerCase();
+    const rel = path.relative(APP_ROOT, root);
+    if (appType === 'module' && !rel.startsWith('..') && !path.isAbsolute(rel)) return '';
+  } catch { /* ignore */ }
+  // app 根外、又没有显式 type：按**入口源码**判断。ESM 语法（import/export）
+  // 直接放行；module.exports / exports. / require( / module[...] 则按 CJS 拒绝。
+  // 这样临时目录 / 自定义 root 里的正常 ESM 不会被误伤，CJS 逃生门仍然拦住。
+  try {
+    const text = stripStringLiterals(scrubComments(fs.readFileSync(entry, 'utf8'), { collapse: true }));
+    const hasEsm = /\b(?:import|export)\b/.test(text);
+    const hasCjs = /\bmodule\s*\[|\bmodule\s*\.\s*exports\b|\bexports\s*\.|\brequire\s*\(/.test(text);
+    if (hasCjs && !hasEsm) return '入口源码是 CommonJS（module.exports / exports / require）';
+  } catch { /* 读不到：交给上面的能力扫描按 fail-closed 处理 */ }
+  return '';
 }
 
 /**
@@ -778,6 +889,21 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
   let trusted = [];
   try { trusted = getConfig().trustedPlugins || []; } catch { trusted = []; }
   if (Array.isArray(trusted) && trusted.map(String).includes(dirName)) return { ok: true };
+
+  // 第三方插件只接受 ESM（内置 / trustedPlugins 已在上面放行）。
+  // 理由见 cjsEntryReason / CJS_ESCAPE_RE 的注释：CJS 包装器的 module/require
+  // 是静态闸永远追不完的逃生门（2026-12-06 实测 module['constructor']._load 过闸）。
+  const cjsReason = cjsEntryReason(entryPath, moduleDir || path.dirname(entryPath));
+  if (cjsReason) {
+    return {
+      ok: false,
+      reason: `模块「${id}」的入口不是 ESM（${cjsReason}）。第三方插件只允许 ESM：`
+        + '请把入口改成 .mjs，或在模块根 package.json 里写 "type": "module"，'
+        + '并移除 CommonJS 的 .cjs 文件。CJS 包装器可以绕过模块能力闸，'
+        + '若确认可信，请在 config.trustedPlugins 里加入目录名（这里填 '
+        + `"${dirName}"）。`,
+    };
+  }
 
   let files = [];
   let truncated = false;
@@ -830,16 +956,64 @@ export function checkPluginTrust(id, entryPath, moduleDir) {
     //   字符串字面量原样保留（说明符本身就在字符串里），不会误伤。
     const code = scrubComments(f.text, { collapse: true });
     const codeNoStrings = stripStringLiterals(code);
-    if (DANGEROUS_MODULE_RE.test(code)) bad.push(`${f.path}（导入了高危 Node 模块）`);
-    else if (CONCAT_LOAD_RE.test(code) || TEMPLATE_LOAD_RE.test(code)) bad.push(`${f.path}（运行期拼接/模板串决定加载目标 —— 静态检查覆盖不到）`);
-    else if (GET_BUILTIN_MODULE_RE.test(code)) bad.push(`${f.path}（getBuiltinModule / process.binding 可绕过模块检查）`);
+    // 2026-12-05（P1）：再备一份"反混淆归一化"文本（见 deobfuscate.js 与 findGlobalTake）。
+    //   每条规则在原文与归一化文本上各跑一遍、取并集 —— 归一化只会让被藏起来的字面量显形。
+    const codeNorm = deobfuscateLiterals(code);
+    // 2026-12-05（P1 补丁）：标识符里的 \u / \x 转义与字面名字等价（`fet\u0063h`、
+    //   `proc\u0065ss`、`glob\u0061lThis`），字符串归一化不会碰它们，必须再解一遍。
+    const codeScan = decodeIdentifierEscapes(codeNorm);
+    const normReady = codeNorm !== code;
+    const scanReady = codeScan !== code;
+    const normNoStrings = normReady ? stripStringLiterals(codeNorm) : null;
+    const scanNoStrings = scanReady
+      ? (codeScan === codeNorm ? normNoStrings : stripStringLiterals(codeScan))
+      : null;
+    const hit = (re) => re.test(code)
+      || (normReady && re.test(codeNorm))
+      || (scanReady && re.test(codeScan));
+    const hitNoStr = (re) => re.test(codeNoStrings)
+      || (normNoStrings !== null && re.test(normNoStrings))
+      || (scanNoStrings !== null && re.test(scanNoStrings));
+    // 2026-12-06（复核 P1）：上面 `hit()` 扫的是**含字符串**的原文 —— 这是必需的
+    //   （import 的说明符本身就在字符串里）。代价是插件帮助文案里的示例也会命中：
+    //   `const HELP = "不要 import 'node:fs'"` 会被判成真实导入、整包拒绝，
+    //   装完直接加载失败且提示"导入了高危 Node 模块"，用户完全看不出是文案问题。
+    //   `hitInCode()` 额外要求"匹配区间里至少有一个字符位于代码上下文"：
+    //   真实 import 的 `import` 关键字在代码里 → 命中；整段落在字符串里的文案
+    //   在 codeNoStrings 里是空白 → 跳过。
+    //   只用于**自带代码 token 的规则**（import/require/process.exit/process.env）；
+    //   `CREDENTIAL_RE` 只匹配文件名、可以整段落在字符串里，必须继续用 hit()，
+    //   否则 `fs.readFileSync('config.json')` 会漏检。
+    const hitInCode = (re) => {
+      const scan = (text, plain) => {
+        if (!text || typeof plain !== 'string') return false;
+        const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+        const g = new RegExp(re.source, flags);
+        let m;
+        while ((m = g.exec(text)) !== null) {
+          if (m[0].length === 0) { g.lastIndex += 1; continue; }
+          if (/[^\s]/.test(plain.slice(m.index, m.index + m[0].length))) return true;
+        }
+        return false;
+      };
+      return scan(code, codeNoStrings)
+        || (normNoStrings !== null && scan(codeNorm, normNoStrings))
+        || (scanNoStrings !== null && scan(codeScan, scanNoStrings));
+    };
+    if (hitInCode(DANGEROUS_MODULE_RE)) bad.push(`${f.path}（导入了高危 Node 模块）`);
+    else if (hit(CONCAT_LOAD_RE) || hit(TEMPLATE_LOAD_RE)) bad.push(`${f.path}（运行期拼接/模板串决定加载目标 —— 静态检查覆盖不到）`);
+    else if (hitInCode(GET_BUILTIN_MODULE_RE)) bad.push(`${f.path}（getBuiltinModule / process.binding 可绕过模块检查）`);
+    else if (hitInCode(DANGER_PATTERNS.processExit)) bad.push(`${f.path}（终止/杀死进程 process.exit / abort / kill —— 会直接杀掉整个应用或别的进程）`);
+    else if (hitInCode(DANGER_PATTERNS.envRead)) bad.push(`${f.path}（读取进程环境变量 process.env —— 里面有 token / 密钥）`);
     else if (MAIN_MODULE_RE.test(code) || MODULE_REQUIRE_RE.test(code)) bad.push(`${f.path}（mainModule.require / module.require 等价绕过模块检查）`);
-    else if (DYNAMIC_LOAD_RE.test(code)) bad.push(`${f.path}（require/import 的目标不是字面量 —— 静态检查覆盖不到）`);
-    else if (ESCAPED_SPECIFIER_RE.test(code)) bad.push(`${f.path}（模块说明符用 \\u / \\x 转义 —— 静态检查覆盖不到）`);
-    else if (REMOTE_SPECIFIER_RE.test(code)) bad.push(`${f.path}（data:/blob:/百分号编码的模块说明符 —— 内容静态检查覆盖不到）`);
-    else if (EVAL_RE.test(codeNoStrings) || EVAL_COMPUTED_RE.test(code)) bad.push(`${f.path}（eval / Function / constructor 动态执行 —— 静态检查覆盖不到）`);
-    else if (FETCH_BYPASS_RE.test(codeNoStrings) || FETCH_COMPUTED_RE.test(code)) bad.push(`${f.path}（直接调用 fetch / 全局 fetch，绕过 safe-fetch 的 SSRF、超时与大小限制）`);
-    else if (CREDENTIAL_RE.test(code)) bad.push(`${f.path}（涉及凭据文件或进程环境）`);
+    else if (hit(CJS_ESCAPE_RE)) bad.push(`${f.path}（CommonJS module/require 逃生门：module.constructor._load / require.cache / require.main —— 静态检查覆盖不到）`);
+    else if (hit(DYNAMIC_LOAD_RE)) bad.push(`${f.path}（require/import 的目标不是字面量 —— 静态检查覆盖不到）`);
+    else if (hit(ESCAPED_SPECIFIER_RE)) bad.push(`${f.path}（模块说明符用 \\u / \\x 转义 —— 静态检查覆盖不到）`);
+    else if (hit(REMOTE_SPECIFIER_RE)) bad.push(`${f.path}（data:/blob:/百分号编码的模块说明符 —— 内容静态检查覆盖不到）`);
+    else if (hitNoStr(EVAL_RE) || hit(EVAL_COMPUTED_RE)) bad.push(`${f.path}（eval / Function / constructor 动态执行 —— 静态检查覆盖不到）`);
+    else if (hitNoStr(FETCH_BYPASS_RE) || hit(FETCH_COMPUTED_RE)) bad.push(`${f.path}（直接调用 fetch / 全局 fetch，绕过 safe-fetch 的 SSRF、超时与大小限制）`);
+    else if (hitsAliasNoStrings(codeNoStrings) || (normNoStrings !== null && hitsAliasNoStrings(normNoStrings)) || (scanNoStrings !== null && hitsAliasNoStrings(scanNoStrings))) bad.push(`${f.path}（把全局对象或 process 本身取走当别名（逗号表达式 / 三元 / 解构 / 导出等）—— 静态别名规则覆盖不到）`);
+    else if (hit(CREDENTIAL_RE)) bad.push(`${f.path}（涉及凭据文件或进程环境）`);
     if (bad.length >= 3) break;
   }
   if (!bad.length) return { ok: true };
@@ -1116,7 +1290,33 @@ async function importEntryBustingLibs(entryPath, stamp, log = () => {}) {
  */
 // 内置化（2026-10-21）：harness 模块由核心直接注册，复用同一份 api 工厂 ——
 // 两套实现对 storage/panel/registerTool 的前缀规则一旦分叉，工具名就会出现 "两套命名"。
-export function createSkillApi(skillId, permissions = [], { core = false } = {}) {  const has = (name) => permissions.includes(name);
+const PLUGIN_CAPABILITY_DENY_EXACT = new Set([
+  'chat.ban-state',
+  'video.frames',
+  'video.frames.available',
+  'cache.snapshot',
+  'desktop.pet.service'
+]);
+const PLUGIN_CAPABILITY_DENY_PREFIX = [
+  'llm.',
+  'memory.',
+  'desktop.pet.',
+  'cache.'
+];
+
+/** 普通第三方插件不能通过 api.capability() 调用的能力（纯函数，便于单测）。 */
+export function isPluginCapabilityDenied(name, { core = false, fullHostAccess = false } = {}) {
+  if (core === true || fullHostAccess === true) return false;
+  const cap = String(name || '').trim();
+  if (!cap) return false;
+  if (PLUGIN_CAPABILITY_DENY_EXACT.has(cap)) return true;
+  return PLUGIN_CAPABILITY_DENY_PREFIX.some((prefix) => cap.startsWith(prefix));
+}
+
+export function createSkillApi(skillId, permissions = [], { core = false, fullHostAccess = false } = {}) {
+  // core / 显式 fullHostAccess 的插件保留原始宿主对象；其余走 plugin-context 门面。
+  const hostAccess = core === true || fullHostAccess === true;
+  const has = (name) => permissions.includes(name);
   return {
     // 注册工具（自动加 skillId 前缀 + 绑定来源，便于开关联动与批量清理）
     registerTool: (def) => {
@@ -1154,7 +1354,7 @@ export function createSkillApi(skillId, permissions = [], { core = false } = {})
       const guarded = typeof def.execute === 'function'
         ? guardToolExecute(def.execute, skillId, prefixedId)
         : def.execute;
-      registerTool({ ...def, id: prefixedId, skillId, _plugin: skillId, execute: guarded });
+      registerTool({ ...def, id: prefixedId, skillId, _plugin: skillId, fullHostAccess: hostAccess, execute: guarded });
       return prefixedId;
     },
     // 读取本 Skill 的配置（默认值已由 manifest.settings 合并）
@@ -1211,6 +1411,13 @@ export function createSkillApi(skillId, permissions = [], { core = false } = {})
         console.warn(`[plugin-loader] 插件 ${skillId} 试图调用受保护能力 ${name}，已拒绝`);
         return undefined;
       }
+      // 2026-12-06（P1）：凭据/全局状态/任意文件/跨插件数据类能力同样只给
+      // 内置、trusted、forge 与 harness core；普通第三方插件拿到账号池明文 Key
+      // 就等于绕过了所有静态权限扫描。fullHostAccess 已覆盖 builtin/trusted/forge。
+      if (!hostAccess && isPluginCapabilityDenied(name)) {
+        logger.warn(`skill:${skillId}`, `拒绝第三方插件调用敏感能力 ${name}`);
+        return undefined;
+      }
       for (const p of skillManager.getCapabilityProviders(name, {})) {
         try { return p.fn(args); } catch { return undefined; }
       }
@@ -1258,7 +1465,13 @@ export function createSkillApi(skillId, permissions = [], { core = false } = {})
         err.code = av.code;
         throw err;
       }
-      return await d.execute(ctx, args ?? {});
+      // 2026-12-06：callTool 的 ctx 由插件传入，不能让它借宿主工具绕过上下文裁剪。
+      // 第三方工具只能拿当前会话门面；内置工具 / fullHostAccess 保持原 ctx。
+      let full = d.fullHostAccess === true || !d.skillId;
+      if (!full) {
+        try { full = skillManager.registry.get(d.skillId)?.fullHostAccess === true; } catch { full = false; }
+      }
+      return await d.execute(full ? ctx : sanitizeToolContext(ctx), args ?? {});
     },
     // 日志（2026-10-22 F6：改道 logger，落盘 + 分级 + 脱敏）。
     // 原先只进 console：`data/logs/*.log` 里 [skill: 行数为 0 —— 插件写的
@@ -1284,10 +1497,21 @@ export function createSkillApi(skillId, permissions = [], { core = false } = {})
     // 只有声明了 qq_sticker 权限才能调用 QQ 协议接口（取收藏表情、群成员信息等）。
     // 发送表情本身走 ctx.sender.sendSticker，无需额外 API；但同步收藏表情需要
     // onebot.call('fetch_custom_face_detail')，而 onebot 客户端只在主进程里。
+    //
+    // ⚠️ 2026-12-04（安全审计 P1）：这里原来把 `onebot.call` 整个透传 —— 声明了
+    //   qq_sticker 的插件可以调 send_private_msg / get_group_msg_history / 群管理等
+    //   任意 OneBot 动作，绕过白名单、屏蔽名单、发送配额与泄露检查。权限名是
+    //   "表情"，能力面就必须只有表情相关的两个只读接口。
     qqCall: has('qq_sticker')
       ? (method, params = {}) => {
+          const name = String(method || '').trim();
+          if (!QQ_STICKER_CALL_METHODS.has(name)) {
+            return Promise.reject(new Error(
+              `Skill ${skillId} 的 qq_sticker 权限只允许 ${[...QQ_STICKER_CALL_METHODS].join(' / ')}，不能调用 ${name || '(空)'}`
+            ));
+          }
           if (!onebotClient) return Promise.reject(new Error('OneBot 客户端尚未初始化'));
-          return onebotClient.call(method, params);
+          return onebotClient.call(name, params);
         }
       : () => Promise.reject(new Error(`Skill ${skillId} 未声明 qq_sticker 权限`)),
     utils: {
@@ -1579,7 +1803,14 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
   //    以前从 raw 读且要求恰好是数组 —— 清单写 "permissions": "web_fetch"（字符串）
   //    会静默变成零权限，fetch 永远 reject 且毫无线索（收包人报告④"归一化丢失"）。
   const permissions = Array.isArray(manifest.permissions) ? manifest.permissions : [];
-  const api = createSkillApi(manifest.id, permissions);
+  // 2026-12-06：判断这个模块是不是"可以拿原始宿主对象"的模块。
+  //   · 内置：目录名在 builtin-modules.json 基线里，且确实装在 app 的 plugins/skills 根下；
+  //   · trustedPlugins：用户在 config 里显式信任的目录名；
+  //   · forge 安装：目录里有安装器写入的 .forge-origin.json；
+  //   · 普通第三方：即使 manifest.permissions 写了 qq_raw，也只拿当前会话门面；
+  //     QQ 原始能力请使用 qq_sticker 的 api.qqCall（只读表情接口）。
+  const hostAccess = pluginHostAccess(dir, permissions);
+  const api = createSkillApi(manifest.id, permissions, hostAccess);
 
   // ── 新旧交替的顺序闸（2026-09 修订版）────────────────────────────────────
   // 目标有两个，且互相牵制：
@@ -1698,6 +1929,11 @@ async function loadSkillDir(dir, { log = console.log, kind = null } = {}) {
     kind,
     api: apiWithCollect,
     toolIds,
+    // 2026-12-06：hook 上下文是否保留原始 onebot/store/sender（见 plugin-context.js）
+    builtin: hostAccess.builtin,
+    trusted: hostAccess.trusted,
+    forgeTrusted: hostAccess.forgeTrusted,
+    fullHostAccess: hostAccess.fullHostAccess,
     // 生命周期与扩展点（可选）
     available: typeof mod.available === 'function' ? mod.available : null,
     availableReason: '',

@@ -16,13 +16,20 @@ let mnOpening = false;
 let memListViewSeq = 0;
 // 设置页 /api/config 读取代际：两个请求乱序返回时，旧配置不能覆盖新配置。
 let settingsLoadSeq = 0;
-async function loadMemoryView() {
+async function loadMemoryView({ quiet = false } = {}) {
   const seq = ++memListViewSeq;
   try {
     const [cfg, chats] = await Promise.all([api('/api/config'), api('/api/chats')]);
+    // 2026-12-06（P2）：/api/config 之后还要等 /api/memory-files；这期间用户可能
+    // 已在设置页保存（state.configRev 前进）或收到远端更新。此时不能再把旧 cfg
+    // 整份写回 state.config，否则下一次设置保存会用旧值覆盖刚保存的配置。
+    const configRevAtFetch = Number(state.configRev) || 0;
     const files = await api('/api/memory-files');
     if (seq !== memListViewSeq) return;   // 迟到的旧响应不能盖掉刚删除/刚更新的列表
-    state.config = cfg;
+    const configRevNow = Number(state.configRev) || 0;
+    if (!(state.config && configRevAtFetch && configRevNow && configRevNow !== configRevAtFetch)) {
+      state.config = cfg;
+    }
     state.memoryFiles = files.files || [];
     state.chats = chats.chats || [];
     // 用后端状态校正本地记录：覆盖"页面刚刷新""SSE 断连期间状态变化"两种情况。
@@ -40,7 +47,18 @@ async function loadMemoryView() {
         }
       }
     }
-    renderMemoryList();
+    // 切页短路（与 loadSessions/loadChats 同口径）：quiet 且列表数据一字未变时
+    // 跳过整块 renderMemoryList，避免切回记忆页时列表节点被整体替换 ——
+    // 入场动画重播（闪一下）、正在 hover/点击的条目被瞬间换掉。
+    // 注意短路**只跳列表重绘**：上面的 configRev 校正、consolidating 状态校正
+    // 是纯 state 副作用，必须照常执行；下面的详情刷新也不受影响。
+    // 签名覆盖 renderMemoryList 的全部数据源：memoryFiles（列表行）、chats（群名映射）、
+    // consolidating（busy 徽标）；查询词/筛选模式由输入事件自己触发重绘，不计入。
+    const sig = JSON.stringify([state.memoryFiles, state.chats, state.consolidating]);
+    if (!(quiet && state.memorySig === sig)) {
+      state.memorySig = sig;
+      renderMemoryList();
+    }
     if (state.currentMemoryChatKey) loadMemoryDetail(state.currentMemoryChatKey);
   } catch (e) {
     if (seq !== memListViewSeq) return;
@@ -125,8 +143,12 @@ function bindMemoryFilter() {
   if (!input || input.__bound) return;
   input.__bound = true;
   input.value = String(state.memoryQuery || '');
+  const clear = $('#memory-q-clear');
+  const syncClear = () => { if (clear) clear.hidden = !input.value; };
+  syncClear();
   input.addEventListener('input', () => {
     state.memoryQuery = input.value;
+    syncClear();
     renderMemoryList();
   });
   input.addEventListener('keydown', (e) => {
@@ -134,7 +156,15 @@ function bindMemoryFilter() {
     e.stopPropagation();   // 只清搜索，不触发全局 Esc
     input.value = '';
     state.memoryQuery = '';
+    syncClear();
     renderMemoryList();
+  });
+  if (clear) clear.addEventListener('click', () => {
+    input.value = '';
+    state.memoryQuery = '';
+    syncClear();
+    renderMemoryList();
+    try { input.focus(); } catch { /* ignore */ }
   });
   document.querySelectorAll('[data-memory-filter]').forEach((btn) => {
     const active = (state.memoryFilterMode || 'all') === btn.dataset.memoryFilter;
@@ -394,7 +424,10 @@ async function loadMemoryDetail(chatKey) {
       delete state.consolidateResult[chatKey];
       startConsolidateTicker();
       renderMemoryList();
-      if (btn) { btn.disabled = true; btn.textContent = '整理中…'; }
+      // 2026-12-12（P2-8）：原来换成「整理中…」→ 按钮从「整理本群记忆」6 字缩成 4 字，
+      // 同一行的控件横跳一下。改走 01-base.css:759 的加载态契约：原文案 + spinner，
+      // 宽度不变；「整理中…」由下面那行 status 承担（本来就在写）。
+      qaBtnBusy(btn, true);
       if (status) status.textContent = '整理中…';
       try {
         const r = await api('/api/memory-files/consolidate', {
@@ -406,7 +439,7 @@ async function loadMemoryDetail(chatKey) {
           delete state.consolidating[chatKey];
           state.consolidateResult[chatKey] = { note: `失败：${r.error}`, at: Date.now(), failed: true };
           if (status) status.textContent = `失败：${r.error}`;
-          if (btn) { btn.disabled = false; btn.textContent = '整理本群记忆'; }
+          qaBtnBusy(btn, false);
           renderMemoryList();
         }
         // 成功时保持"整理中"，等 SSE 的 consolidate-done 事件来收尾
@@ -414,7 +447,7 @@ async function loadMemoryDetail(chatKey) {
         delete state.consolidating[chatKey];
         state.consolidateResult[chatKey] = { note: `失败：${e.message}`, at: Date.now(), failed: true };
         if (status) status.textContent = `失败：${e.message}`;
-        if (btn) { btn.disabled = false; btn.textContent = '整理本群记忆'; }
+        qaBtnBusy(btn, false);
         renderMemoryList();
       }
     });
@@ -597,7 +630,7 @@ function openMemberImpressModal(chatKey, member) {
         <div class="field"><label>群内昵称</label><input type="text" id="mi-card" value="${esc(member?.card || '')}" readonly /></div>
       </div>
       <div class="field"><label>QQ agent 对群友的当前备注</label><input type="text" id="mi-note" value="${esc(note)}" placeholder="留空则使用原群名片/昵称" /></div>` : `
-      <div class="field"><label>QQ 号（必填）</label><input type="text" id="mi-qq" value="${esc(userId)}" /></div>
+      <div class="field"><label for="mi-qq">QQ 号（必填）</label><input type="text" id="mi-qq" required aria-required="true" value="${esc(userId)}" /></div>
       <div class="field"><label>名字（备注名/群名片/昵称）</label><input type="text" id="mi-name" value="${esc(name)}" /></div>`}
       <div class="field"><label>印象内容（一行一条；留空 = 删除该成员全部印象）</label><textarea id="mi-imps" style="min-height:160px" placeholder="老王喜欢钓鱼，周末常不在&#10;说话爱玩梗，别太认真">${esc(imps)}</textarea></div>`,
     foot: `<button class="btn" id="mi-cancel">取消</button>
@@ -612,7 +645,7 @@ function openMemberImpressModal(chatKey, member) {
     const nm = (overlay.querySelector('#mi-name')?.value || overlay.querySelector('#mi-nickname')?.value || '').trim();
     const newNote = (overlay.querySelector('#mi-note')?.value || '').trim();
     const lines = (overlay.querySelector('#mi-imps')?.value || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-    if (!/^\d{1,15}$/.test(qq)) { qaAlert('QQ 号必须是数字'); return; }
+    if (!/^\d{1,15}$/.test(qq)) { qaFieldError(overlay.querySelector('#mi-qq'), 'QQ 号必须是数字（1–15 位）'); return; }
     try {
       // 2026-11-26 外部审查（P2）：“添加印象”表单没有备注输入框，旧实现仍发
       //   note:''；后端把空串解释为“删除备注”，于是刚设置的备注被静默清空。

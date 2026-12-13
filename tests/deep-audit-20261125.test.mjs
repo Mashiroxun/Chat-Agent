@@ -62,15 +62,25 @@ test('P2 readFile from/to 非法输入不再返回空内容+误导头部', () =>
   assert.ok(block.includes('from > totalLines'), '超出范围应明确报错');
 });
 
-test('P3 fileFilter 通配符 ? 已转义（字面量而非量词）', () => {
+test('P3 fileFilter 通配符 ? 是字面量（非回溯 glob 不再转正则）', async () => {
   const src = read('src/harness/doctor/doctor-tools.js');
-  const line = src.split('\n').find((l) => l.includes('const fre = fileFilter'));
-  assert.ok(line.includes('\\?'), `filter 转义集必须含 ?：${line}`);
-  // 用同样的转义逻辑实测：a?b 应只匹配字面量 a?b，不匹配 ab
-  const escaped = 'a?b'.replace(/[.+^${}()|[\]\\?]/g, '\\$&').replace(/\*/g, '.*') + '$';
-  const r = new RegExp(escaped, 'i');
-  assert.ok(!r.test('ab'), 'a?b 不应匹配 ab');
-  assert.ok(r.test('a?b'), 'a?b 应匹配字面量 a?b');
+  assert.ok(src.includes('function wildcardMatch('), '必须有非回溯 glob 匹配器');
+  assert.ok(src.includes("if (p[j - 1] === '*')"), 'glob 只把 * 当通配符');
+  const { grepTool } = await import(pathToFileURL(path.join(APP, 'src/harness/doctor/doctor-tools.js')).href);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'doctor-filter-'));
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'src', 'xab.js'), 'needle\n');
+  try {
+    const r = grepTool({ appRoot: root, dataRoot: path.join(root, 'data') }, {
+      kind: 'code', pattern: 'needle', filter: 'a?b.js'
+    });
+    assert.ok(!r.isError, String(r.content));
+    // Windows 文件名不能含 ?；若 ? 被当成量词，a?b.js 会匹配 xab.js。
+    assert.doesNotMatch(String(r.content), /xab\.js/, '? 必须是字面量，不能当量词');
+    assert.match(String(r.content), /没有匹配/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('P3 tailLog 按字节截断（中文不会突破上限）', () => {

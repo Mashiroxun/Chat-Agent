@@ -18,6 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { withinWindow, expiredSince } from './elapsed.js';
+import { atomicWriteText } from './atomic-write.js';
 import { DATA_DIR, getConfig } from './config.js';
 import { cacheHitRate } from './llm.js';
 import {
@@ -26,7 +27,8 @@ import {
 } from './model-prices.js';
 import { finiteOr } from './util.js';
 import {
-  usageLedgerTotals, listUsageLedgerDays, ledgerDayKey, usageLedgerPrunedRecords
+  usageLedgerTotals, listUsageLedgerDays, ledgerDayKey, usageLedgerPrunedRecords,
+  usageLedgerWinnerDayById
 } from './usage-ledger.js';
 
 /**
@@ -110,8 +112,13 @@ const USAGE_CACHE_TTL_MS = 20000;
 // 与 usageRowsCache 的区别：后者是"某个时间窗的最终 rows"，前者是
 // "全部会话的原始素材" —— 换 range 时不必重新读盘。
 const usageArchive = { sig: '', at: 0, sessions: null };   // sessions: Map(file -> {rows[], searchCount, toolCounts})
+// 同一份目录快照的解析只跑一趟（2026-12-05）：启动期 collectUsageRows(range 7)
+// 与 8 秒后的 warmUsageArchive 可能同时触发；旧实现会各自从空档案全量读一遍
+// 全部会话，等于把冷启动的 CPU/磁盘翻倍。共享同一趟 Promise，后到者等结果。
+let usageArchiveInflight = null;
+let usageArchiveGeneration = 0;
 // 让步前最多同步解析的文件数（B 方案的切片粒度）
-const USAGE_PARSE_CHUNK = 50;
+const USAGE_PARSE_CHUNK = 10;
 // 让步前最多同步 stat 的文件数（档案命中时只剩 stat，粒度可以粗一些）
 const USAGE_STAT_CHUNK = 400;
 
@@ -178,7 +185,10 @@ function rawUsageOf(raw) {
  * 换 range（今天/7天/全部）时可以完全复用这份解析结果。
  */
 function parseUsageSessionFile(dir, f) {
-  const out = { rows: [], searchCount: 0, toolCounts: Object.create(null), started: 0, mtime: 0, size: -1 };
+  const out = {
+    rows: [], searchCount: 0, toolCounts: Object.create(null),
+    started: 0, ended: 0, statsDayKey: '', mtime: 0, size: -1
+  };
   try {
     const fp = path.join(dir, f);
     const st = fs.statSync(fp);
@@ -191,6 +201,11 @@ function parseUsageSessionFile(dir, f) {
     const started = Number(s.startedAt) || 0;
     out.started = started;
     if (!started) return out;
+    // 会话级统计的归属日统一用**结束日**（与 usage-today / 账本 ledgerRecordOf 同口径）。
+    // 这样跨零点的会话只会在结束日形成一次聚合，不会在开始日再算一遍。
+    const ended = Number(s.endedAt) || started;
+    out.ended = ended;
+    out.statsDayKey = dayKeyOf(ended);
     out.searchCount = Number(s.webSearchCount) || 0;
     // 逐次调用展开：每条 message.raw 有独立的 usage / created / model
     const exactRows = [];
@@ -212,7 +227,49 @@ function parseUsageSessionFile(dir, f) {
     }
     if (exactRows.length) {
       for (const c of exactRows) {
-        out.rows.push({ ...c, vendor: String(s.vendor || ''), chatKey: String(s.chatKey || '(未知)'), sessionId: s.id, exact: true });
+        out.rows.push({
+          ...c, vendor: String(s.vendor || ''), chatKey: String(s.chatKey || '(未知)'),
+          sessionId: s.id, exact: true, statsDayKey: out.statsDayKey
+        });
+      }
+      // 2026-12-04（P2）：s.usage 里可能还有没进 message.raw 的用量 —— nudge 判官
+      // 调用只加 usage、不推 message；手动重试的旧用量在 s.retriedUsage 里。
+      // 旧实现只按 exactRows 出行，账本对账时生成 `(已归档会话)` 的 0 价行。
+      const sum = (k) => exactRows.reduce((n, r) => n + (Number(r[k]) || 0), 0);
+      const u = s.usage || {};
+      const rp = Math.max(0, (Number(u.promptTokens) || 0) - sum('promptTokens'));
+      const rc = Math.max(0, (Number(u.completionTokens) || 0) - sum('completionTokens'));
+      const rcache = Math.max(0, (Number(u.cachedTokens) || 0) - sum('cachedTokens'));
+      if (rp || rc) {
+        out.rows.push({
+          promptTokens: rp,
+          completionTokens: rc,
+          cachedTokens: rcache,
+          at: ended,
+          model: String(s.model || '') || '(未知)',
+          chatKey: String(s.chatKey || '(未知)'),
+          vendor: String(s.vendor || ''),
+          sessionId: s.id,
+          exact: false,
+          runs: 1,
+          statsDayKey: out.statsDayKey
+        });
+      }
+      const old = s.retriedUsage;
+      if (old && ((Number(old.promptTokens) || 0) || (Number(old.completionTokens) || 0))) {
+        out.rows.push({
+          promptTokens: Number(old.promptTokens) || 0,
+          completionTokens: Number(old.completionTokens) || 0,
+          cachedTokens: Number(old.cachedTokens) || 0,
+          at: ended,
+          model: String(s.model || '') || '(未知)',
+          chatKey: String(s.chatKey || '(未知)'),
+          vendor: String(s.vendor || ''),
+          sessionId: s.id,
+          exact: false,
+          runs: Number(old.calls) || 1,
+          statsDayKey: out.statsDayKey
+        });
       }
     } else {
       const u = s.usage || {};
@@ -223,7 +280,7 @@ function parseUsageSessionFile(dir, f) {
           promptTokens: p,
           completionTokens: c,
           cachedTokens: Number(u.cachedTokens) || 0,
-          at: started,
+          at: ended,
           model: String(s.model || '') || '(未知)',
           chatKey: String(s.chatKey || '(未知)'),
           vendor: String(s.vendor || ''),
@@ -232,7 +289,24 @@ function parseUsageSessionFile(dir, f) {
           // 2026-11-25 修（#11）：2026-11-23 前的老会话无 message.raw，回落行把
           //   整段用量聚成一行，但没带 runs —— costOfRows 把缺省当 1 次，
           //   s.usage.calls≥2 时"模型调用次数"被少算。补上真实调用次数。
-          runs: Number(u.calls) || 1
+          runs: Number(u.calls) || 1,
+          statsDayKey: out.statsDayKey
+        });
+      }
+      const old = s.retriedUsage;
+      if (old && ((Number(old.promptTokens) || 0) || (Number(old.completionTokens) || 0))) {
+        out.rows.push({
+          promptTokens: Number(old.promptTokens) || 0,
+          completionTokens: Number(old.completionTokens) || 0,
+          cachedTokens: Number(old.cachedTokens) || 0,
+          at: ended,
+          model: String(s.model || '') || '(未知)',
+          chatKey: String(s.chatKey || '(未知)'),
+          vendor: String(s.vendor || ''),
+          sessionId: s.id,
+          exact: false,
+          runs: Number(old.calls) || 1,
+          statsDayKey: out.statsDayKey
         });
       }
     }
@@ -258,6 +332,19 @@ function parseUsageSessionFile(dir, f) {
  *    mtime/size 必变。所以现在无条件以现有档案为底，稳定性由逐文件判据保证。
  */
 async function refreshUsageArchive(dir, files, sig) {
+  const key = `${dir}\0${sig}`;
+  if (usageArchiveInflight && usageArchiveInflight.key === key) return usageArchiveInflight.promise;
+  const generation = usageArchiveGeneration;
+  const promise = refreshUsageArchiveInner(dir, files, sig, generation);
+  usageArchiveInflight = { key, promise };
+  try {
+    return await promise;
+  } finally {
+    if (usageArchiveInflight && usageArchiveInflight.promise === promise) usageArchiveInflight = null;
+  }
+}
+
+async function refreshUsageArchiveInner(dir, files, sig, generation) {
   // ⚠️ 这里**故意不做** "sig 相同就直接返回" 的短路（2026-09-22 实测踩到）：
   //    sessionsDirSignature 只是「文件数 : 目录 mtime : 文件名总长」，
   //    而会话文件是**原地改写**的（会话跑完 #persist 落盘、运行中节流保存），
@@ -283,9 +370,11 @@ async function refreshUsageArchive(dir, files, sig) {
     // 分片让步：单文件最大 ~1MB，50 个一批的同步解析 < 100ms
     if ((i + 1) % USAGE_PARSE_CHUNK === 0) await new Promise((r) => setImmediate(r));
   }
-  usageArchive.sessions = next;
-  usageArchive.sig = sig;
-  usageArchive.at = Date.now();
+  if (generation === usageArchiveGeneration) {
+    usageArchive.sessions = next;
+    usageArchive.sig = sig;
+    usageArchive.at = Date.now();
+  }
   return next;
 }
 
@@ -389,25 +478,44 @@ export async function collectUsageRows({ range }) {
   // 所以只列数量、绝不参与成本计算（用户明确要求）。
   let searchCount = 0;
   const toolCounts = Object.create(null);
+  // 会话级归属日统一用 statsDayKey（结束日）。'24h' 是滚动调用时刻窗口，保留
+  // 「首条活动 ≤ end 且 末条活动/结束 ≥ start」的重叠判定；其余范围按结束日
+  // 归到自然日，跨零点会话只在结束日出现一次。
+  const winStartDay = dayKeyOf(win.start);
+  const winEndDay = dayKeyOf(win.end);
+  const inWindowByDay = (parsed) => {
+    const day = parsed.statsDayKey || dayKeyOf(parsed.ended || parsed.started);
+    return day >= winStartDay && day <= winEndDay;
+  };
+  const rowInWindow = (r) => {
+    if (win.mode === '24h') return r.at >= win.start && r.at <= win.end;
+    const day = r.statsDayKey || dayKeyOf(r.at);
+    return day >= winStartDay && day <= winEndDay;
+  };
 
   for (const f of files) {
     const parsed = archive.get(f);
     if (!parsed || !parsed.started) continue;
-    // 这个会话是否落在时间窗口内（工具/搜索计数按会话归属，没有独立时间戳）。
-    // ⚠️ 2026-11-22 修（P2）：不能只看 started —— 跨零点会话（昨天 23:55 开始、
-    //   今天 00:05 结束）在 24h 滚动窗口的起点滑过 23:55 之后，开始时间落在窗口外、
-    //   但全部活动都在窗口内，旧判据会把它的搜索/工具次数整段丢掉。
-    //   用「首条活动 ≤ 窗口结束 且 末条活动 ≥ 窗口开始」判断重叠。
-    const lastAt = parsed.rows.reduce((mx, r) => Math.max(mx, Number(r.at) || 0), parsed.started);
-    if (parsed.started <= win.end && lastAt >= win.start) {
+    // 搜索/工具计数按会话归属，没有独立时间戳：
+    //   · 24h：首条活动 ≤ 窗口结束 且 末条活动/结束 ≥ 窗口开始（跨零点长会话也不丢）；
+    //   · 其余：按 statsDayKey（结束日）落在窗口自然日范围内，避免开始日/结束日双算。
+    const lastAt = parsed.rows.reduce(
+      (mx, r) => Math.max(mx, Number(r.at) || 0),
+      Math.max(parsed.started, Number(parsed.ended) || 0)
+    );
+    const counted = win.mode === '24h'
+      ? (parsed.started <= win.end && lastAt >= win.start)
+      : inWindowByDay(parsed);
+    if (counted) {
       searchCount += parsed.searchCount || 0;
       for (const [name, n] of Object.entries(parsed.toolCounts)) {
         toolCounts[name] = (toolCounts[name] || 0) + n;
       }
     }
-    // 逐次调用行：窗口内才收进 rows（行自带 at，可精确到调用时刻）
+    // 逐次调用行：24h 按调用时刻；其余按会话结束日。跨零点会话的 raw 行
+    // 即使发生在开始日，也只在结束日的统计里出现一次。
     for (const r of parsed.rows) {
-      if (r.at < win.start || r.at > win.end) continue;
+      if (!rowInWindow(r)) continue;
       rows.push(r);
     }
   }
@@ -466,30 +574,53 @@ export async function collectUsageRows({ range }) {
         }
       }
     }
-    for (const { rec } of bestPrunedById.values()) rows.push(ledgerSessionRow(rec));
-    // 已进 rows 的覆盖量（按天；runs 按去重后的会话数计 —— 真值侧的
-    // runs 是会话数，两边必须同口径，否则次数补差永远算不平）
+    // 已进 rows 的覆盖量（按**会话结束日**；runs 按去重后的会话数计 ——
+    // 真值侧的 runs 是会话数，两边必须同口径，否则次数补差永远算不平）。
+    //
+    // ⚠️ 2026-12-06（跨零点双计）：不能按 rows 的 at 归日来算 covered。
+    //   有 raw.created 的会话可能把调用行拆到开始日/结束日两天，而账本/usage-today
+    //   把整条会话记在结束日；按 at 建 covered 会让结束日看不到开始日的部分，
+    //   补差又把整条会话补一遍。这里直接按会话的结束日汇总该会话所有行。
     const coveredByDay = new Map();
-    const seenSessions = new Set();
-    for (const r of rows) {
-      const day = ledgerDayKey(r.at);
-      const cur = coveredByDay.get(day) || { promptTokens: 0, completionTokens: 0, cachedTokens: 0, webSearchCount: 0, runs: 0 };
+    const ensureCovered = (day) => {
+      let cur = coveredByDay.get(day);
+      if (!cur) {
+        cur = { promptTokens: 0, completionTokens: 0, cachedTokens: 0, webSearchCount: 0, runs: 0 };
+        coveredByDay.set(day, cur);
+      }
+      return cur;
+    };
+    const addCoveredTokens = (day, r, runs) => {
+      if (!day) return;
+      const cur = ensureCovered(day);
       cur.promptTokens += Number(r.promptTokens) || 0;
       cur.completionTokens += Number(r.completionTokens) || 0;
       cur.cachedTokens += Number(r.cachedTokens) || 0;
-      const sk = `${day}|${String(r.sessionId || '')}`;
-      if (r.sessionId && !seenSessions.has(sk)) { seenSessions.add(sk); cur.runs += 1; }
-      coveredByDay.set(day, cur);
-    }
-    // 搜索次数是会话级计数（没有独立时间戳，按会话归属），单独按天记一份
+      if (runs) cur.runs += 1;
+    };
     for (const f of files) {
       const parsed = archive.get(f);
       if (!parsed || !parsed.started) continue;
-      if (parsed.started < win.start || parsed.started > win.end) continue;
-      const day = ledgerDayKey(parsed.started);
-      const cur = coveredByDay.get(day) || { promptTokens: 0, completionTokens: 0, cachedTokens: 0, webSearchCount: 0, runs: 0 };
-      cur.webSearchCount += parsed.searchCount || 0;
-      coveredByDay.set(day, cur);
+      const day = parsed.statsDayKey || dayKeyOf(parsed.ended || parsed.started);
+      const sums = { promptTokens: 0, completionTokens: 0, cachedTokens: 0 };
+      for (const r of (parsed.rows || [])) {
+        sums.promptTokens += Number(r.promptTokens) || 0;
+        sums.completionTokens += Number(r.completionTokens) || 0;
+        sums.cachedTokens += Number(r.cachedTokens) || 0;
+      }
+      // 只有真的产生了 token 行的会话才需要从真值里扣；零 token 会话交给 gap/runs 兜底。
+      if (sums.promptTokens || sums.completionTokens || sums.cachedTokens) {
+        addCoveredTokens(day, sums, true);
+      }
+      // 搜索次数是会话级计数（没有独立时间戳），也按结束日记一份，
+      // 这样结束日的 gap 不会再把它补一遍。
+      ensureCovered(day).webSearchCount += parsed.searchCount || 0;
+    }
+    for (const { rec } of bestPrunedById.values()) {
+      const row = ledgerSessionRow(rec);
+      rows.push(row);
+      // 这一行已进 rows，必须进 covered，否则按天真值会把它再补一次。
+      addCoveredTokens(rec?.day || ledgerDayKey(row.at), row, true);
     }
     // ② 按天聚合补差（① 之后仍对不上账的部分）
     const { days: ledgerByDay } = usageLedgerTotals(ledgerDayInWin);
@@ -650,6 +781,10 @@ const USAGE_DAILY_FILE = path.join(DATA_DIR, 'usage-daily.json');
 //    这个存的是 usage-today.json 那个单槽文件在跨零点时被顶下来的**上一日权威总量**。
 const USAGE_ARCHIVED_FILE = path.join(DATA_DIR, 'usage-archived-days.json');
 const USAGE_DAILY_VERSION = 2;
+// 日聚合规则的版本。规则变了（例如跨天同 id 改为只落在胜出日）必须让旧快照失效，
+// 否则老用户磁盘上的旧 aggregates 会一直沿用错误的按天数字。只影响重算判据，
+// pricingLocked 的日子仍走"保成本、只对齐指纹"的分支。
+const USAGE_AGG_RULE = 4;   // 2026-12-06：会话按结束日聚合（跨零点双计修复）
 
 /**
  * usage-daily v1 → v2 就地迁移（0.4.9.4 / B2）。
@@ -700,9 +835,12 @@ function migrateAndPersistV1(parsed) {
       fs.copyFileSync(USAGE_DAILY_FILE, bakFile);
     }
     // ② 原子落盘 v2
-    const tmp = `${USAGE_DAILY_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(v2, null, 1), 'utf8');
-    fs.renameSync(tmp, USAGE_DAILY_FILE);
+    // 2026-12-04（V-03）：改走 atomic-write 统一入口（带 pid 命名、失败清理、
+    //   被占用目标的短退避）。原实现自带 tmp+rename，Windows 上目标被占用时
+    //   renameSync 直接抛 EPERM、且没有退避，tmp 会永久残留。
+    if (!atomicWriteText(USAGE_DAILY_FILE, JSON.stringify(v2, null, 1))) {
+      throw new Error('usage-daily v2 写入失败');
+    }
     return v2.days;
   } catch {
     // 失败兜底：原样退回 v1 的 days，绝不抛错、绝不塌缩、绝不碰文件
@@ -723,12 +861,11 @@ function loadUsageDaily() {
 }
 
 function saveUsageDaily(days) {
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    const tmp = `${USAGE_DAILY_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ version: USAGE_DAILY_VERSION, savedAt: Date.now(), days }, null, 1), 'utf8');
-    fs.renameSync(tmp, USAGE_DAILY_FILE);
-  } catch { /* 快照写失败只是慢一点，绝不能影响统计主流程 */ }
+  // 2026-12-04（V-03）：同 migrateAndPersistV1 —— 统一走 atomic-write。
+  //   原实现失败时 catch 吞掉且不清理 tmp，Windows 文件占用下会留下一堆
+  //   usage-daily.json.<pid>.tmp；atomicWriteText 自带失败清理与短退避。
+  //   快照写失败只是慢一点，绝不能影响统计主流程（atomicWriteText 不抛错）。
+  atomicWriteText(USAGE_DAILY_FILE, JSON.stringify({ version: USAGE_DAILY_VERSION, savedAt: Date.now(), days }, null, 1));
 }
 
 /**
@@ -907,9 +1044,9 @@ function archivedDayTotals(dayKey) {
  *
  * 四个来源各有盲区，所以**逐源取最大**（不是 sum —— 同一个会话会同时出现在
  * 会话文件与账本里，相加就是重复计数）：
- *   · files    磁盘会话文件：按会话 `started` 归日。最细，但被裁剪后不全。
- *              跨零点会话（23:50 开、00:10 还在搜）整笔算在开始那天 —— 这是
- *              刻意口径：会话级计数没有 `at`，按 `at` 归日会把整笔丢掉。
+ *   · files    磁盘会话文件：按会话 `statsDayKey`（结束日，与账本/usage-today
+ *              同口径）归日。最细，但被裁剪后不全。跨零点会话不会再在开始日
+ *              额外贡献一次；没有 `at` 的会话级计数也只在结束日出现一次。
  *   · ledger   用量账本：逐会话带 `day` + `webSearchCount` + `toolCounts`，
  *              会话文件删了它还在，是覆盖面最全的一源。
  *   · archived usage-archived-days.json：跨零点归档的权威日总量，
@@ -946,20 +1083,18 @@ export function collectDayCounters(dayKey, {
     });
   };
 
-  // ① 磁盘会话文件：按会话 started 归日（口径见函数头「files」）
+  // ① 磁盘会话文件：按会话**结束日**归日（与账本/usage-today 同口径）。
+  //    跨零点会话在开始日不再贡献一次，避免与结束日账本重复。
   if (sessions) {
     const dayStart = new Date(dayKey + 'T00:00:00');
     const dayStartMs = dayStart.getTime();
     if (Number.isFinite(dayStartMs)) {
-      const endDate = new Date(dayStartMs);
-      endDate.setDate(endDate.getDate() + 1);      // 夏令时安全，禁止 +86400000
-      const dayEndMs = endDate.getTime() - 1;
       let sc = 0;
       const tc = Object.create(null);
       for (const p of (sessions instanceof Map ? sessions.values() : sessions)) {
         if (!p || !p.started) continue;
-        const st = Number(p.started) || 0;
-        if (!(st >= dayStartMs && st <= dayEndMs)) continue;
+        const statsDay = p.statsDayKey || dayKeyOf(p.ended || p.started);
+        if (statsDay !== dayKey) continue;
         sc += Number(p.searchCount) || 0;
         for (const [name, v] of Object.entries(p.toolCounts || {})) {
           const c = Number(v) || 0;
@@ -1109,6 +1244,7 @@ function ledgerGapRow(dayKey, gap) {
     sessionId: '',
     exact: false,
     fromLedger: true,
+    statsDayKey: dayKey,
   };
 }
 
@@ -1136,6 +1272,7 @@ function ledgerSessionRow(rec) {
     sessionId: String(rec?.id || ''),
     exact: false,
     fromLedger: true,
+    statsDayKey: String(rec?.day || '') || dayKeyOf(Number(rec?.endedAt) || Date.now()),
   };
 }
 
@@ -1143,7 +1280,7 @@ function ledgerSessionRow(rec) {
  * 从档案层聚合出"某一个自然日"的统计（不使用快照 —— 这是重算路径）。
  * 返回与 buildUsageStats 的 days/chats/models 三段同构的聚合体。
  */
-function aggregateDayFromArchive(archive, dayKey, { snapshot = null } = {}) {
+function aggregateDayFromArchive(archive, dayKey, { snapshot = null, ledgerWinners = null } = {}) {
   const dayStart = new Date(dayKey + 'T00:00:00');
   if (isNaN(dayStart.getTime())) return null;
   // ⚠️ 不能写死 +24h 夏令时切换日会错 1 小时（本地 23h 或 25h 的一天），
@@ -1159,15 +1296,16 @@ function aggregateDayFromArchive(archive, dayKey, { snapshot = null } = {}) {
   const coveredByDay = new Map();
   for (const parsed of archive.values()) {
     if (!parsed || !parsed.started) continue;
-    if (parsed.started >= dayStart.getTime() && parsed.started <= dayEnd) {
-      searchCount += parsed.searchCount || 0;
-      for (const [name, n] of Object.entries(parsed.toolCounts)) {
-        toolCounts[name] = (toolCounts[name] || 0) + n;
-      }
+    // 2026-12-06（跨零点双计）：按**会话结束日**归到一天，而不是逐行 at。
+    // 同一个会话即使 raw.created 横跨零点，也只会在结束日的快照里出现一次；
+    // 行内 at 仍保留真实调用时刻，用于峰谷计价。
+    const statsDay = parsed.statsDayKey || dayKeyOf(parsed.ended || parsed.started);
+    if (statsDay !== dayKey) continue;
+    searchCount += parsed.searchCount || 0;
+    for (const [name, n] of Object.entries(parsed.toolCounts)) {
+      toolCounts[name] = (toolCounts[name] || 0) + n;
     }
-    for (const r of (parsed.rows || [])) {
-      if (r.at >= dayStart.getTime() && r.at <= dayEnd) rows.push(r);
-    }
+    for (const r of (parsed.rows || [])) rows.push(r);
   }
   for (const r of rows) {
     const cur = coveredByDay.get(dayKey) || { promptTokens: 0, completionTokens: 0, cachedTokens: 0, webSearchCount: 0 };
@@ -1180,7 +1318,9 @@ function aggregateDayFromArchive(archive, dayKey, { snapshot = null } = {}) {
   {
     let s = 0;
     for (const parsed of archive.values()) {
-      if (parsed?.started >= dayStart.getTime() && parsed.started <= dayEnd) s += parsed.searchCount || 0;
+      if (!parsed || !parsed.started) continue;
+      const statsDay = parsed.statsDayKey || dayKeyOf(parsed.ended || parsed.started);
+      if (statsDay === dayKey) s += parsed.searchCount || 0;
     }
     // ⚠️（2026-10-17 修崩溃）**不能直接 coveredByDay.get(dayKey).webSearchCount = s**：
     //    上面的累加循环只在 rows 非空时才 set(dayKey, …)，所以"这一天没有任何会话记录"
@@ -1208,11 +1348,15 @@ function aggregateDayFromArchive(archive, dayKey, { snapshot = null } = {}) {
     // 跨零点手动重试 + 删除旧行失败时，同一 id 在两天账本各留一行，本路径
     // 两条都补进 rows → 合计 99000 而真值 55000，成本/token 虚高。对齐两处口径。
     const onDiskIds = new Set([...archive.keys()].map((f) => f.replace(/\.json$/, '')));
+    // 跨天同 id（手动重试 / 旧行残留）只能落在 totalTokens 最大的那一天，
+    // 否则按天相加会比权威总量多出一份旧行（总量 300、按天加起来 400）。
+    const winners = ledgerWinners instanceof Map ? ledgerWinners : usageLedgerWinnerDayById();
     const bestPrunedById = new Map();
     for (const rec of usageLedgerPrunedRecords(dayKey, onDiskIds)) {
+      const rid = String(rec?.id || `.__noid__${bestPrunedById.size}`);
+      if (rec?.id && winners.get(rid) && winners.get(rid) !== dayKey) continue;
       const total = Number(rec?.totalTokens) || 0;
       const endedAt = Number(rec?.endedAt) || 0;
-      const rid = String(rec?.id || `.__noid__${bestPrunedById.size}`);
       const prev = bestPrunedById.get(rid);
       if (!prev || total > prev.total || (total === prev.total && endedAt > prev.endedAt)) {
         bestPrunedById.set(rid, { rec, total, endedAt });
@@ -1245,7 +1389,7 @@ function aggregateDayFromArchive(archive, dayKey, { snapshot = null } = {}) {
       coveredByDay.set(dayKey, cur);
     }
     // ③ 与权威真值仍有差距的（账本漏记 / 账本建立之前的日子）再补一条聚合行
-    const { days: ledgerByDay } = usageLedgerTotals((d) => d === dayKey);
+    const { days: ledgerByDay } = usageLedgerTotals((d) => d === dayKey, { winners });
     const gap = authoritativeGapForDay(coveredByDay, ledgerByDay, dayKey, { toolCounts });
     // 只有 token/runs 真的有差距才补行：纯搜索/工具差额不能再造一条
     // 0 token / 0 cost 的 '(已归档会话)' 行去污染按会话表。
@@ -1355,6 +1499,29 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
 
   // 需要的已完结日：窗口起点到昨天；快照里已有的更早日子只在 all 模式需要
   const snapshotDays = loadUsageDaily();
+  // 旧聚合规则（<4）的快照不能作为计数来源：旧版本把跨零点会话的搜索/工具
+  // 记在开始日，直接 max 会与结束日的新值叠加。token 聚合已在 needDays 重算。
+  const snapshotAggFor = (dayKey) => {
+    const snap = snapshotDays[dayKey];
+    return snap && snap.aggRule === USAGE_AGG_RULE ? snap.aggregates : null;
+  };
+  // 旧规则把“开始日”当成聚合日；规则 4 改成会话结束日。找出这些已被
+  // 结束日接手的开始日，重算为空时不能再用旧快照保留（否则开始日 + 结束日双计）。
+  const supersededStartDays = new Set();
+  for (const parsed of archive.values()) {
+    if (!parsed?.started) continue;
+    const startDay = dayKeyOf(parsed.started);
+    const statsDay = parsed.statsDayKey || dayKeyOf(parsed.ended || parsed.started);
+    if (startDay !== statsDay) supersededStartDays.add(startDay);
+  }
+  const emptyDayAggregate = () => ({
+    totals: {
+      cost: 0, peakCost: 0, offPeakCost: 0, peakTokens: 0, offPeakTokens: 0,
+      promptTokens: 0, completionTokens: 0, cachedTokens: 0, totalTokens: 0,
+      runs: 0, exactCalls: 0, hasPeakModel: false, cacheHitRate: 0, peakRatio: 0
+    },
+    chats: [], models: [], searchCount: 0, toolCounts: {}
+  });
   // ⚠️ 顺序要紧：先读出快照（数据元年的判据之一），再算起点、再枚举日。
   //
   // 起点 = 「窗口起点」与「数据元年」的**较晚者**。两条同时要满足：
@@ -1371,6 +1538,13 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
     ? (floorMs || Infinity)
     : Math.max(win.start, floorMs);
   const wantedDays = completedDayKeys(fromTs);
+  // 今天是否在窗口内（今天走实时聚合，不进 completedDayKeys）。提前算：
+  // 账本跨天去重的"胜出日"用**全量账本**计算，不随查看范围变化 —— 否则同一份
+  // 日快照在 7 天视图和 30 天视图下会得到不同的归属，而快照只按 historySig 缓存，
+  // 切范围时可能沿用另一套归属、把同一会话算两遍。全局胜出日也让"失败首轮 + 重试
+  // 成功"的会话整体落在最终那一天（首轮的量本来就包含在最终行里）。
+  const includesToday = win.end >= new Date(todayKey + 'T00:00:00').getTime();
+  const ledgerWinners = usageLedgerWinnerDayById();
   let recomputed = 0;
 
   // days 维度：每日一条聚合（快照优先，缺失则重算）
@@ -1380,7 +1554,8 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
   const needDays = [];
   for (const dayKey of wantedDays) {
     const snap = snapshotDays[dayKey];
-    if (snap && snap.sig === historySig && snap.aggregates && snap.priceSig === curPriceSig) {
+    if (snap && snap.sig === historySig && snap.aggregates && snap.priceSig === curPriceSig
+        && snap.aggRule === USAGE_AGG_RULE) {
       byDayRaw.push({ dayKey, totals: snap.aggregates.totals });
     } else {
       needDays.push(dayKey);
@@ -1393,18 +1568,28 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
     //   · 让快路径回归（下一轮不再因 priceSig 失配而反复进 needDays）；
     //   · 诚实保留旧 aggregates 的成本（不谎称已按新价重算）。
     if (prev?.pricingLocked) {
+      // 旧规则的开始日已被结束日接管时，锁定的旧成本也不能再保留；
+      // 否则它与结束日的完整会话双计。转成空聚合，保持快路径稳定。
+      if (prev.aggRule !== USAGE_AGG_RULE && supersededStartDays.has(dayKey)) {
+        snapshotDays[dayKey] = {
+          ...prev, sig: historySig, priceSig: curPriceSig, aggRule: USAGE_AGG_RULE,
+          aggregates: emptyDayAggregate()
+        };
+        continue;
+      }
       if (prev.aggregates) byDayRaw.push({ dayKey, totals: prev.aggregates.totals });
       // 2026-11-19 修（第十二轮 P2）：原字面量重建只留 sig/priceSig/aggregates，
       //   把 pricingLocked 丢了 → 第二次改价时本分支不再命中，历史成本被全量重算而塌缩。
       //   改为展开 prev 保留全部元数据，只更新 sig/priceSig（B2「历史成本一分不动」）。
-      snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggregates: prev.aggregates };
+      snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggRule: USAGE_AGG_RULE, aggregates: prev.aggregates };
       continue;
     }
     // 把**旧快照**作为一路来源传进去：搜索/工具计数「只增不减」——
     // 降级、或会话文件被外部清空导致重算算不出数据时，不能把上一版
     // 已经算出来的更大值改小（0.4.9.4 / B3）。
     const agg = aggregateDayFromArchive(archive, dayKey, {
-      snapshot: prev?.aggregates || null,
+      snapshot: snapshotAggFor(dayKey),
+      ledgerWinners,
     });
     // ⚠️（2026-10-17）重算"算不出数据"时**不能拿零去覆盖已有快照**。
     //    触发场景：会话文件被外部清空（用户点了「清空已结束的会话记录」）→
@@ -1414,6 +1599,14 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
     const aggHasData = agg
       && ((Number(agg.totals?.runs) || 0) > 0 || (Number(agg.totals?.totalTokens) || 0) > 0);
     if (!aggHasData) {
+      // 旧规则开始日：token 已被结束日完整计入，本日重算为空不能保留旧聚合。
+      if (prev && prev.aggRule !== USAGE_AGG_RULE && supersededStartDays.has(dayKey)) {
+        snapshotDays[dayKey] = {
+          ...prev, sig: historySig, priceSig: curPriceSig, aggRule: USAGE_AGG_RULE,
+          aggregates: emptyDayAggregate()
+        };
+        continue;
+      }
       if (prev?.aggregates) {
         byDayRaw.push({ dayKey, totals: prev.aggregates.totals });
         // ⚠️（2026-10-17 N9）**把签名一起对齐到当前归档状态** —— 让快照"自愈"。
@@ -1432,14 +1625,14 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
         //    B4：补齐 priceSig，使该日与当前价格口径对齐（成本仍沿用 prev，不重算）。
         //    2026-11-19 修（第十二轮 P2）：展开 prev 保留 pricingLocked / tokenBuckets /
         //    searchSource 等元数据，避免字面量重建把它们抹掉（与 :1282 同一问题）。
-        snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggregates: prev.aggregates };
+        snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggRule: USAGE_AGG_RULE, aggregates: prev.aggregates };
       }
       continue;
     }
     byDayRaw.push({ dayKey, totals: agg.totals });
     // 2026-11-19 修（第十二轮 P2）：同样展开 prev 保留元数据。能走到此分支的日子
     //   此前无 pricingLocked（有的话在 :1280 已 continue），故不会错误续保锁定标记。
-    snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggregates: agg };
+    snapshotDays[dayKey] = { ...prev, sig: historySig, priceSig: curPriceSig, aggRule: USAGE_AGG_RULE, aggregates: agg };
     recomputed++;
   }
 
@@ -1515,7 +1708,7 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
         ledger: ledgerDays.get(dayKey) || null,
         archived: archivedDayTotals(dayKey),
         today: todayFileForCounters,
-        snapshot: snapAgg,
+        snapshot: snapshotAggFor(dayKey),
       });
       if ((Number(snapAgg.searchCount) || 0) === counters.searchCount
           && sameCounts(snapAgg.toolCounts, counters.toolCounts)) continue;
@@ -1526,11 +1719,11 @@ async function buildUsageStatsWithSnapshots({ range = '7' } = {}) {
   }
 
   // 今天（窗口含今天才需要）：实时聚合
-  const includesToday = win.end >= new Date(todayKey + 'T00:00:00').getTime();
   let todayAgg = null;
   if (includesToday) {
     todayAgg = aggregateDayFromArchive(archive, todayKey, {
-      snapshot: snapshotDays[todayKey]?.aggregates || null,
+      snapshot: snapshotAggFor(todayKey),
+      ledgerWinners,
     });
   }
 
@@ -1806,10 +1999,11 @@ let usageStatsMicro = { key: '', at: 0, stats: null };
 let lastPriceSig = null;             // B4：上次统计时的价格指纹；变化时清缓存强制重算
 
 /** 清空统计结果缓存（测试用；也留给将来"重置用量统计"这类操作）。 */
-export function resetUsageStatsCache() {
+export function resetUsageStatsCache({ keepArchive = false } = {}) {
   usageStatsCache.clear();
   usageStatsInflight.clear();
   usageStatsMicro = { key: '', at: 0, stats: null };
+  if (keepArchive) return;
   // 行缓存与档案也要清（2026-11-03 补）：
   // 之前只清了上面三个，usageRowsCache / usageArchive 还留着旧数据 ——
   // 「重置用量统计」之后界面显示的还是重置前的内容，测试之间也会互相污染。
@@ -1820,6 +2014,8 @@ export function resetUsageStatsCache() {
   usageArchive.sig = '';
   usageArchive.at = 0;
   usageArchive.sessions = null;
+  usageArchiveInflight = null;
+  usageArchiveGeneration += 1;
 }
 
 /**
@@ -1896,13 +2092,17 @@ export function hasUsageProvider() {
 export async function buildUsageStats(opts = {}) {
   if (typeof usageProvider?.buildUsageStats === 'function') return usageProvider.buildUsageStats(opts);
   const { range = '7', force = false } = opts;
-  // B4：价格指纹相对上次统计变化（或首次统计）时，旧缓存作废 → 改单价后
+  // B4：价格指纹相对上次统计变化时，旧缓存作废 → 改单价后
   // 不必点刷新、下一次统计即按新价重算（resetUsageStatsCache 同时清掉行缓存与归档）。
+  // ⚠️ 首次统计（lastPriceSig === null）不能清：启动期 collectUsageRows 刚预热好的
+  //    档案/行缓存与价格无关，清掉会让第一次 buildUsageStats 从零重扫全部会话 ——
+  //    这正是"冷启动第一次点用量页卡几秒"的根因之一。
   const curPriceSig = priceSignature();
-  if (curPriceSig !== lastPriceSig) {
-    resetUsageStatsCache();
-    lastPriceSig = curPriceSig;
+  if (lastPriceSig !== null && curPriceSig !== lastPriceSig) {
+    // 只作废“结果缓存”，保留已解析的会话档案/行缓存：价格变了不需要重读会话。
+    resetUsageStatsCache({ keepArchive: true });
   }
+  lastPriceSig = curPriceSig;
   const rangeKey = String(range);
   // 缓存键带上价格指纹：改单价后旧缓存自动作废（见 priceSignature 注释）
   // 2026-11-25 修（#2）：键里再带当前 dayKey —— 常驻进程跨零点后，旧键的
@@ -1945,7 +2145,7 @@ export async function buildUsageStats(opts = {}) {
       const totals = costOfRows(rows);
       // 单日/24小时场景下"按天"没有意义（只有一行），由前端决定是否隐藏
       // 按天分桶需要 dayKey 字段
-      for (const r of rows) r.dayKey = dayKeyOf(r.at);
+      for (const r of rows) r.dayKey = r.statsDayKey || dayKeyOf(r.at);
       const byDay = win.mode === 'days'
         ? groupBy(rows, 'dayKey')
             // 与快照路径同构：补 key 字段 + 重算派生比率（groupBy 不带 cacheHitRate）
@@ -2016,7 +2216,7 @@ export async function buildUsageBreakdown(opts = {}) {
   if (typeof usageProvider?.buildUsageBreakdown === 'function') return usageProvider.buildUsageBreakdown(opts);
   const { range = '7', dim = '', key = '', by = '' } = opts;
   const { rows, win } = await collectUsageRows({ range });
-  for (const r of rows) r.dayKey = dayKeyOf(r.at);
+  for (const r of rows) r.dayKey = r.statsDayKey || dayKeyOf(r.at);
   // dim/by 为 model 时按复合身份匹配（模型 + 供应商）
   const fieldOf = (d) => (d === 'day' ? 'dayKey' : d === 'model' ? 'modelKey' : 'chatKey');
   const subset = dim ? rows.filter((r) => String(r[fieldOf(dim)] ?? '') === key) : rows;

@@ -633,7 +633,8 @@
         mode: 'today', rangeLabel: '今日', totals: t,
         days: [], chats: rowsFromTotals(t, CHATS, [0.42, 0.27, 0.19, 0.12]),
         models: rowsFromTotals(t, MODELS, MODELS.map((m) => m.share)),
-        searchCount: 2, toolCounts: { web_search: 2, web_fetch: 0 }
+        searchCount: 2, toolCounts: { web_search: 2, web_fetch: 0 },
+        computedAt: Date.now()
       };
     }
     const n = r === '7' ? 7 : r === '30' ? 30 : 45;
@@ -653,7 +654,9 @@
       chats: rowsFromTotals(t, CHATS, [0.42, 0.27, 0.19, 0.12]),
       models: rowsFromTotals(t, MODELS, MODELS.map((m) => m.share)),
       searchCount,
-      toolCounts: { web_search: Math.round(searchCount * 0.68), web_fetch: searchCount - Math.round(searchCount * 0.68), memory_query: Math.round(t.runs * 0.4), memory_append: Math.round(t.runs * 0.12) }
+      toolCounts: { web_search: Math.round(searchCount * 0.68), web_fetch: searchCount - Math.round(searchCount * 0.68), memory_query: Math.round(t.runs * 0.4), memory_append: Math.round(t.runs * 0.12) },
+      // 与真实 /api/usage/stats 契约一致：前端图表指纹会用它判断“这份统计是否换过”。
+      computedAt: Date.now()
     };
   }
 
@@ -694,7 +697,7 @@
       // r42：补 diagnosis 字段 —— routes.js 未连接时会给出四种人话原因之一，
       // 「连接」页的诊断行与 OneBot 卡都读它。预览默认已连接（diagnosis 为空串），
       // 探针用外层 fetch 包装改写 connected:false 来测未连接分支。
-      onebot: (() => { const on = pvOnline(); return { connected: on, everConnected: on, diagnosis: on ? '' : '等待协议端上报连接', self: { nickname: '演示助手', user_id: 2000000004 } }; })(),
+      onebot: (() => { const on = pvOnline(); return { connected: on, everConnected: on, diagnosis: on ? '' : '等待协议端上报连接', self: { nickname: '演示助手', userId: 2000000004 } }; })(),
       // ⚠️ 这几项必须给全：设置页「连接 QQ」与连接页都会读 ready/running/pid/dir/source。
       //    少给一项就会渲染出自相矛盾的画面（比如"运行中"却又提示"请先运行 npm run setup"）。
       // r90：ready 语义已变成"有能启动的 QQ"，所以 local 形态也是 ready:true ——
@@ -815,9 +818,10 @@
   }
 
   window.fetch = function (input, init) {
+    let method = 'GET';
     try {
       const url = typeof input === 'string' ? input : (input && input.url) || String(input);
-      const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+      method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
       const u = url.replace(/^https?:\/\/[^/]+/, '');
 
       if (method === 'GET') {
@@ -1069,6 +1073,14 @@
       }
       return Promise.resolve(jsonRes({ ok: true }));
     } catch {
+      // 预览承诺写操作绝不落真实后端。若某个 mock 分支自身抛错，
+      // 非 GET 必须在这里熔断；只有未知 GET 才允许透传（本机有后端时其余页面照常）。
+      if (method !== 'GET') {
+        return Promise.resolve(jsonRes({
+          ok: false,
+          error: '预览演示模式：模拟处理器异常，已阻止写入真实后端'
+        }, 500));
+      }
       return realFetch(input, init);
     }
   };

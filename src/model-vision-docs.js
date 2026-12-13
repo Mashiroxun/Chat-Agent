@@ -374,15 +374,10 @@ export const MODEL_DOCS = {
   'nvidia/deepseek-ai/deepseek-v4-flash-0731': {
     verdict: 'no-vision',
     note: 'DeepSeek-V4-Flash-0731 为纯文本模型。来源：docs.cloudbase.net'
-  },
-  'deepseek-ai/deepseek-v4-pro-0813': {
-    verdict: 'no-vision',
-    note: 'DeepSeek V4 Pro 正式版（0813）官方能力清单未包含图片输入；V4 系列视觉模型是独立的 deepseek-v4-flash-vision-exp。来源：api-docs.deepseek.com'
-  },
-  'deepseek-ai/deepseek-v4-flash-0731': {
-    verdict: 'no-vision',
-    note: 'DeepSeek-V4-Flash-0731 为纯文本模型。来源：docs.cloudbase.net'
   }
+  // 2026-12-13（T2）：去掉与上方 172/176 行完全重复的
+  // 'deepseek-ai/deepseek-v4-pro-0813' / '...-flash-0731' 键。对象字面量里
+  // 后者会静默覆盖前者，保留两份只会让后续改文案时改错一条、另一条看似生效。
 };
 
 /**

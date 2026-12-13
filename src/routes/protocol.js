@@ -7,8 +7,9 @@ import { getConfig, updateConfig } from '../config.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 import { publicView as protocolDetectView } from '../protocol-detect.js';
-import { withStatusTimeout } from './_shared.js';
+import { withStatusTimeout, isUnsafeExternalPath, configPersistStatus } from './_shared.js';
 import { probeLaunchDir } from '../protocol-launcher.js';
+import { webuiPort } from '../profile.js';
 
 export function protocolRoutes(deps, shared) {
   const {
@@ -83,7 +84,14 @@ export function protocolRoutes(deps, shared) {
       handler: async ({ req, res, json }) => {
         try {
           const body = await bodyOf(req);
-          const result = await setupPortableQQFromLocal(body || {});
+          const sourceDir = String(body?.sourceDir ?? '').trim();
+          if (isUnsafeExternalPath(sourceDir)) {
+            return json(res, 400, {
+              ok: false,
+              error: '不支持网络共享、设备或盘符根路径，请选择具体的 QQ 安装目录'
+            });
+          }
+          const result = await setupPortableQQFromLocal({ ...body, sourceDir });
           return json(res, result.ok ? 200 : 400, result);
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });
@@ -153,6 +161,12 @@ export function protocolRoutes(deps, shared) {
       handler: async ({ req, res, json }) => {
         const body = await bodyOf(req);
         const dir = String(body.dir || '').trim();
+        if (isUnsafeExternalPath(dir)) {
+          return json(res, 400, {
+            ok: false,
+            error: '不支持网络共享、设备或盘符根路径，请选择具体的协议端目录'
+          });
+        }
         const r = await autoFillProtocol({ force: body.force === true, dir });
         return json(res, 200, r);
       }
@@ -194,6 +208,7 @@ export function protocolRoutes(deps, shared) {
           return json(res, 400, { ok: false, error: '没有要保存的改动' });
         }
         const cfg = updateConfig({ protocol: next });
+        const persist = configPersistStatus();
         // 2026-11-18 修（P2）：写配置后要通知其它窗口/页面（与 /api/config 同口径）
         try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
         try {
@@ -204,12 +219,13 @@ export function protocolRoutes(deps, shared) {
             httpToken: cfg.protocol?.httpAccessToken
           });
         } catch (e) {
-          // 配置已经落盘（下次启动仍会用新值），只是本次重连没跑起来 —— 如实说
-          return json(res, 200, { ok: true, applied: false, error: String(e?.message || e) });
+          // 配置已写入（是否落盘由 persist 如实说明），只是本次重连没跑起来 —— 如实说
+          return json(res, 200, { ok: true, applied: false, ...persist, error: String(e?.message || e) });
         }
         return json(res, 200, {
           ok: true,
           applied: true,
+          ...persist,
           protocol: {
             wsUrl: String(cfg.protocol?.wsUrl || ''),
             httpUrl: String(cfg.protocol?.httpUrl || '')
@@ -245,6 +261,12 @@ export function protocolRoutes(deps, shared) {
         if (!protocolLauncher) return json(res, 500, { ok: false, error: '进程托管未启用' });
         const body = await bodyOf(req);
         const dir = String(body.dir || '').trim();
+        if (isUnsafeExternalPath(dir)) {
+          return json(res, 400, {
+            ok: false,
+            error: '不支持网络共享、设备或盘符根路径，请选择具体的协议端目录'
+          });
+        }
         // 2026-11-18 修（P2）：先启动、成功后才持久化目录。原来先 saveDir 再 launch，
         // 路径打错时会把原来能用的那份覆盖掉，下次 autoLaunch 还会去启这个坏目录。
         const r = await protocolLauncher.launch({ dir });
@@ -269,6 +291,12 @@ export function protocolRoutes(deps, shared) {
         const patch = {};
         if (typeof body.dir === 'string') patch.dir = body.dir.trim();
         if (typeof body.autoLaunch === 'boolean') patch.autoLaunch = body.autoLaunch;
+        if (isUnsafeExternalPath(patch.dir)) {
+          return json(res, 400, {
+            ok: false,
+            error: '不支持网络共享、设备或盘符根路径，请选择具体的协议端目录'
+          });
+        }
         if (patch.dir !== undefined) {
           // 2026-11-18 修（P2）：先探测再落盘。原来直接 saveDir，路径打错会覆盖掉
           // 原来能用的那份，autoLaunch 之后还会去启这个坏目录。
@@ -279,9 +307,11 @@ export function protocolRoutes(deps, shared) {
           protocolLauncher.saveDir(patch.dir);
         }
         if (patch.autoLaunch !== undefined) updateConfig({ protocol: { launcher: { autoLaunch: patch.autoLaunch } } });
+        const persist = (patch.dir !== undefined || patch.autoLaunch !== undefined)
+          ? configPersistStatus() : {};
         // 2026-11-18 修（P2）：同上，通知其它窗口配置变了
         try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
-        return json(res, 200, { ok: true, status: protocolLauncher.status() });
+        return json(res, 200, { ok: true, ...persist, status: protocolLauncher.status() });
       }
     },
     {
@@ -307,7 +337,12 @@ export function protocolRoutes(deps, shared) {
           const s = await protocolOnboard.status();
           return json(res, 200, { ok: true, available: true, ...s });
         } catch (error) {
-          return json(res, 200, { ok: false, available: true, stage: 'error', message: String(error?.message ?? error) });
+          // Y-1：失败时也要带按 profile 偏移的 webuiPort，前端才不会回退到
+          // 主实例的 5099，给用户复制出另一个账号的控制台地址。
+          return json(res, 200, {
+            ok: false, available: true, stage: 'error',
+            message: String(error?.message ?? error), webuiPort: webuiPort()
+          });
         }
       }
     },
@@ -339,7 +374,7 @@ export function protocolRoutes(deps, shared) {
         if (!pw) return json(res, 400, { ok: false, error: '密码不能为空' });
         protocolOnboard.savePassword(pw);
         protocolOnboard.forgetToken();
-        return json(res, 200, { ok: true, hasPassword: true });
+        return json(res, 200, { ok: true, hasPassword: true, ...configPersistStatus() });
       }
     },
     {

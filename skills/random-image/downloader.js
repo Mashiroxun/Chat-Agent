@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { withinWindow, expiredSince } from '../../src/elapsed.js';
 import { safeFetchBinary } from '../../src/safe-fetch.js';
+import { atomicWriteJson } from '../../src/atomic-write.js';
 // detectMime：项目的图片类型嗅探（按魔数判断，不看扩展名）。
 // 原社区版从 util.js 取 detectImageMime，本项目该函数位于 image-type.js 且名为 detectMime。
 import { detectMime } from '../../src/image-type.js';
@@ -287,10 +288,15 @@ export async function downloadImage(url, cfg, opts = {}) {
 // ── 去重源 ──────────────────────────────────────────────────────────
 
 /** 跨运行共享的冷却 + 去重状态（进程级单例，去重持久化到磁盘，重启不清空）。 */
+/** 进行中占位的兜底有效期：请求挂死也不能把某个会话永久锁死。 */
+const INFLIGHT_TTL_MS = 120000;
+
 export class SetuSource {
   constructor() {
     this.lastSendAt = 0;
-    this.inFlightSince = 0;   // 进行中请求的占位（并发闸门，见 tryBeginSend）
+    // chatKey -> 开始时刻。按会话分开：不同群同时要图是正常需求，不能互相挡；
+    // 同一会话的两个并发请求必须合并成一个，否则一次唤醒的两次工具调用会各发一批。
+    this.inFlight = new Map();
     this.sentSet = new Set();
     this.sentOrder = [];
     this._loadDedup();
@@ -318,7 +324,9 @@ export class SetuSource {
 
   _saveDedup() {
     try {
-      fs.writeFileSync(DEDUP_FILE, JSON.stringify(this.sentOrder), 'utf8');
+      if (!atomicWriteJson(DEDUP_FILE, this.sentOrder)) {
+        console.warn('[setu] 保存去重记录失败：磁盘写入被拒绝或文件被占用');
+      }
     } catch (err) {
       console.warn(`[setu] 保存去重记录失败：${err.message}`);
     }
@@ -334,22 +342,31 @@ export class SetuSource {
    * 冷却检查 + 占位，**必须原子完成**（单线程 JS 内同步执行，天然原子）。
    * 之前"入口检查 cooldownActive → 全部下载完成才 markSent"是两步，
    * 两个并发请求会在对方的下载窗口内都通过检查，冷却防刷屏被穿透。
-   * 占位有效期即冷却窗口本身：请求挂死也不会永久锁死发图。
+   *
+   * ⚠️ 占位必须**无视 cooldownMs**：skill.json 默认没有暴露 send.cooldownMs，
+   * 所以默认值就是 0。旧实现把占位检查包在 `if (ms > 0)` 里，默认配置下
+   * 并发闸门等于不存在 —— 同一会话的两次工具调用会同时下载、同时发送。
+   * 现在按 chatKey 分桶，占位有效期固定 120s，与冷却配置解耦。
+   *
+   * @param {object} send 发送配置（只读 cooldownMs）
+   * @param {string} chatKey 会话标识（缺省时归到空串桶，仍能挡住同一调用方）
    */
-  tryBeginSend(send) {
+  tryBeginSend(send, chatKey = '') {
     const ms = Math.max(0, Number(send?.cooldownMs) || 0);
     const now = Date.now();
-    if (ms > 0) {
-      // 2026-11-27：两处都用 withinWindow，未来时间戳不会把发图永久占住。
-      if (withinWindow(this.lastSendAt, ms)) return false;
-      if (this.inFlightSince && withinWindow(this.inFlightSince, ms)) return false;
+    // 冷却仍是全局的（它表达的是"这个机器人整体刚发过图"），与占位无关。
+    if (ms > 0 && withinWindow(this.lastSendAt, ms)) return false;
+    const key = String(chatKey || '');
+    for (const [k, at] of this.inFlight) {
+      if (!withinWindow(at, INFLIGHT_TTL_MS, now)) this.inFlight.delete(k);
     }
-    if (!this.inFlightSince) this.inFlightSince = now;
+    if (this.inFlight.has(key)) return false;
+    this.inFlight.set(key, now);
     return true;
   }
 
   /** 释放占位。成功路径在调用方已 markSent（占位不算冷却的起点），失败/放弃只放闸门。 */
-  releaseHold() { this.inFlightSince = 0; }
+  releaseHold(chatKey = '') { this.inFlight.delete(String(chatKey || '')); }
 
   markSent() { this.lastSendAt = Date.now(); }
   isRecent(url) { return this.sentSet.has(url); }

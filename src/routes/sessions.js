@@ -88,8 +88,12 @@ export function sessionsRoutes(deps, shared) {
       // 主动删除一条会话记录（正在运行的不能删）
       method: 'DELETE', pattern: /^\/api\/sessions\/([\w-]+)$/,
       handler: async ({ res, json, match }) => {
-        const removed = sessions.remove(match[1]);
-        if (!removed) return json(res, 409, { ok: false, error: '会话不存在或正在运行（运行中的会话不能删除）' });
+        // 2026-12-05 修（NEW-P2-003）：remove() 现在会如实报告"文件删不掉"，
+        //   不能再按布尔真假一律回 200 —— 那会让界面显示已删、重启后条目复活。
+        const r = sessions.remove(match[1]);
+        if (!r.ok) {
+          return json(res, 409, { ok: false, error: r.error || '会话不存在或正在运行（运行中的会话不能删除）' });
+        }
         emit('session-end', { sessionId: match[1], status: 'deleted' });
         return json(res, 200, { ok: true });
       }
@@ -98,9 +102,21 @@ export function sessionsRoutes(deps, shared) {
       // 清空全部已结束的会话记录（保留运行中/等待中的）
       method: 'POST', pattern: '/api/sessions/clear-finished',
       handler: async ({ res, json }) => {
-        const removed = sessions.clearFinished();
-        emit('session-end', { status: 'cleared', removed });
-        return json(res, 200, { ok: true, removed });
+        const r = sessions.clearFinished();
+        emit('session-end', { status: 'cleared', removed: r.removed, failed: r.failed || 0 });
+        if (r.failed) {
+          // 2026-12-05 修（D-4）：failedIds 原先算了却没回传 —— 界面只能提示"有 N 个没删掉"，
+          //   用户不知道该重试哪几条（这些条目已如实留在索引里，下一次"清空"仍会重试到）。
+          //   removed 与 failed 现在不重叠：只有 unlink 成功/本来无文件才计 removed。
+          // 2026-12-05 加固：failedIds 最多 8 条，被截断时回 failedIdsTruncated=true，
+          //   让界面能说清"另有 N 个未列出"（纯增字段，原有五个字段与文案不变）。
+          return json(res, 409, {
+            ok: false, removed: r.removed, failed: r.failed, failedIds: r.failedIds || [],
+            failedIdsTruncated: Boolean(r.failedIdsTruncated),
+            error: `有 ${r.failed} 个会话文件未能删除（被占用或只读），重启后这些会话会重新出现；请关闭占用程序后重试`
+          });
+        }
+        return json(res, 200, { ok: true, removed: r.removed });
       }
     },
     {
@@ -233,7 +249,8 @@ export function sessionsRoutes(deps, shared) {
       method: 'DELETE', pattern: /^\/api\/memory-files\/(group|private)_(\d+)\/members\/(\d+)$/,
       handler: async ({ res, json, match }) => {
         const chatKey = `${match[1]}:${match[2]}`;
-        memory.removeMember(chatKey, match[3]);
+        const r = memory.removeMember(chatKey, match[3]);
+        if (!r.ok) return json(res, r.error.includes('必须是数字') ? 400 : 409, r);
         emit('memory-update', { chatKey });
         return json(res, 200, { ok: true });
       }
@@ -243,9 +260,10 @@ export function sessionsRoutes(deps, shared) {
       method: 'DELETE', pattern: /^\/api\/memory-files\/(group|private)_(\d+)$/,
       handler: async ({ res, json, match }) => {
         const chatKey = `${match[1]}:${match[2]}`;
-        memory.removeChat(chatKey);
+        const r = memory.removeChat(chatKey);
+        if (!r.ok) return json(res, 409, r);
         emit('memory-update', { chatKey });
-        return json(res, 200, { ok: true });
+        return json(res, 200, { ok: true, removed: r.removed });
       }
     },
     {
@@ -264,7 +282,9 @@ export function sessionsRoutes(deps, shared) {
           let userIds = null;
           if (body.userIds != null) {
             const arr = Array.isArray(body.userIds) ? body.userIds : [body.userIds];
-            userIds = arr.map((u) => String(u ?? '').trim()).filter((u) => /^\d{1,15}$/.test(u));
+            // 2026-12-12：与 verify 端点对齐，限制条数 —— 不截断时下游 Set + find
+            // 的 O(n×成员数) 同步循环可能造成事件循环卡顿。
+            userIds = arr.map((u) => String(u ?? '').trim()).filter((u) => /^\d{1,15}$/.test(u)).slice(0, 30);
             if (!userIds.length) return json(res, 400, { ok: false, error: 'userIds 需为 QQ 号数组' });
           }
           const force = body.force !== false;
@@ -331,6 +351,11 @@ export function sessionsRoutes(deps, shared) {
             return `data:${type};base64,${buffer.toString('base64')}`;
           };
           const results = [];
+          // 单项 15MB × 20 条 = 最坏约 400MB 的 base64 JSON（再叠加序列化副本）。
+          // 只限单项/条数挡不住这种总量，这里再加一道累计字符预算。
+          const MEDIA_TOTAL_CHARS = 32 * 1024 * 1024;
+          let totalChars = 0;
+          let budgetTruncated = false;
           // 2026-11-18 修（P2）：整个请求要有总预算。原来 20 项串行，
           // 每项 (15s OneBot + 可能两次 20s 抓取) 最坏 ≈ 18 分钟，前端 20 秒就超时了。
           const budgetStart = Date.now();   // 2026-11-27 修（P3）：用起点 + expiredSince 判总预算，回拨不失效
@@ -352,13 +377,19 @@ export function sessionsRoutes(deps, shared) {
             if (!dataUrl && it?.url) {
               try { dataUrl = await safeToDataUrl(it.url); } catch { /* 过期或不可信就放弃 */ }
             }
+            if (dataUrl && totalChars + dataUrl.length > MEDIA_TOTAL_CHARS) {
+              budgetTruncated = true;
+              dataUrl = null;
+            }
+            if (dataUrl) totalChars += dataUrl.length;
             results.push(dataUrl ? { dataUrl } : null);
           }
           return json(res, 200, {
             ok: true,
             results,
             // 2026-11-29：一次最多 20 张，超出的如实告知
-            ...(rawItems.length > items.length ? { truncated: true, requested: rawItems.length } : {})
+            ...(rawItems.length > items.length ? { truncated: true, requested: rawItems.length } : {}),
+            ...(budgetTruncated ? { budgetTruncated: true } : {})
           });
         } catch (error) {
           // 2026-11-18 修（P2）：readBody 的 4xx（非法 JSON / 超限）带 expose，
@@ -455,17 +486,19 @@ export function sessionsRoutes(deps, shared) {
         const r = store.densify(chatKey);
         // 2026-11-29（SILENT-4 BUG-5）：同步会话快照里的 trigger id —— 否则原地重试
         //   按旧 id 恢复不到消息，该回的沉默、已回的再回一遍。
+        // 2026-12-04（NEW-07）：原实现用 `Array.isArray(item.trigger)` 判断，但
+        //   listSummaries() 的 trigger 是字符串 triggerSummary，条件恒假 —— 整段
+        //   是死代码。改由 store.remapTriggerIds() 处理（运行中走 update，已结束
+        //   直接读文件改写并落盘），这里只负责挑出本群的会话。
         if (r.idMap instanceof Map && r.idMap.size) {
           try {
-            for (const item of sessions.listSummaries()) {
-              if (item.chatKey !== chatKey || !Array.isArray(item.trigger)) continue;
-              const s = sessions.get(item.id);
-              if (!s || !Array.isArray(s.trigger)) continue;
-              s.trigger = s.trigger.map((m) => {
-                const nid = r.idMap.get(Number(m?.id));
-                return nid === undefined ? m : { ...m, id: nid };
-              });
-              sessions.update(item.id);
+            // 2026-12-06（复核）：listSummaries 默认只给**全局最新 100 个**会话，
+            //   多群部署时本群较早的会话根本不在里面 —— 它们的 trigger 仍是旧 id，
+            //   而 id 已被整体下移，旧 id 现在指向别的消息（重试会翻错消息）。
+            //   densify 是低频操作，这里直接遍历全部摘要。
+            for (const item of sessions.listSummaries(Number.MAX_SAFE_INTEGER)) {
+              if (item.chatKey !== chatKey) continue;
+              sessions.remapTriggerIds(item.id, r.idMap);
             }
           } catch (e) { console.error('[densify] 同步会话 trigger 快照失败:', e?.message ?? e); }
         }
@@ -480,7 +513,14 @@ export function sessionsRoutes(deps, shared) {
         const body = await readBody(req);
         const wasPaused = orchestrator.paused;
         // 2026-11-28 修（审查 P3）：body=null 时 body.paused 抛 TypeError → 500（同 test-send）。
-        orchestrator.setPaused(!!body?.paused);
+        // 2026-12-04（NEW-04）：不能再用 !! 强转 —— 字符串 "false" / "0" 会被当成
+        //   true，调用方想恢复却把机器人暂停了，还拿到 ok:true 以为成功。
+        //   与 skills.js:519 同口径：只有明确的 true / false 才生效，其余回 400。
+        const pausedRaw = body?.paused;
+        if (pausedRaw !== true && pausedRaw !== false) {
+          return json(res, 400, { ok: false, error: 'paused 必须是 true 或 false' });
+        }
+        orchestrator.setPaused(pausedRaw);
         if (wasPaused && !orchestrator.paused && !body?.skipBacklog) orchestrator.drainBacklogAfterResume();
         return json(res, 200, { ok: true, paused: orchestrator.paused });
       }

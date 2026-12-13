@@ -414,7 +414,16 @@ function closeOnboarding({ keepPending = false } = {}) {
   obOverlay = null;
   el.classList.add('closing');
   const finish = () => el.remove();
-  el.addEventListener('animationend', finish, { once: true });
+  // 2026-12-09 动画审查（第二轮 N1）：animationend 会冒泡。引导遮罩内部若有有限时长
+  // 子动画（勾选框 checkPop、列表行 itemIn 等）结束，会冒泡到 el 上把 finish() 提前
+  // 触发 → 遮罩淡出被砍。改为只认遮罩自己的退场动画，并去掉 once（冒泡事件会把
+  // once 监听器消耗掉，真正的退场动画结束时就没人在听了）。
+  const onObAnimEnd = (e) => {
+    if (e.target !== el) return;
+    el.removeEventListener('animationend', onObAnimEnd);
+    finish();
+  };
+  el.addEventListener('animationend', onObAnimEnd);
   setTimeout(finish, 300);   // 兜底：动画被 reduced-motion 压掉时也能收掉
   // 2026-11-16：焦点归还到触发前的元素，避免落在 body 上导致键盘用户丢失位置。
   try {

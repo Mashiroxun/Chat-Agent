@@ -21,6 +21,20 @@ export function portOffset() {
   return isSecondary() ? Number(PROFILE_ID) * 100 : 0;
 }
 
+/**
+ * 协议端 WebUI（SnowLuma 控制台）端口。
+ *
+ * 为什么必须跟着 profile 一起偏移（2026-12-10）：多开时每个实例各配一份协议端，
+ * 但 WebUI 端口原先处处写死 5099 —— #2 的「一键接入」会登录到 #1 的协议端，
+ * 而 protocol-onboard 注入前有一条「先把别的号卸掉」的既有逻辑（否则两个 OneBot
+ * 抢 3001），于是 #2 点一次接入就把 #1 正在用的机器人踢下线。
+ * 这里让端口跟着 offset 走：宁可 #2 连不上（提示用户去协议端改端口），
+ * 也不能误操作另一个实例。主实例 offset=0，仍是 5099，行为不变。
+ */
+export function webuiPort() {
+  return 5099 + portOffset();
+}
+
 export function describeInstance() {
   return isSecondary() ? `QQ Agent #${PROFILE_ID}` : 'QQ Agent';
 }

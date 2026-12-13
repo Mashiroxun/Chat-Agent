@@ -21,12 +21,14 @@ const MAX_TOTAL = 32 * 1024 * 1024;
  *   · 文件数与解压总量上限（zip 炸弹防护）
  * 返回 [{ name, data }]（仅文件条目，目录跳过）。
  */
-export function validateZipStructure(buffer) {
-  const entries = parseZip(buffer);
-  if (entries.length > MAX_FILES) throw new Error(`文件数量过多（${entries.length} > ${MAX_FILES}）`);
+export function validateZipStructure(buffer, limits = {}) {
+  const maxFiles = Number(limits.maxFiles) || MAX_FILES;
+  const maxTotal = Number(limits.maxTotal) || MAX_TOTAL;
+  const entries = parseZip(buffer, { maxFiles, maxTotal });
+  if (entries.length > maxFiles) throw new Error(`文件数量过多（${entries.length} > ${maxFiles}）`);
   let total = 0;
   for (const e of entries) total += e.data.length;
-  if (total > MAX_TOTAL) throw new Error('解压后总大小超过 32MB');
+  if (total > maxTotal) throw new Error(`解压后总大小超过 ${(maxTotal / 1048576).toFixed(0)}MB`);
   return entries;
 }
 
@@ -132,6 +134,9 @@ function findInstalledDirById(baseDir, id) {
 /** 把 kept 里的条目写进 target（含路径穿越二次校验）。 */
 function writeEntries(target, kept) {
   for (const item of kept) {
+    // 2026-12-06： forge 来源标记必须由安装器落盘后写，不能从导入包里带进来。
+    // 否则本地 zip 伪造 .forge-origin.json 就能拿到"市场插件"的完整宿主上下文。
+    if (path.basename(item.rel).toLowerCase() === '.forge-origin.json') continue;
     // 二次防线：拼接结果必须仍在 target 内（解析后 path.relative 检查）
     const dest = path.join(target, ...item.rel.split('/'));
     const relCheck = path.relative(target, dest);
@@ -173,8 +178,8 @@ function clearDirContents(dir) {
  *
  * @returns {Promise<string>} 实际落地的目录名
  */
-export async function unzipToModuleDir(buffer, { root, type, preferId = '' }) {
-  const entries = validateZipStructure(buffer);
+export async function unzipToModuleDir(buffer, { root, type, preferId = '', limits = {} }) {
+  const entries = validateZipStructure(buffer, limits);
   if (!entries.length) throw new Error('安装包是空的');
   const baseDir = path.join(root, type === 'plugin' ? 'plugins' : 'skills');
 
@@ -381,7 +386,7 @@ export function parseZip(buffer, limits = {}) {
     if (!name.endsWith('/')) {
       // 先按**声明值**预检：不用 inflate 就能拒绝超限条目，避免"先解压再拒绝"
       if (uncompSize > maxTotal) {
-        throw new Error(`安装包体积异常：单个文件声明解压后 ${(uncompSize / 1048576).toFixed(1)}MB，超过 32MB 上限（${name}）`);
+        throw new Error(`安装包体积异常：单个文件声明解压后 ${(uncompSize / 1048576).toFixed(1)}MB，超过 ${(maxTotal / 1048576).toFixed(0)}MB 上限（${name}）`);
       }
       // 本地头：定位到实际数据
       if (sig(localOff) !== 0x04034b50) throw new Error('zip 本地头损坏');
@@ -400,7 +405,7 @@ export function parseZip(buffer, limits = {}) {
       else throw new Error(`不支持的压缩方式（method=${method}）：${name}`);
       total += data.length;
       if (total > maxTotal) {
-        throw new Error(`解压后总大小超过 32MB（已读到 ${(total / 1048576).toFixed(1)}MB）`);
+        throw new Error(`解压后总大小超过 ${(maxTotal / 1048576).toFixed(0)}MB（已读到 ${(total / 1048576).toFixed(1)}MB）`);
       }
       out.push({ name: name.replace(/\\/g, '/'), data });
     }

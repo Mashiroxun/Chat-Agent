@@ -196,7 +196,10 @@ test('captcha：failAll 同时兑现已挂起的 onPass，verify() 不再永久�
 
 test('面板：配置就绪后重启列表轮询，刷新间隔重启后即生效', () => {
   const src = read('ui/app/11-init.js');
-  const at = src.indexOf("state.config = state.config || cfg;");
-  assert.ok(at > 0);
+  // 2026-12-12（首启）：init() 原来连着拉两次 /api/config（cfg0 给主题/外观、cfg 给
+  // state.config），合并成一次后变量名从 cfg 变成 bootCfg。这里不钉变量名，只钉
+  // 「config 落进 state 之后必须紧跟着重启轮询」这个意图。
+  const at = src.search(/state\.config = state\.config \|\| \w+;/);
+  assert.ok(at > 0, 'init 里要有「config 落进 state.config」这一步');
   assert.match(src.slice(at, at + 400), /startListPoller\(\)/);
 });

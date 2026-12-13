@@ -9,6 +9,13 @@ const STICKER_FILE = path.join(DATA_DIR, 'stickers.json');
 /** 隐藏（软删除）名单。见 HIDDEN_FILE 上方的说明与 isHidden/visibleEntries。 */
 const HIDDEN_FILE = path.join(DATA_DIR, 'stickers-hidden.json');
 
+// 本地认知层的字段上限：这些内容会进提示词、也会整体写进 api.storage 快照
+// （1MB 上限）。没有上限时，一次模型备注就能把面板快照永久写坏。
+export const MAX_NOTE_LEN = 500;
+export const MAX_USAGE_LEN = 120;
+export const MAX_TAG_LEN = 24;
+export const MAX_DESC_LEN = 200;
+
 export function nowIso() {
   return new Date().toISOString();
 }
@@ -18,7 +25,7 @@ export function normalizeStickerEntry(raw) {
   const id = String(entry.id || entry.emoji_id || entry.resId || '').trim();
   if (!id) return null;
   const tags = Array.isArray(entry.tags)
-    ? entry.tags.map((t) => String(t ?? '').trim()).filter(Boolean).slice(0, 20)
+    ? entry.tags.map((t) => String(t ?? '').trim().slice(0, MAX_TAG_LEN)).filter(Boolean).slice(0, 20)
     : [];
   return {
     id,
@@ -29,10 +36,10 @@ export function normalizeStickerEntry(raw) {
     // 于是下一轮同步又得重新下载。现在落盘，D2（本地缓存被远端 url 覆盖）才有得救。
     localFile: String(entry.localFile ?? '').trim(),
     md5: String(entry.md5 || '').trim().toUpperCase(),
-    desc: String(entry.desc ?? '').trim(),
-    localNote: String(entry.localNote ?? '').trim(),
+    desc: String(entry.desc ?? '').trim().slice(0, MAX_DESC_LEN),
+    localNote: String(entry.localNote ?? '').trim().slice(0, MAX_NOTE_LEN),
     tags,
-    usage: String(entry.usage ?? '').trim(),
+    usage: String(entry.usage ?? '').trim().slice(0, MAX_USAGE_LEN),
     source: entry.source === 'manual' ? 'manual' : (entry.source === 'ai' ? 'ai' : 'qq'),
     useCount: Math.max(0, Number(entry.useCount) || 0),
     lastUsedAt: Number(entry.lastUsedAt) || 0,
@@ -50,6 +57,17 @@ export function loadStickerStore(file = STICKER_FILE) {
     if (!Array.isArray(parsed)) return [];
     return parsed.map(normalizeStickerEntry).filter(Boolean);
   } catch (e) {
+    if (e?.code === 'ENOENT') return [];
+    // 2026-12-13（D2）：只有"内容解析失败"才允许走备份/隔离。EBUSY/EPERM 等
+    // 暂时读不了时，原文件仍是有效的；旧实现把它当损坏，恢复昨日备份或改名，
+    // 最新备注 new 被旧备份 old 取代。原样上抛，调用方下次重试即可。
+    if (!(e instanceof SyntaxError)) throw e;
+    // 2026-12-06：主文件坏掉时先尝试最近一份每日备份。11-28 曾发生
+    // stickers.json / storage.json 被整文件写 0（126KB 全是 NUL）的事故：
+    // 备份文件是唯一的恢复来源，不能只在注释里说“原文件已保全”却让用户
+    // 对着一个全 0 文件无从下手。备份恢复成功就不再走“空库重建”。
+    const restored = restoreStickerStoreFromBackup(file, e);
+    if (restored) return restored;
     // 2026-11-19 修（第六轮 P3）：解析失败不再静默回落空库。原链路是：坏文件 →
     // 空库 → 同步把远端收藏拉回来 → saveStickerStore 整份覆盖 → 本地独有的
     // localNote / tags / usage / useCount / localFile 全部消失，且没有任何日志
@@ -65,7 +83,74 @@ export function loadStickerStore(file = STICKER_FILE) {
   }
 }
 
+/** 表情库每日备份目录（与主文件同目录，避免测试/自定义路径写到全局 DATA_DIR）。 */
+export function stickerBackupDir(file = STICKER_FILE) {
+  return path.join(path.dirname(file), 'sticker-backups');
+}
+
+/** 读一个备份文件；坏文件返回 null，不抛。 */
+function readStickerBackup(file) {
+  try {
+    let text = fs.readFileSync(file, 'utf8');
+    if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed) || !parsed.length) return null;
+    return { text, entries: parsed.map(normalizeStickerEntry).filter(Boolean) };
+  } catch { return null; }
+}
+
+/**
+ * 主文件解析失败时，从 `sticker-backups/stickers-YYYY-MM-DD.json` 里找最近的
+ * 一份有效备份并恢复。恢复前先把坏文件改名留证（与正常损坏路径同口径）。
+ * @returns {Array|null} 恢复出的条目；没有可用备份返回 null
+ */
+function restoreStickerStoreFromBackup(file, cause) {
+  try {
+    const dir = stickerBackupDir(file);
+    const names = fs.readdirSync(dir)
+      .filter((n) => /^stickers-\d{4}-\d{2}-\d{2}\.json$/.test(n))
+      .sort()
+      .reverse();
+    for (const name of names) {
+      const src = path.join(dir, name);
+      const got = readStickerBackup(src);
+      if (!got || !got.entries.length) continue;
+      const corrupt = `${file}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      try { if (fs.existsSync(file)) fs.renameSync(file, corrupt); } catch { /* 改名失败不阻断恢复 */ }
+      const tmp = `${file}.${process.pid}.restore.tmp`;
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(tmp, got.text, 'utf8');
+      fs.renameSync(tmp, file);
+      console.warn(`[sticker] 表情库解析失败（${cause?.message ?? cause}），已从 ${name} 恢复 ${got.entries.length} 条`);
+      return got.entries;
+    }
+  } catch { /* 备份目录不存在 / 读不了：走正常空库重建 */ }
+  return null;
+}
+
+/** 每天第一次保存前留一份上一版；只保留最近 7 天。失败不阻断保存。 */
+function backupStickerStore(file) {
+  try {
+    if (!fs.existsSync(file)) return;
+    const got = readStickerBackup(file);
+    if (!got) return;
+    const dir = stickerBackupDir(file);
+    fs.mkdirSync(dir, { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    const dest = path.join(dir, `stickers-${day}.json`);
+    if (!fs.existsSync(dest)) fs.writeFileSync(dest, got.text, 'utf8');
+    const files = fs.readdirSync(dir)
+      .filter((n) => /^stickers-\d{4}-\d{2}-\d{2}\.json$/.test(n))
+      .sort();
+    while (files.length > 7) {
+      const old = files.shift();
+      try { fs.rmSync(path.join(dir, old), { force: true }); } catch { /* ignore */ }
+    }
+  } catch { /* 备份失败不影响主保存 */ }
+}
+
 export function saveStickerStore(entries, file = STICKER_FILE) {
+  backupStickerStore(file);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(entries, null, 2), 'utf8');
@@ -164,6 +249,10 @@ export function loadHiddenSet(file = HIDDEN_FILE) {
     const ids = Array.isArray(parsed) ? parsed : (Array.isArray(parsed?.hidden) ? parsed.hidden : []);
     return new Set(ids.map((x) => String(x ?? '').trim()).filter(Boolean));
   } catch (error) {
+    if (error?.code === 'ENOENT') return new Set();
+    // 2026-12-13（D3）：暂时读不了（EBUSY/EPERM）不代表文件损坏。旧实现会
+    // 把有效隐藏名单改名隔离，下一次加载得到空集，已删表情全部复活。
+    if (!(error instanceof SyntaxError)) throw error;
     // 2026-11-19 修（第十三轮 P3）：与同文件 loadStickerStore 的加固范式对齐——
     //   原代码解析失败静默返回空 Set，隐藏（软删除）名单被清空 → 已删表情"自己回来"，
     //   且无留证。坏文件先改名 .corrupt-<ts> 留证再回落空集（ENOENT 首次运行豁免）。
@@ -191,10 +280,46 @@ export function saveHiddenSet(ids, file = HIDDEN_FILE) {
   return list.length;
 }
 
-/** 某个条目当前是不是被隐藏了（id 或 resId 任一命中即算）。 */
+/**
+ * 某个条目当前是不是被隐藏了。
+ *
+ * ⚠️ 2026-12-06（P2）：只认 entry.id。旧实现同时匹配 resId，而 hide() 只写 id，
+ * 于是一条目的 resId 恰好等于另一条的 id 时，删除 A 会把 B 一起误伤；更糟的是
+ * restore(B.id) 只删 B.id，B 仍因 resId 命中而永远恢复不了。
+ * 历史隐藏名单里的 resId 由 migrateHiddenSet() 在启动时换成对应 entry.id。
+ */
 export function isHidden(entry, hidden) {
   if (!(hidden instanceof Set) || !hidden.size || !entry) return false;
-  return hidden.has(String(entry.id ?? '').trim()) || hidden.has(String(entry.resId ?? '').trim());
+  return hidden.has(String(entry.id ?? '').trim());
+}
+
+/**
+ * 把历史隐藏名单里的 resId 迁移成 entry.id。
+ * - 已经是某个 entry.id 的键原样保留（即使它同时是另一条的 resId，也以 id 语义为准）；
+ * - 只命中 resId 的键换成对应条目的 id；
+ * - 两边都不认识的键保留（卸载/手动编辑留下的脏数据，不静默丢）。
+ * @returns {{hidden:Set<string>, changed:boolean}}
+ */
+export function migrateHiddenSet(entries, hidden) {
+  const current = hidden instanceof Set ? hidden : new Set(Array.isArray(hidden) ? hidden : []);
+  const ids = new Set((Array.isArray(entries) ? entries : []).map((e) => String(e?.id ?? '').trim()).filter(Boolean));
+  const byResId = new Map();
+  for (const e of (Array.isArray(entries) ? entries : [])) {
+    const id = String(e?.id ?? '').trim();
+    const resId = String(e?.resId ?? '').trim();
+    if (id && resId && !ids.has(resId)) byResId.set(resId, id);
+  }
+  const next = new Set();
+  let changed = false;
+  for (const raw of current) {
+    const key = String(raw ?? '').trim();
+    if (!key) continue;
+    if (ids.has(key)) { next.add(key); continue; }
+    const mapped = byResId.get(key);
+    if (mapped) { next.add(mapped); changed = true; }
+    else next.add(key);
+  }
+  return { hidden: next, changed };
 }
 
 /**
@@ -235,11 +360,15 @@ export function visibleEntries(entries, hidden) {
  * @param {number} requestedCount 本次请求的条数（= count）
  * @returns {boolean} true 才允许剪枝
  */
-export function isStickerFetchComplete(fetchedCount, requestedCount, { allowPrune = false } = {}) {
+export function isStickerFetchComplete(fetchedCount, requestedCount, { allowPrune = false, validCount = null } = {}) {
   const got = Number(fetchedCount) || 0;
   const asked = Number(requestedCount) || 0;
   if (got <= 0) return false;    // 空结果不可信（可能只是抖动）
   if (asked <= 0) return false;  // 没记请求量，无从判断
+  // 2026-12-06（P2）：数组长度不等于"拿到了完整收藏"。协议端返回
+  // [{foo:'bar'}] 这种缺 id 的坏项时，merge 会跳过它们，但按 got 判完整会让
+  // fetchedIds 为空 → 剪掉全部 QQ 条目。validCount 必须与 got 相等。
+  if (validCount !== null && (Number(validCount) || 0) < got) return false;
   // ⚠️ 2026-11-18 修（P2）：`got < asked` 只有在"协议端把 count 当**上限**"时才等价于
   //   "已经到底"。fetch_custom_face_detail 是各家自实现，有的把 500 当提示、实际只回
   //   ≤100 条 —— 那种情况下这个判据会把第 101 张之后的条目连同备注/标签/使用次数/
@@ -494,8 +623,18 @@ export function buildStickerContext(entries, max = 10, { rotatePeriodMin = 60, n
   const list = visibleEntries(entries, hidden);
   if (!list.length) return '';
   const total = Math.max(1, Math.min(30, Number(max) || 10));
+  // 2026-12-10：候选排序从“有 desc 就算有备注”改成“有多少可用语境信息”。
+  // 只有 QQ 原始 desc、没有 localNote/tags 的条目（包括用户收藏的脏话图）不再
+  // 因为 id 字典序靠前就长期占住前 10；有备注/标签的排前面，模型才挑得准。
+  // 这不是内容过滤：急眼时模型仍可通过 list_stickers 看全库。
+  const quality = (e) => {
+    const note = String(e.localNote || '').trim();
+    const tags = Array.isArray(e.tags) ? e.tags.filter(Boolean) : [];
+    const desc = String(e.desc || '').trim();
+    return (note ? 2 : 0) + (tags.length ? 1 : 0) + (desc ? 0.5 : 0);
+  };
   const byUse = [...list].sort((a, b) =>
-    ((b.desc || b.localNote) ? 1 : 0) - ((a.desc || a.localNote) ? 1 : 0)
+    quality(b) - quality(a)
     || compareCodePointAsc(a.id, b.id)
   );
   let selected = byUse.slice(0, total);
@@ -712,7 +851,7 @@ export function buildStickerStrategyHint(level = 1, names = {}, opts = {}) {
     //    看图确认降级为可选步骤（只在拿不准图意时用），note/tags/usage 三件套仍必须填全。
     //    护栏仍是 maxCollectPerHour（10 次/小时），不写进提示词以免变成运行时变量。
     `- 收藏：群友发了有意思的图/表情就**主动**用 ${T.collect} 收下来（填那条消息的 #数字），不用等他开口说「收藏 / 存下来 / 记住这个梗」；只有拿不准图里画的是什么、或者想不出什么场合该用时，才先用 ${T.image} 看一眼。收的时候把**三样一起填全**：note（画的是什么、什么情绪，20 字内）、tags（2~4 个短标签，如"无语/翻白眼/懒得理"——它们会进你的表情候选列表，下次挑表情就靠它）、usage（什么场合该用，如"被噎住/不想接话/敷衍"）。别见一张收一张，挑真用得上的；描述填得准，下次才挑得到、用得对，别只回一句"收了"就算。`,
-    '- 不要：在严肃/正式/敏感话题硬塞表情；不要每次都用同一个；不要一条消息里塞多个表情；不要把文字和表情混在同一个气泡里。'
+    '- 不要：在严肃/正式/敏感话题硬塞表情；不要每次都用同一个（同一张一天最多 2~3 次，超了就换一张或干脆不发）；不要一条消息里塞多个表情；不要把文字和表情混在同一个气泡里。'
   ].filter(Boolean).join('\n');
 }
 

@@ -23,6 +23,12 @@ const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const imp = (rel) => pathToFileURL(path.join(APP, rel)).href;
 const read = (rel) => fs.readFileSync(path.join(APP, rel), 'utf8');
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-final4-'));
+// 2026-12-05：进程内 import 业务模块（plugin-loader.js / llm.js / prompt.js…）前先隔离
+// 数据目录，否则夹具日志（HTTP 401 / 超预算 / 工具 id 冲突）会写进源码树默认的 data/logs/。
+// 落在 tmpRoot 里，由下面的 after 一并清理。`npm test` 跑时 tests/_setup.mjs 已统一设好。
+if (!process.env.QQ_AGENT_DATA_DIR) {
+  process.env.QQ_AGENT_DATA_DIR = fs.mkdtempSync(path.join(tmpRoot, 'data-'));
+}
 after(() => { try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch { /* ignore */ } });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -116,7 +122,9 @@ test('降级重试：两次真实请求对应两次记账（真实 HTTP 服务�
         : null
     },
     loadError: null,
-    source: 'plugin'
+    source: 'plugin',
+    // 模拟 builtin/trusted：只有 fullHostAccess 的模块才能提供 llm.* 扩展点
+    fullHostAccess: true
   });
 
   let hits = 0;
@@ -179,6 +187,22 @@ test('zip 解压：写盘失败报失败并回滚已写入文件（真实执行�
   assert.equal(r.ok, false, '部分写盘失败必须报失败，不能报「导入成功」');
   assert.match(String(r.error), /写盘失败/, '错误原因必须说清是写盘失败');
   assert.equal(fs.existsSync(path.join(dir, 'plugin.json')), false, '已写入的半截文件必须回滚');
+});
+
+test('zip 解压：forge 把 600 条目 / 128MB 上限传给 parseZip，而不是默认 100 / 32MB', async () => {
+  const m = await import(imp('src/harness/forge/forge-tools.js'));
+  const dataRoot = fs.mkdtempSync(path.join(tmpRoot, 'ziplimits-'));
+  let seen = null;
+  const r = m.extractZipToDraft(
+    { appRoot: APP, dataRoot },
+    'qa-zip-limits',
+    Buffer.from('fake'),
+    (_buf, opts) => { seen = opts; return []; }
+  );
+  assert.ok(seen, 'parseZip 应被调用');
+  assert.equal(seen.maxFiles, m.ZIP_MAX_ENTRIES, '条目数上限必须与 ZIP_MAX_ENTRIES 一致');
+  assert.equal(seen.maxTotal, m.ZIP_LIMITS.maxTotalBytes, '总体积上限必须与 ZIP_LIMITS 一致');
+  assert.equal(r.ok, false, '空条目仍应报错，但限制参数已经传下去了');
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

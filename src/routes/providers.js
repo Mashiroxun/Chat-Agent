@@ -19,6 +19,7 @@ import { scanModelsVision, visionResults } from '../vision-scan.js';
 import { builtinVisionResults } from '../model-vision-docs.js';
 import { skillManager } from '../skills/manager.js';
 import { FIXED_PRICE_FEED_URL } from '../community.js';
+import { configPersistStatus } from './_shared.js';
 // 探测结果的"可对外"视图：删掉两枚令牌，只留有无标记。
 // 令牌不越过 HTTP 边界的保证在这个纯函数里，路由只负责调它。
 
@@ -396,7 +397,7 @@ export function providersRoutes(deps, shared) {
           const baseUrl = String(body.baseUrl ?? '').trim();
           const type = String(body.type ?? 'openai').trim() === 'bing' ? 'bing' : 'openai';
           if (!baseUrl) return json(res, 400, { ok: false, error: '接口地址不能为空' });
-          const list = [...(getConfig().webSearch?.providers || [])];
+          const list = [...(getConfig().webSearch?.providers || [])].map((p) => ({ ...p }));
           const existing = list.find((p) => p.baseUrl === baseUrl && p.type === type);
           let entry;
           if (existing) {
@@ -405,7 +406,9 @@ export function providersRoutes(deps, shared) {
             existing.type = type;
             existing.model = String(body.model ?? existing.model ?? '').trim();
             existing.count = Math.min(20, Math.max(1, Number(body.count) || existing.count || 6));
-            existing.timeoutMs = Math.max(5000, Number(body.timeoutMs) || existing.timeoutMs || 20000);
+            // 2026-12-12：补上限 —— 只设下限时，极大值会让 AbortSignal.timeout 抛
+            // RangeError 或被 clamp 到 1ms 秒失败（Node22 实测），不是"永不超时"。
+            existing.timeoutMs = Math.min(120000, Math.max(5000, Number(body.timeoutMs) || existing.timeoutMs || 20000));
             // apiKey 语义（与「清除密钥」按钮配套）：
             //   undefined / '******' → 不动（保持原 Key）
             //   非空字符串           → 覆盖为新 Key
@@ -426,13 +429,17 @@ export function providersRoutes(deps, shared) {
               apiKey: String(body.apiKey ?? '').trim() === '******' ? '' : String(body.apiKey ?? '').trim(),
               model: String(body.model ?? '').trim(),
               count: Math.min(20, Math.max(1, Number(body.count) || 6)),
-              timeoutMs: Math.max(5000, Number(body.timeoutMs) || 20000)
+              timeoutMs: Math.min(120000, Math.max(5000, Number(body.timeoutMs) || 20000))
             };
             list.push(entry);
           }
           updateConfig({ webSearch: { providers: list } });
+          const persist = configPersistStatus();
           try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
-          return json(res, 200, { ok: true, provider: { ...entry, apiKey: '', hasApiKey: Boolean(String(entry.apiKey || '').trim()) } });
+          return json(res, 200, {
+            ok: true, ...persist,
+            provider: { ...entry, apiKey: '', hasApiKey: Boolean(String(entry.apiKey || '').trim()) }
+          });
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }
@@ -449,8 +456,9 @@ export function providersRoutes(deps, shared) {
           updateConfig({ webSearch: { providers: list } });
           const cur = String(getConfig().webSearch?.provider || '');
           if (cur === `custom:${id}`) updateConfig({ webSearch: { provider: 'bing' } });
+          const persist = configPersistStatus();
           try { emit('status', { configUpdated: true }); } catch { /* ignore */ }
-          return json(res, 200, { ok: true });
+          return json(res, 200, { ok: true, ...persist });
         } catch (error) {
           return json(res, 400, { ok: false, error: String(error?.message ?? error) });
         }

@@ -92,6 +92,10 @@ test('重复日程解析：每两周 / 每隔一周都按周计间隔', () => {
   assert.deepEqual(schedule.parseRepeat('每3周'), { type: 'interval', days: 21 });
   assert.deepEqual(schedule.parseRepeat('每周一'), { type: 'weekly', weekday: 1 });
   assert.deepEqual(schedule.parseRepeat('每周 20:00'), { type: 'weekly' });
+  // 2026-12-06（回归复查）：「每隔一天」不是每天；「每隔 3 天」仍按常见的每 3 天。
+  assert.deepEqual(schedule.parseRepeat('每隔一天'), { type: 'interval', days: 2 });
+  assert.deepEqual(schedule.parseRepeat('每隔3天'), { type: 'interval', days: 3 });
+  assert.deepEqual(schedule.parseRepeat('每2天'), { type: 'interval', days: 2 });
 });
 
 test('旧提醒超时很久仍是孤儿：撤销并推进，避免重复日程永远卡住', async () => {

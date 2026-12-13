@@ -13,6 +13,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const MAX_ENTRIES = 200;
+const MAX_TAGS = 6;
+const MAX_TAG_CHARS = 32;
+
+function cleanTags(tags) {
+  const list = Array.isArray(tags) ? tags : [];
+  return list
+    .map((t) => String(t ?? '').trim().slice(0, MAX_TAG_CHARS))
+    .filter(Boolean)
+    .slice(0, MAX_TAGS);
+}
 
 let FILE = '';
 let onChange = () => {};
@@ -27,26 +37,38 @@ export function filePath() {
   return FILE;
 }
 
+function quarantineCorrupt(reason) {
+  const bak = `${FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  try {
+    fs.renameSync(FILE, bak);
+    console.error(`[knowledge-memes] memes.json 解析失败（${reason}），原文件已备份到 ${bak}`);
+  } catch (backupError) {
+    const detail = backupError?.message ?? backupError;
+    console.error(`[knowledge-memes] memes.json 损坏且无法备份（${detail}），已暂停读写，原文件保留`);
+    throw new Error(`知识库文件损坏且无法备份（${detail}），已暂停读写；请手动检查 memes.json`);
+  }
+}
+
 function read() {
   if (!FILE) return [];
+  let t;
   try {
-    let t = fs.readFileSync(FILE, 'utf8');
+    t = fs.readFileSync(FILE, 'utf8');
+  } catch (e) {
+    if (e?.code === 'ENOENT') return [];
+    // IO 错误（EBUSY/EPERM/EACCES/EMFILE…）不等于文件损坏；绝不能回落空库后覆盖。
+    console.error(`[knowledge-memes] 读取 memes.json 失败（${e?.code || e?.message || e}），原文件保留`);
+    throw e;
+  }
+  try {
     // BOM 会让 JSON.parse 直接抛 —— Windows 编辑器很容易带上
     if (t.charCodeAt(0) === 0xFEFF) t = t.slice(1);
     const j = JSON.parse(t);
-    return Array.isArray(j.memes) ? j.memes : [];
+    if (!j || !Array.isArray(j.memes)) throw new Error('memes.json 结构异常（缺少 memes 数组）');
+    return j.memes;
   } catch (e) {
-    // ⚠️ 2026-11-18 修（P2）：解析失败先把原文件改名留证，再回落空库。
-    //   否则下一次 write() 会用"只有一条新梗"整份覆盖，历史梗全部消失（无备份）。
-    //   这是 schedule 在 2026-10-14 修过的同一条链，这里没跟上。
-    try {
-      const st = fs.statSync(FILE);
-      if (st.size > 0) {
-        const bak = `${FILE}.corrupt-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-        fs.renameSync(FILE, bak);
-        console.error(`[knowledge-memes] memes.json 解析失败（${e?.message || e}），原文件已备份到 ${bak}`);
-      }
-    } catch { /* 文件不存在 / 改名失败：保持原状 */ }
+    // 解析/结构异常先备份；备份失败则抛错，禁止后续 write() 用空库覆盖原文件。
+    quarantineCorrupt(e?.message || e);
     return [];
   }
 }
@@ -100,7 +122,10 @@ export function saveMeme({ text, tags = [], note = '', kind = 'meme' } = {}) {
   if (existing) {
     existing.uses = (existing.uses || 0) + 1;
     existing.updatedAt = Date.now();
-    if (tags?.length) existing.tags = [...new Set([...(existing.tags || []), ...tags.map(String).slice(0, 6)])];
+    const nextTags = cleanTags(tags);
+    if (nextTags.length) {
+      existing.tags = [...new Set([...cleanTags(existing.tags), ...nextTags])].slice(0, MAX_TAGS);
+    }
     if (note) existing.note = String(note).slice(0, 120);
     write(list);
     return { ok: true, meme: existing, deduped: true };
@@ -109,7 +134,7 @@ export function saveMeme({ text, tags = [], note = '', kind = 'meme' } = {}) {
     id: `m${Date.now().toString(36)}`,
     text: body,
     kind: kind === 'note' ? 'note' : 'meme',
-    tags: (tags || []).map(String).filter(Boolean).slice(0, 6),
+    tags: cleanTags(tags),
     note: String(note || '').slice(0, 120),
     uses: 1,
     updatedAt: Date.now()

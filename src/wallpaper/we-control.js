@@ -54,6 +54,19 @@ function dirExists(p) {
   try { return fs.statSync(p).isDirectory(); } catch { return false; }
 }
 
+/** 手填值可能是 exe，也可能是安装目录；统一解析成 exe 路径。 */
+function exeFromInput(input) {
+  const p = String(input || '').trim();
+  if (!p) return '';
+  if (fileExists(p)) return p;
+  if (!dirExists(p)) return '';
+  for (const name of EXE_NAMES) {
+    const exe = path.join(p, name);
+    if (fileExists(exe)) return exe;
+  }
+  return '';
+}
+
 /** 统一成 Windows 反斜杠 + 小写比较口径（WE 的 config.json 里是正斜杠且盘符大小写不定）。 */
 function normWin(p) {
   return String(p ?? '').replace(/\//g, '\\').replace(/\\+$/, '');
@@ -185,7 +198,8 @@ export function detectInstall({ executable = '', force = false } = {}) {
 
   // 候选 exe：先手填的，再按库目录组合
   const candidates = [];
-  if (executable) candidates.push(normWin(executable));
+  const typedExe = exeFromInput(executable);
+  if (typedExe) candidates.push(typedExe);
   for (const lib of libraries) {
     for (const name of EXE_NAMES) candidates.push(path.join(lib, 'steamapps', 'common', 'wallpaper_engine', name));
   }

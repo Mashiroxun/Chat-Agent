@@ -77,6 +77,19 @@ export function ledgerDayKey(ts = Date.now()) {
  */
 function toolCountsOf(s) {
   const counts = Object.create(null);
+  // 2026-12-04：优先用会话上的**累计**计数（s.toolCallCounts）。手动重试会清空
+  // messages，只扫当前 messages 会把重试前的工具调用永久丢掉；而 sessions.js 的
+  // 计费口径正是"累计优先、messages 兜底"。账本作为被裁会话的权威兜底，必须同口径。
+  const cumulative = (s?.toolCallCounts && typeof s.toolCallCounts === 'object' && !Array.isArray(s.toolCallCounts))
+    ? s.toolCallCounts : null;
+  if (cumulative && Object.keys(cumulative).length > 0) {
+    for (const [raw, n] of Object.entries(cumulative)) {
+      const name = String(raw || '').slice(0, 64);
+      const c = Number(n) || 0;
+      if (name && c > 0) counts[name] = (counts[name] || 0) + c;
+    }
+    return counts;
+  }
   const msgs = Array.isArray(s?.messages) ? s.messages : [];
   for (const m of msgs) {
     const raw = m && m.toolCall && m.toolCall.name;
@@ -297,20 +310,16 @@ export function pruneUsageLedger() {
 }
 
 /**
- * 汇总一段日期范围内的账本，返回 { days: Map<dayKey, 汇总>, byId: Set<会话id> }。
+ * 全局"同一会话 id 只算一次"的胜出日映射：id → dayKey。
  *
- * byId 让调用方能**扣掉**"会话文件还在的那些" —— 那些数据已由
- * parseUsageSessionFile 精确统计过，账本再算一遍就是重复计费。
+ * 口径与 usageLedgerTotals 的 max-wins 完全一致：totalTokens 最大的那行胜出，
+ * 并列时 endedAt 更晚的胜出。传 includeDay 时只在指定日期范围内比较
+ * （范围外的旧行不参与，避免把范围外的重试结果算到范围内）。
  *
- * @param {(dayKey: string) => boolean} includeDay 判断某日是否落在范围内
+ * 给按日聚合用：跨天重试的同一 id 只应落在胜出那一天，否则每天的聚合相加
+ * 会比权威总量多出一份旧行（用户看到的"总量 300、按天加起来 400"）。
  */
-export function usageLedgerTotals(includeDay) {
-  const days = new Map();
-  const byId = new Set();
-  // ⚠️ 先按会话 id **全局**去重再按天聚合。原实现逐天纯累加，跨天手动重试
-  // （Day1 失败、Day2 重试成功，同一 id 两行：T1 与 T1+T2）会把 T1 算两遍。
-  // 同一 id 保留 totalTokens 最大的那行（迟到旧行覆盖不了新值）；无 id 的
-  // 历史坏行按“每行独立”处理，避免被误合并。
+export function usageLedgerWinnerDayById(includeDay = null) {
   const bestById = new Map();
   for (const dayKey of listUsageLedgerDays()) {
     if (typeof includeDay === 'function' && !includeDay(dayKey)) continue;
@@ -319,13 +328,40 @@ export function usageLedgerTotals(includeDay) {
       if (!r || typeof r !== 'object') return;
       const id = r.id ? String(r.id) : `__noid__${dayKey}__${idx}`;
       const total = Number(r?.totalTokens) || 0;
+      // 2026-12-13（L1）：并列时比较 endedAt。旧实现存的是 {day,total}，比较的是
+      // prev.r?.endedAt（恒 undefined → NaN），所以同总量永远保留先读到的那天，
+      // 与 usageLedgerTotals 的"结束更晚胜出"不一致。
+      const endedAt = Number(r.endedAt) || 0;
       const prev = bestById.get(id);
-      if (!prev || total > prev.total || (total === prev.total && Number(r?.endedAt) > Number(prev.r?.endedAt))) {
-        bestById.set(id, { day: dayKey, r, total });
+      if (!prev || total > prev.total || (total === prev.total && endedAt > prev.endedAt)) {
+        bestById.set(id, { day: dayKey, total, endedAt });
       }
     });
   }
-  for (const { day: dayKey, r } of bestById.values()) {
+  const out = new Map();
+  for (const [id, v] of bestById) out.set(id, v.day);
+  return out;
+}
+
+/**
+ * 汇总一段日期范围内的账本，返回 { days: Map<dayKey, 汇总>, byId: Set<会话id> }。
+ *
+ * byId 让调用方能**扣掉**"会话文件还在的那些" —— 那些数据已由
+ * parseUsageSessionFile 精确统计过，账本再算一遍就是重复计费。
+ *
+ * @param {(dayKey: string) => boolean} includeDay 判断某日是否落在范围内
+ * @param {{winners?: Map<string,string>|null}} [opts]
+ *   winners = usageLedgerWinnerDayById(...) 的结果。传入时只累加"胜出日 = 当天"
+ *   的 id，跨天重试的旧行不再进当天的账（按日聚合相加才不会超过权威总量）。
+ */
+export function usageLedgerTotals(includeDay, { winners = null } = {}) {
+  const days = new Map();
+  const byId = new Set();
+  // ⚠️ 先按会话 id **全局**去重再按天聚合。原实现逐天纯累加，跨天手动重试
+  // （Day1 失败、Day2 重试成功，同一 id 两行：T1 与 T1+T2）会把 T1 算两遍。
+  // 同一 id 保留 totalTokens 最大的那行（迟到旧行覆盖不了新值）；无 id 的
+  // 历史坏行按“每行独立”处理，避免被误合并。
+  const addRow = (dayKey, r) => {
     let bucket = days.get(dayKey);
     if (!bucket) {
       bucket = {
@@ -348,7 +384,26 @@ export function usageLedgerTotals(includeDay) {
       }
     }
     if (r.id) byId.add(String(r.id));
+  };
+  // 2026-12-13（L2）：winners 分支旧实现只按"胜出日"过滤，胜出日当天的重复行
+  // 仍逐条累加（同一 id 两行各 100 → 200），而普通汇总走全局 max-wins 只算 100。
+  // 统一走下面的 bestById 全局去重，只在循环里跳过非胜出日的行。
+  const bestById = new Map();
+  for (const dayKey of listUsageLedgerDays()) {
+    if (typeof includeDay === 'function' && !includeDay(dayKey)) continue;
+    const rows = readUsageLedgerDay(dayKey);
+    rows.forEach((r, idx) => {
+      if (!r || typeof r !== 'object') return;
+      const id = r.id ? String(r.id) : `__noid__${dayKey}__${idx}`;
+      if (r.id && winners?.has(String(r.id)) && winners.get(String(r.id)) !== dayKey) return;
+      const total = Number(r?.totalTokens) || 0;
+      const prev = bestById.get(id);
+      if (!prev || total > prev.total || (total === prev.total && Number(r?.endedAt) > Number(prev.r?.endedAt))) {
+        bestById.set(id, { day: dayKey, r, total });
+      }
+    });
   }
+  for (const { day: dayKey, r } of bestById.values()) addRow(dayKey, r);
   return { days, byId };
 }
 

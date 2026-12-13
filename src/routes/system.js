@@ -10,6 +10,7 @@ import { todayKey } from '../util.js';
 import { logger } from '../logger.js';
 import { buildPluginUsage } from '../plugin-usage.js';
 import { getAvatar, AVATAR_SIZES } from '../avatar-cache.js';
+import { clearImageCache, cacheStats } from '../image-cache.js';
 import { validateFetchUrl, safeFetch } from '../safe-fetch.js';
 
 /**
@@ -38,7 +39,7 @@ function withCacheBuster(raw) {
 export function systemRoutes(deps, shared) {
   const {
     store, memory, sessions, onebot, orchestrator,
-    emit, log,
+    emit,
     // app.js 内部的过程/状态
     localVersion, compareSemver, UPDATE_INFO_URL,
     sanitizeConfig, keyEndpointAllowed, sanitizeProvider,
@@ -147,7 +148,7 @@ export function systemRoutes(deps, shared) {
       handler: async ({ res, json, url }) => {
         try {
           const range = String(url.searchParams.get('range') || '7');
-          const result = buildPluginUsage({ range, context: skillRuntimeContext() });
+          const result = await buildPluginUsage({ range, context: skillRuntimeContext() });
           return json(res, 200, { ok: true, ...result });
         } catch (error) {
           return json(res, 500, { ok: false, error: String(error?.message ?? error) });
@@ -292,6 +293,12 @@ export function systemRoutes(deps, shared) {
       handler: async ({ req, res, json }) => {
         const body = await bodyOf(req);
         const level = String(body.level || 'info');
+        // 2026-12-12 修（D4A-1）：白名单校验，非法值必须显式报错 ——
+        // 只靠 logger.setLevel 静默忽略的话，这里仍回 ok:true + 兜底 'info'，
+        // 用户以为设置成功，实际级别没变。四档之外一律 400。
+        if (!['debug', 'info', 'warn', 'error'].includes(level)) {
+          return json(res, 400, { ok: false, error: 'level 必须是 debug / info / warn / error 之一' });
+        }
         logger.setLevel(level);
         return json(res, 200, { ok: true, level: logger.getLevel() });
       }
@@ -326,6 +333,20 @@ export function systemRoutes(deps, shared) {
         if (method === 'HEAD') { res.end(); return; }
         res.end(r.buffer);
         return;
+      }
+    },
+    {
+      method: 'GET', pattern: '/api/image-cache/stats',
+      handler: async ({ res, json }) => {
+        const s = cacheStats();
+        return json(res, 200, { ok: true, ...s });
+      }
+    },
+    {
+      method: 'POST', pattern: '/api/image-cache/clear',
+      handler: async ({ res, json }) => {
+        const r = clearImageCache();
+        return json(res, 200, { ok: true, ...r });
       }
     },
   ];

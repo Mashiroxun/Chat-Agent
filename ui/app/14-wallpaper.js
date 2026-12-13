@@ -25,11 +25,29 @@ const WP_STORE_KEY = 'wp-console-bg';   // localStorage：{ id,title,kind,blur,d
 let wpItems = [];
 // 上一次渲染时服务端的模块设置（用于判断页面重建时输入框里是否有未保存改动）
 let wpLastSettings = null;
+// 2026-12-06：配置读取失败时不能拿空 wpSettings 去保存（否则会清空
+// 管家白名单 / 关闭聊天壁纸控制）。页面仍可打开，但保存按钮必须禁用。
+let wpConfigLoadFailed = false;
 // 列表加载失败时把未保存的输入暂存在这里：错误页没有白名单/勾选框，等下次
 // 成功渲染再回填（否则一次刷新失败就把用户手打的内容彻底弄丢）。
 let wpPendingDraft = null;
 let wpLoadSeq = 0;
 let wpAnalyzeSeq = 0;   // 换壁纸期间旧分析结果晚到时作废
+// 动态壁纸导入轮询：{ job, timer, ticks, inFlight, cancelled }。只允许一路，
+// loadWallpaperPage 重建 / 弹窗关闭时统一 stop，避免旧按钮离场后还在打接口。
+let wpImportPoll = null;
+let wpImportEpoch = 0;   // 页面重建/关闭就 +1：作废尚未返回的导入 POST 的后续续轮询
+
+function wpStopImportPoll() {
+  // 即使当前没有定时器，也要推进代次：POST 还在途时用户刷新/关弹窗，
+  // 返回后不能再起一条页面已经不要的轮询链。
+  wpImportEpoch += 1;
+  const p = wpImportPoll;
+  if (!p) return;
+  wpImportPoll = null;
+  p.cancelled = true;
+  if (p.timer) { clearTimeout(p.timer); p.timer = null; }
+}
 
 function wpCfgLoad() {
   try { return JSON.parse(localStorage.getItem(WP_STORE_KEY) || '') || null; } catch { return null; }
@@ -347,7 +365,7 @@ html[data-text='purple'] { --fg:#c3a1ff; --fg-dim:rgba(195,161,255,.72);  --fg-m
 }
 /* 弹窗标题已经是「控制台壁纸」，页头那颗 h3 会重复一遍 */
 #wallpaper-page.wp-lib-pane .usage-head > h3 { display: none; }
-/* 也没有「← 外观与数据」这条回头路了：✕ / Esc / 点遮罩都能关，关掉就回到原处 */
+/* 也没有「← 界面与应用」这条回头路了：✕ / Esc / 点遮罩都能关，关掉就回到原处 */
 #wallpaper-page.wp-lib-pane #wp-back { display: none; }
 /* 弹窗里纵向间距收紧一档：这块内容本来就密（两行控件 + 两行卡片），
    照整页那套留白，820px 高的窗口里要滚一屏才看得完。 */
@@ -760,6 +778,7 @@ function wpCanDyn(it) {
 }
 
 function wpPageHtml(data, cfg, settings) {
+  const configLoadFailed = wpConfigLoadFailed;
   const cells = (data.items || []).map((it) => `
     <button class="wp-cell ${it.id === (cfg?.id || '') ? 'on' : ''}" data-id="${esc(it.id)}" title="${esc(it.title)}">
       <div class="wp-thumb">
@@ -793,7 +812,7 @@ function wpPageHtml(data, cfg, settings) {
   // ⚠️（2026-10-23 晚）这个按钮**不叫「关闭壁纸」了**：它只盖住壁纸，html[data-wp='on']
   //    和壁纸选择都还在，所以 #app-bg 仍是 display:none —— 设置里的本地背景图照样显示不出来。
   //    真正的"关闭壁纸"（清选择、摘 data-wp、让本地图回来）现在在
-  //    设置 → 外观与数据 → 界面背景 → 「关闭壁纸」。两个按钮同名会重演本次要修的困惑，
+  //    设置 → 界面与应用 → 界面背景 → 「关闭壁纸」。两个按钮同名会重演本次要修的困惑，
   //    所以这里保留原行为、只把文案说准。
   return `
   <div class="usage-wrap">
@@ -805,15 +824,15 @@ function wpPageHtml(data, cfg, settings) {
            ⚠️ 这一行**不放 flex:1 占位块** —— wrap 是先按自然宽度排、放不下才换行，
            占位块会把说明挤到换行；改成让 .wp-weinfo 自己 flex:1 1 0（见样式）。 -->
       <span class="wp-headbtns">
-        <button class="btn btn-small" id="wp-back" title="回到 设置 → 外观与数据 → 界面背景">← 外观与数据</button>
+        <button class="btn btn-small" id="wp-back" title="回到 设置 → 界面与应用 → 界面背景">← 界面与应用</button>
         <button class="btn btn-small" id="wp-refresh">刷新列表</button>
-        <button class="btn btn-small" id="wp-flat" title="把「底色不透明度」拉到 100，用界面底色把壁纸整个盖住。⚠️ 这只是遮住 —— 壁纸选择还在，设置里的本地背景图仍然显示不出来。要真正关掉壁纸、让本地图片回来：设置 → 外观与数据 → 界面背景 → 关闭壁纸。想恢复透明：直接点一张壁纸（会自动放回透明），或去设置把「底色不透明度」调回 0"${cfg ? '' : ' hidden'}>用底色遮住</button>
+        <button class="btn btn-small" id="wp-flat" title="把「底色不透明度」拉到 100，用界面底色把壁纸整个盖住。⚠️ 这只是遮住 —— 壁纸选择还在，设置里的本地背景图仍然显示不出来。要真正关掉壁纸、让本地图片回来：设置 → 界面与应用 → 界面背景 → 关闭壁纸。想恢复透明：直接点一张壁纸（会自动放回透明），或去设置把「底色不透明度」调回 0"${cfg ? '' : ' hidden'}>用底色遮住</button>
       </span>
     </div>
     <div class="wp-ctrl">
       <label>模糊 <input type="range" id="wp-blur-r" min="0" max="40" step="1" value="${Number(cfg?.blur ?? 18)}"> <span id="wp-blur-v">${Number(cfg?.blur ?? 18)}px</span></label>
       <label>压暗 <input type="range" id="wp-dim-r" min="0" max="70" step="5" value="${Math.round((Number(cfg?.dim ?? 0.25)) * 100)}"> <span id="wp-dim-v">${Math.round((Number(cfg?.dim ?? 0.25)) * 100)}%</span></label>
-      <label title="整界面透明度：面板/卡片/输入框/弹窗/顶栏共用这一条（与「设置 → 界面 → 面板透明度」是同一个值）">界面 <input type="range" id="wp-panel-r" min="0" max="100" step="5" value="${panelPct}"> <span id="wp-panel-v">${panelPct}%</span></label>
+      <label title="整界面透明度：面板/卡片/输入框/弹窗/顶栏共用这一条（只影响观感，不改机器人行为）">界面 <input type="range" id="wp-panel-r" min="0" max="100" step="5" value="${panelPct}"> <span id="wp-panel-v">${panelPct}%</span></label>
       <label>字体 <span class="wp-swatches">${Object.entries(WP_TEXT_PRESETS).map(([k, p]) => `
         <span class="wp-sw${(cfg?.text || 'theme') === k ? ' on' : ''}" role="button" tabindex="0" data-text-key="${k}" title="字体：${p.label}"
           style="background:${p.tx ? `rgb(${p.tx.join(',')})` : p.swatch}"></span>`).join('')}</span></label>
@@ -832,14 +851,15 @@ function wpPageHtml(data, cfg, settings) {
         <button class="btn btn-small" type="button" id="wp-wedir-browse">浏览…</button></label>
       <label title="默认关：壁纸只是控制台功能，模型看不见任何壁纸工具，零 token 成本。打开后注册 8 个工具 + 2 段提示词，模型能按群聊指令换/控壁纸，代价约 1358 tok/次 LLM 调用。改完要重启应用。">聊天里可控制壁纸 <input type="checkbox" id="wp-llm-c"${settings?.llmControl === true ? ' checked' : ''}></label>
       <label title="允许在 QQ 聊天里控制台壁纸的 QQ 号，多个用空格或逗号分隔；留空 = 谁都不能用（桌面壁纸不受此限）。仅在打开「聊天里可控制壁纸」后才有意义。">管家白名单 <input class="wp-input" type="text" id="wp-whitelist" placeholder="QQ 号，留空=上锁" style="width:140px"${settings?.llmControl === true ? '' : ' disabled'} value="${esc(settings?.whitelist || '')}"></label>
-      <button class="btn btn-small" id="wp-settings-save">保存设置</button>
-      <span class="muted" id="wp-settings-msg" style="font-size:11px"></span>
+      <button class="btn btn-small" id="wp-settings-save"${configLoadFailed ? ' disabled' : ''}>保存设置</button>
+      ${configLoadFailed ? '<button class="btn btn-small" id="wp-settings-retry" type="button">重试读取配置</button>' : ''}
+      <span class="muted" id="wp-settings-msg" style="font-size:11px">${configLoadFailed ? '配置读取失败，保存已禁用 —— 点「重试读取配置」后再保存' : ''}</span>
     </div>
     <div class="wp-grid">${cells || '<div class="wp-hintbox">壁纸库里没有可用的壁纸。</div>'}</div>
   </div>`;
 }
 
-/* 回设置：这一页现在是从「设置 → 外观与数据 → 界面背景 → 打开壁纸库…」点进来的。
+/* 回设置：这一页现在是从「设置 → 界面与应用 → 界面背景 → 打开壁纸库…」点进来的。
    ⚠️ 顶栏此刻高亮的是「设置」，左栏二级导航（#settings-sidebar）是收起的
    （syncChrome 对壁纸页走 is-none），所以页面上不给回头路 = 把人扔在这儿。
    回到 'app' 分区并滚到「界面背景」那一节，正好是进来的地方。 */
@@ -854,7 +874,7 @@ function wpBackToSettings() {
 }
 
 /* ── 壁纸库弹窗 ──────────────────────────────────────────────────────
-   入口：设置 → 外观与数据 → 界面背景 → 「🎨 打开壁纸库…」。
+   入口：设置 → 界面与应用 → 界面背景 → 「🎨 打开壁纸库…」。
    ⚠️ 为什么是弹窗、不是设置的下级整页：这里每点一张壁纸都是**即时生效**的
       （背景当场就换），选完就该原路回去。整页跳转会把"看一眼就回去"变成
       "切页 → 挑 → 再切回设置"，而且设置页的滚动位置、展开的分区全丢。
@@ -891,6 +911,8 @@ function wpOpenLibrary() {
   overlay.querySelector('.model-modal-body').appendChild(page);
   overlay.querySelector('#wp-lib-close').addEventListener('click', () => closeModelModal(overlay));
   overlay.addEventListener('qa-close', () => {
+    // 离开壁纸库 = 不再需要导入进度；后端任务自己会跑完并原子落登记/回滚。
+    wpStopImportPoll();
     // 先搬回停靠点，再让 overlay 自毁（closeModelModal 派发完 qa-close 才 remove）
     page.classList.remove('wp-lib-pane');
     page.classList.add('settings-pane');
@@ -916,7 +938,7 @@ function wpMissingHtml(msg) {
       <h3 style="margin:0">🖼️ 控制台壁纸</h3>
       <span class="muted">Wallpaper Engine 壁纸库</span>
       <span style="flex:1"></span>
-      <button class="btn btn-small" id="wp-back" title="回到 设置 → 外观与数据 → 界面背景">← 外观与数据</button>
+      <button class="btn btn-small" id="wp-back" title="回到 设置 → 界面与应用 → 界面背景">← 界面与应用</button>
     </div>
     <div class="wp-empty">
       <div class="wp-empty-ico" aria-hidden="true">${weMissing ? '🎨' : '🧩'}</div>
@@ -1019,6 +1041,11 @@ function wpBindDirPicker(input, btn, onPicked) {
 async function loadWallpaperPage() {
   const box = $('#wallpaper-page');
   if (!box) return;
+  // ⚠️ 页面重建（点刷新 / 远端换壁纸 / 弹窗重开）不能终止在途的转码轮询：
+  //    后台任务会继续跑，成功结果必须有人接（否则 kind 停在降级后的 still，
+  //    界面永远不刷新 —— 见 2026-11-20 复审）。轮询只在真正离开壁纸库时由
+  //    wpOpenLibrary 的 qa-close 调 wpStopImportPoll 清理；旧按钮离场时轮询
+  //    本身已用 btn.isConnected 避免写入离线节点。
   // 先保样式：本页所有 .wp-* 规则都在 wpGlassCss() 里，而它以前只在
   // 「已经选了壁纸」时被注入 —— 否则这个页面是裸 HTML（见 wpEnsurePageCss 注释）。
   wpEnsurePageCss();
@@ -1071,13 +1098,24 @@ async function loadWallpaperPage() {
   // 模块设置（小红车目录 / 管家白名单）：内置模块不出现在插件/技能列表里，
   // 它的设置就放本页。优先用已加载的 state.config，没有再拉一次（与 05 段同款）。
   let wpSettings = {};
+  let cfgFailed = false;
   try {
-    const all = (typeof state !== 'undefined' && state.config) || await api('/api/config');
-    wpSettings = all?.skills?.wallpaper || {};
-  } catch { /* 读不到就留空：输入框空着，保存时照常可写 */ }
+    // state.config 可能是尚未加载的空对象；缺 skills 时视为无效，必须现拉一次。
+    let all = (typeof state !== 'undefined' && state.config) || null;
+    if (!all || !all.skills || typeof all.skills !== 'object') all = await api('/api/config');
+    if (!all || typeof all !== 'object' || !all.skills || typeof all.skills !== 'object') throw new Error('配置响应不完整');
+    wpSettings = all.skills.wallpaper || {};
+    if (!wpSettings || typeof wpSettings !== 'object' || Array.isArray(wpSettings)) wpSettings = {};
+  } catch {
+    // 读不到就显示上一次成功读取的值（如果有），并且禁用保存。绝不能把
+    // 空对象当成"用户清空了白名单/关闭了聊天控制"提交回后端。
+    cfgFailed = true;
+    wpSettings = wpLastSettings || {};
+  }
   // 上面又 await 了一次（/api/config）。期间用户可能点了「刷新」/返回设置页，
   // 代次已前进 —— 此时再写 box 会把旧页面画到新页面上。
   if (seq !== wpLoadSeq) return;
+  wpConfigLoadFailed = cfgFailed;
   // kind 自愈：本地因某次瞬态错误被降级成 still（视频加载失败会持久降级），
   // 但列表最新认定它是可播视频（原生视频或已导入的动态循环）时，自动升回
   // video 并重铺背景 —— 不用用户手点一遍才恢复。
@@ -1090,7 +1128,7 @@ async function loadWallpaperPage() {
     }
   }
   box.innerHTML = wpPageHtml(data, cfg, wpSettings);
-  wpLastSettings = wpSettings;
+  if (!wpConfigLoadFailed) wpLastSettings = wpSettings;
   // 回填未保存的输入（只回填"确实和上次服务端值不同"的那些，避免覆盖远端新值）
   if (dirtyDir) { const el = $('#wp-wedir'); if (el) el.value = keepUi.dir; }
   if (dirtyWh) { const el = $('#wp-whitelist'); if (el) el.value = keepUi.wh; }
@@ -1120,10 +1158,16 @@ async function loadWallpaperPage() {
     const w = $('#wp-whitelist');
     if (w) w.disabled = !e.target.checked;
   });
+  // 配置读取失败时的重试入口；不重画整页以外的东西，避免覆盖用户刚看的列表。
+  $('#wp-settings-retry')?.addEventListener('click', () => loadWallpaperPage());
   // 模块设置保存：只上报这两个键（后端 updateConfig 是 deepMerge，不会碰别的字段）。
   $('#wp-settings-save')?.addEventListener('click', async () => {
     const btn = $('#wp-settings-save');
     const msg = $('#wp-settings-msg');
+    if (wpConfigLoadFailed) {
+      if (msg) msg.textContent = '配置读取失败，不能保存。请先点「重试读取配置」。';
+      return;
+    }
     const nextLlm = !!$('#wp-llm-c')?.checked;
     // 本次加载时的值（保存后不能用它比"有没有变"——那会永远显示"没变"）
     const wasLlm = wpSettings?.llmControl === true;
@@ -1290,10 +1334,17 @@ async function loadWallpaperPage() {
 
   // ⚡ 转动态 / ↻ 重新录制：提交导入任务 + 轮询进度（共用 runner）。
   // span 嵌在 <button> 里，点它不能触发选壁纸（stopPropagation）。
-  // redo：先清服务端缓存再导 —— 录坏成品的重录入口（否则内容哈希命中
-  // 缓存，永远拿回同一条坏循环，表现为"只能转一次"）。
+  // redo：先把服务端旧缓存移入回滚备份再导 —— 录坏成品的重录入口（否则内容
+  // 哈希命中缓存，永远拿回同一条坏循环，表现为"只能转一次"）。
   const runImport = async (btn, id, redo) => {
     if (btn.getAttribute('aria-disabled') === 'true') return;
+    // 后端 sceneimport 是全局单任务；同一时间只让一路 UI 轮询，避免用户
+    // 换一张卡再点时旧任务还在跑、两个轮询同时打状态接口。
+    if (wpImportPoll) {
+      try { qaAlert('已有一个动态壁纸任务在跑，等它完成后再操作。'); } catch { /* 提示失败不拦操作 */ }
+      return;
+    }
+    const importEpoch = wpImportEpoch;
     btn.setAttribute('aria-disabled', 'true');
     btn.textContent = redo ? '清缓存中…' : '提交中…';
     // 2026-11-20 修（P1）：重新录制要先把正在播的视频降级成静态图释放文件句柄，
@@ -1310,8 +1361,8 @@ async function loadWallpaperPage() {
       wpRenderBackground();
     };
     if (redo) {
-      // 正在当视频播的壁纸，文件句柄被 <video> 占着删不掉（Windows）：
-      // 先切回静态图释放句柄再让后端删缓存。
+      // 正在当视频播的壁纸，文件句柄被 <video> 占着改不了名（Windows）：
+      // 先切回静态图释放句柄再让后端把旧缓存移入回滚备份。
       const c = wpCfgLoad();
       if (c && c.id === id && c.kind === 'video') {
         c.kind = 'still';
@@ -1333,44 +1384,60 @@ async function loadWallpaperPage() {
     };
     let r;
     try {
-      r = await api('/api/wallpaper/import', { method: 'POST', body: JSON.stringify({ id, redo: !!redo }) });
+      r = await api('/api/wallpaper/import', { method: 'POST', body: JSON.stringify({ id, redo: !!redo }), timeoutMs: 60000 });
     } catch (e) {
+      if (importEpoch !== wpImportEpoch) return;   // 页面已重建/关闭，别再往旧按钮写
       wpImportFail(btn, '提交失败', e?.message || e);
       restorePrevKind();
       btn.removeAttribute('aria-disabled');
       return;
     }
+    if (importEpoch !== wpImportEpoch) return;
     if (!r?.ok) {
       wpImportFail(btn, '启动失败', r?.error || '未知错误');
       restorePrevKind();
       btn.removeAttribute('aria-disabled');
       return;
     }
-    // 轮询兜底：后端 job 若永不 done（转码进程崩了 / 任务记录丢失），不能无限轮询
-    // —— 那样按钮会永远停在「⏳ …」且 aria-disabled 挂着，本次会话再也点不动。
-    // 1000ms × 300 = 5 分钟，超时走同一条失败分支（清 interval + 解禁 + 可重试）。
+    // 轮询兜底：后端 job 若永不 done（转码进程崩了 / 任务记录丢失），不能无限轮询。
+    // 用递归 setTimeout 而不是 setInterval：每次请求结束才排下一次，再加 inFlight
+    // 双保险；状态请求有超时，页面重建/关闭时由 wpStopImportPoll 清掉。
     const MAX_POLL_TICKS = 300;
-    let pollTicks = 0;
-    const timer = setInterval(async () => {
+    const poll = { job: r.job, timer: null, ticks: 0, inFlight: false, cancelled: false };
+    wpImportPoll = poll;
+    const finishPoll = () => {
+      if (poll.timer) { clearTimeout(poll.timer); poll.timer = null; }
+      poll.cancelled = true;
+      if (wpImportPoll === poll) wpImportPoll = null;
+    };
+    const schedulePoll = () => {
+      if (poll.cancelled || wpImportPoll !== poll) return;
+      poll.timer = setTimeout(tickPoll, 1000);
+    };
+    const tickPoll = async () => {
+      if (poll.cancelled || wpImportPoll !== poll) return;
+      poll.timer = null;
+      if (poll.inFlight) { schedulePoll(); return; }
+      poll.inFlight = true;
       let s;
-      try { s = await api(`/api/wallpaper/import?job=${encodeURIComponent(r.job)}`); }
-      catch (e) {
-        // 网络抖动也要解禁：1183 行正是用 aria-disabled 做点击守卫，
-        // 漏掉这一句会让按钮本次会话永久锁死（其他三条失败分支都有解禁）。
-        clearInterval(timer);
+      try {
+        s = await api(`/api/wallpaper/import?job=${encodeURIComponent(r.job)}`, { timeoutMs: 15000 });
+      } catch (e) {
+        poll.inFlight = false;
+        if (poll.cancelled || wpImportPoll !== poll) return;
+        // 网络抖动/超时也要解禁：按钮若还在，本次会话不能永久锁死。
+        finishPoll();
         wpImportFail(btn, '查询失败', e?.message || e);
         restorePrevKind();
         btn.removeAttribute('aria-disabled');
         return;
       }
-      // ⚠️ 2026-11-20 复审（P1）：不要再用"页面代次"终止轮询。转码期间用户点一次
-      //    「刷新列表」或机器人在别处换了壁纸，都会让 wpLoadSeq 前进；旧实现直接
-      //    clearInterval 走人 —— 后台任务其实跑完了，但成功结果没人接：kind 停在
-      //    降级后的 still，界面也永远不刷新。轮询继续跑，只是旧按钮离线时不再写它。
+      poll.inFlight = false;
+      if (poll.cancelled || wpImportPoll !== poll) return;
       const btnAlive = btn.isConnected;
-      pollTicks += 1;
-      if (pollTicks > MAX_POLL_TICKS) {
-        clearInterval(timer);
+      poll.ticks += 1;
+      if (poll.ticks > MAX_POLL_TICKS) {
+        finishPoll();
         wpImportFail(btn, '查询超时', '转动态任务长时间未完成，请点按钮重试');
         restorePrevKind();
         if (btnAlive) btn.removeAttribute('aria-disabled');
@@ -1378,20 +1445,22 @@ async function loadWallpaperPage() {
       }
       if (s?.ok && !s.done) {
         if (btnAlive) btn.textContent = `⏳ ${s.stage}${s.detail ? `·${s.detail}` : ''}`.slice(0, 60);
+        schedulePoll();
         return;
       }
-      clearInterval(timer);
+      finishPoll();
       if (s?.ok && s.done && !s.error) {
         if (btnAlive) btn.textContent = redo ? '✓ 已重录' : '✓ 已动态';
         // 页面即使已经切走也要刷新一次：这次刷新负责把 kind 从 still 自愈回
         // video、并更新列表；写的是隐藏容器，不会干扰当前页面。
         setTimeout(() => loadWallpaperPage(), 600);
       } else {
-        wpImportFail(btn, s?.error ? '导入失败' : '导入失败', s?.error || '未知错误');
+        wpImportFail(btn, '导入失败', s?.error || '未知错误');
         restorePrevKind();
         if (btnAlive) btn.removeAttribute('aria-disabled');
       }
-    }, 1000);
+    };
+    schedulePoll();
   };
   const wireImportBtn = (sel, redo) => $$(sel, box).forEach((btn) => {
     const fire = (e) => { e.stopPropagation(); e.preventDefault(); runImport(btn, btn.dataset.id, redo); };

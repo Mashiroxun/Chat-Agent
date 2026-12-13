@@ -135,6 +135,12 @@ export async function findFfmpeg(customPath) {
 
 // ── BV 号解析 ──────────────────────────────────────────────────────────
 
+/** BV 号的完整合法形态（downloadAndSend 的路径拼接也会用到）。 */
+export const BV_RE = /^BV[0-9A-Za-z]{10}$/;
+export function isValidBvid(value) {
+  return BV_RE.test(String(value ?? '').trim());
+}
+
 /** 从字符串里提取 BV 号 */
 export function extractBvid(str) {
   const m = String(str).match(/BV[0-9A-Za-z]{10}/);
@@ -578,6 +584,11 @@ export const notifyFailure = createFailureNotifier(briefFailure);
  * @returns {Promise<{title,dur,filePath}>}
  */
 export async function downloadAndSend(bvid, { onebot, kind, chatId, params = {}, sender = null }) {
+  // 2026-12-06（P2）：bvid 会拼进 CACHE_DIR 的文件名，必须先卡完整 BV 形态，
+  // 否则 `..\\..\\evil` 这类调用方输入可让 path.join 逃出媒体缓存目录。
+  const id = String(bvid ?? '').trim();
+  if (!BV_RE.test(id)) throw new Error(`无效的 BV 号：${id.slice(0, 40) || '(空)'}`);
+  bvid = id;
   if (inFlight.has(bvid)) throw new Error(`视频 ${bvid} 正在下载中，请勿重复操作`);
   inFlight.add(bvid);
   try {

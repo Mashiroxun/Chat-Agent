@@ -29,7 +29,9 @@ const crashDirs = (root) => fs.readdirSync(root).filter((n) => n.startsWith('.up
 
 test('LIFE-1：full 替换前归档残留 .update-old，唯一 v1 旧版本副本不丢', (t) => {
   const root = withTmp(t);
-  const staging = path.join(root, '..', path.basename(root) + '-stage');
+  // 2026-12-06：applyFullFromStaging 现在只接受安装根内的 .update-staging
+  //（防 staging=root 先删 data/plugin-data）；测试也按真实布局放。
+  const staging = path.join(root, '.update-staging');
   // 安装根：v1 已半新半旧（exe 是 v2），但 .update-old 里留着唯一的 v1 副本
   write(path.join(root, 'QQ Agent.exe'), 'v2-exe');
   write(path.join(root, 'resources/app/package.json'), JSON.stringify({ main: 'electron/main.js' }));
@@ -58,7 +60,7 @@ test('LIFE-1：full 替换前归档残留 .update-old，唯一 v1 旧版本副�
 
 test('LIFE-2：多次崩溃残留归档到不同目录（时间戳冲突时加序号），不互相覆盖', (t) => {
   const root = withTmp(t);
-  const staging = path.join(root, '..', path.basename(root) + '-stage2');
+  const staging = path.join(root, '.update-staging');
   write(path.join(root, 'QQ Agent.exe'), 'v2-exe');
   write(path.join(root, 'resources/app/package.json'), JSON.stringify({ main: 'electron/main.js' }));
   write(path.join(root, 'resources/app/electron/main.js'), '// v2 main');
@@ -75,7 +77,7 @@ test('LIFE-2：多次崩溃残留归档到不同目录（时间戳冲突时加�
 
 test('LIFE-3：无残留备份时不产生归档（正常更新不误伤）', (t) => {
   const root = withTmp(t);
-  const staging = path.join(root, '..', path.basename(root) + '-stage3');
+  const staging = path.join(root, '.update-staging');
   write(path.join(root, 'QQ Agent.exe'), 'v2-exe');
   write(path.join(root, 'resources/app/package.json'), JSON.stringify({ main: 'electron/main.js' }));
   write(path.join(root, 'resources/app/electron/main.js'), '// v2 main');

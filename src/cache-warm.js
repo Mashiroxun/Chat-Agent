@@ -337,7 +337,9 @@ function scheduleEarlyWarm() {
     const forPrompt = lastRealSystemPrompt;
     Promise.resolve(cycleTick())
       .then((r) => {
-        if (r?.ok !== false) {
+        // 只有 tick 真正执行并返回 ok:true 才置位；busy/disabled 的 skipped
+        // 结果必须允许下次前缀事件重试。
+        if (r?.ok === true) {
           earlyWarmDone.add(forPrompt);
           if (earlyWarmDone.size > 64) earlyWarmDone.delete(earlyWarmDone.values().next().value);
         }
@@ -807,6 +809,9 @@ export async function warmBeforeRealCall({ log = () => {}, label = '', sample = 
           sameBody: warmBody,
           tag: `warm${label ? ':' + label : ''}`,
           timeoutMs: WARM_TIMEOUT_MS,
+          // 2026-12-08：同一会话必须共用同一个 x-opencode-session，否则预热
+          // 和真实调用会落到不同缓存分片（OpenCode Go 按会话粘分片）。
+          skillContext: { chatKey },
           // 用真实调用用的那个端点（含账号池的决定），否则缓存键不同 —— 白写
           overrides: sampleApi
         });
@@ -828,7 +833,9 @@ export async function warmBeforeRealCall({ log = () => {}, label = '', sample = 
         ],
         tools,
         maxTokens: 1,
-        temperature: 0
+        temperature: 0,
+        // 自建前缀也要落在真实会话的分片里，否则真实调用读不到
+        skillContext: { chatKey }
       });
       const acc = addUsage(emptyUsage(), res?.usage);
       // ⚠️ 走 logger 而不是调用方传进来的 log：orchestrator 传的是
@@ -981,9 +988,28 @@ export async function warmOnce({ log = () => {}, systemPrompt = '', tools = null
     //    其余原样复用 —— 与 warmBeforeRealCall 的做法一致。
     const body = lastRealBody;
     const api = lastRealBodyApi;
+    // 2026-12-10（B-02）：用户在设置里切了模型/端点后，lastRealBody 仍是旧模型的。
+    // 直接拿它预热会把缓存写进旧模型的桶，随后真实调用仍然全价（日志里
+    // body-lcp 会在 `{"model":"` 后立刻断掉）。这里先核对模型/端点，不一致就
+    // 丢弃旧 body，走下面的 system+tools 回退，用**当前配置**重新暖。
+    // OpenCode Go 的 Claude 真实调用会把 api.baseUrl 改写成 /anthropic/v1；
+    // 配置里仍是 /openai/v1。两者是同一个端点族，不能因为协议改写就误判“切了端点”
+    // 而丢掉真实 body 预热。只归一化这两条路径，其它差异仍按切换处理。
+    const warmBase = (u) => String(u || '').trim().replace(/\/+$/, '')
+      .replace(/\/anthropic\/v1$/i, '/openai/v1');
+    const sameWarmTarget = !api
+      || ((!api.model || !apiNow.model || String(api.model) === String(apiNow.model))
+        && (!api.baseUrl || !apiNow.baseUrl || warmBase(api.baseUrl) === warmBase(apiNow.baseUrl)));
+    if (!targeted && body && api && !sameWarmTarget) {
+      logger.info('cache-warm', `模型/端点已切换（旧 ${api.model || '?'} → 新 ${apiNow.model || '?'}），跳过旧 body 预热，改用当前配置的 system+tools`);
+      // 旧 body 对当前模型/端点已经无效；清掉，避免每个保活 tick 都重复走“跳过”分支。
+      // 下一次真实调用会重新 captureRealBody，恢复形状预热。
+      lastRealBody = null;
+      lastRealBodyApi = null;
+    }
     // targeted 时 lastRealBody 是**别的形状**的（多群交替调用），绝不能拿来暖
     // 本形状 —— 写进去的是别人的缓存档，白暖。定向预热只走 system+tools。
-    if (!targeted && body && Array.isArray(body.messages) && body.messages.length && api?.baseUrl) {
+    if (!targeted && sameWarmTarget && body && Array.isArray(body.messages) && body.messages.length && api?.baseUrl) {
       const warmBody = JSON.parse(JSON.stringify(body));
       const res = await chatCompletion({
         messages: warmBody.messages,
@@ -993,6 +1019,9 @@ export async function warmOnce({ log = () => {}, systemPrompt = '', tools = null
         sameBody: warmBody,
         tag: 'warm:shape',
         timeoutMs: WARM_TIMEOUT_MS,
+        // 形状预热用的是 lastRealBody，必须带上它所属的 chatKey，
+        // 才能和该会话的真实调用落在同一个 OpenCode Go 缓存分片。
+        skillContext: { chatKey: lastRealChatKey },
         overrides: api
       });
       const acc = addUsage(emptyUsage(), res?.usage);
@@ -1016,7 +1045,9 @@ export async function warmOnce({ log = () => {}, systemPrompt = '', tools = null
       // 不让它思考、不要它输出：这只是"写缓存"的动作
       maxTokens: 1,
       temperature: 0,
-      timeoutMs: WARM_TIMEOUT_MS
+      timeoutMs: WARM_TIMEOUT_MS,
+      // 有明确会话时落到该会话分片；启动初期没有会话则用进程级兜底 ID
+      skillContext: { chatKey: lastRealChatKey }
     });
     // ⚠️ chatCompletion 返回的 usage 是**服务端原始字段**（snake_case），
     //    不是项目内部的驼峰结构。必须走 addUsage 归一化 —— 直接读
@@ -1054,12 +1085,14 @@ export function startCacheWarm(log = console.log) {
   let running = false;
 
   const tick = async () => {
-    if (stopped || running) return;      // 防重入：一次保活没跑完就别再发
+    // 防重入 / 未启用时返回显式结果：early-warm 的调用方以前把 undefined
+    // 当成成功（`r?.ok !== false`），会把根本没跑的预热标记为已完成。
+    if (stopped || running) return { ok: false, skipped: true, reason: 'busy' };
     // 热读开关：关掉后不再发请求（但保留定时器，以便再次打开时立即生效）
-    if (getConfig().cacheWarm?.enabled !== true) return;
+    if (getConfig().cacheWarm?.enabled !== true) return { ok: false, skipped: true, reason: 'disabled' };
     running = true;
     try {
-      await warmOnce({ log });
+      const primary = await warmOnce({ log });
       // 2026-11-19：多形状补暖。默认所有人设共用一份 system prompt，这里没有
       // 额外请求；只有某个群用了 systemPromptOverride 时才会出现第 2 个形状。
       // 单槽保活只会暖最近说话的那个群，另一个群空闲后首调会掉 10k 前缀。
@@ -1077,6 +1110,7 @@ export function startCacheWarm(log = console.log) {
           } catch { /* 单个形状失败不影响其它形状 */ }
         }
       }
+      return primary;
     }
     finally { running = false; }
   };

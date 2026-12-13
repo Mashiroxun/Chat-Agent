@@ -180,7 +180,9 @@ function qaSelect({ title = '请选择', message = '', options = [], cancelText 
 // 与 qaAlert 的分工：需要用户确认或必须停下来看的错误 → qaAlert/qaConfirm；
 // “已复制 / 已删除 / 已刷新 / 已保存”这类 → qaToast，2~3 秒自动消失。
 function qaToast(message, opts = {}) {
-  const tone = ['ok', 'err', 'info'].includes(opts.tone) ? opts.tone : 'info';
+  // 2026-12-11（B-1）：'warn' 之前不在白名单里，账号/连接类失败提示被静默
+  // 降级成 info，和"已保存"同色同权重；纳入白名单并用暖黄 CSS 与 err 红区分。
+  const tone = ['ok', 'err', 'warn', 'info'].includes(opts.tone) ? opts.tone : 'info';
   const timeout = Math.max(800, Number(opts.timeout) || 2600);
   let box = document.getElementById('qa-toasts');
   if (!box) {
@@ -194,13 +196,51 @@ function qaToast(message, opts = {}) {
   el.className = `qa-toast qa-toast--${tone}`;
   el.textContent = String(message == null ? '' : message);
   box.appendChild(el);
-  while (box.children.length > 3) box.firstElementChild.remove();
+  // 一条 toast 消失后，剩下的会整体向上补位。这里用 FLIP（先记位置、移除后
+  // 按差值反向位移再归零）把这次补位做成 180ms 的滑动，避免"上面那条一没、
+  // 下面几条啪地跳一格"。只动小方块，软件渲染也没有压力。
+  // 2026-12-09 动画审查（第二轮 N3 + N4）两处修复：
+  //   N3 · **溢出路径原先漏了 FLIP**：下面那句 `while (box.children.length > 3)
+  //        box.firstElementChild.remove()` 是硬 remove，被挤掉的那条消失时下面几条
+  //        直接跳一格 —— 正是本段注释说要避免的效果。只有定时器 / 点击的 kill()
+  //        路径走了 FLIP。现在两条路径统一走 flipStack。
+  //   N4 · 旧实现在循环里「读 getBoundingClientRect → 写 animate」交替，读后必写、
+  //        写后必读，属于 layout thrashing。现在拆成三段：批量读旧位置 → 批量移除 →
+  //        批量读新位置 → 批量播。
+  const flipStack = (doomed) => {
+    if (!doomed || !doomed.length) return;
+    const rest = Array.prototype.slice.call(box.children).filter((x) => doomed.indexOf(x) < 0);
+    const before = new Map(rest.map((x) => [x, x.getBoundingClientRect().top]));
+    doomed.forEach((n) => n.remove());
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true) return;
+    const moves = [];
+    for (const sib of rest) {
+      if (!sib.isConnected) continue;
+      const dy = before.get(sib) - sib.getBoundingClientRect().top;
+      if (dy) moves.push({ el: sib, dy });
+    }
+    for (let i = 0; i < moves.length; i++) {
+      try {
+        qaAnimateOnce(
+          moves[i].el,
+          [{ transform: `translateY(${moves[i].dy}px)` }, { transform: 'none' }],
+          { duration: 180, easing: 'cubic-bezier(.22, 1, .36, 1)' }
+        );
+      } catch { /* WAAPI 不可用时直接落位 */ }
+    }
+  };
+  // 溢出：超出 3 条时把最早的挤掉（走同一套 FLIP，不再硬跳）。
+  // doomed 收集的是"即将被移除的节点"，循环里只读不删，索引稳定。
+  const doomed = [];
+  while (box.children.length - doomed.length > 3) doomed.push(box.children[doomed.length]);
+  flipStack(doomed);
+  const dropToast = (node) => { if (node && node.isConnected) flipStack([node]); };
   let timer = 0;
   const kill = () => {
     if (!el.isConnected) return;
     if (timer) clearTimeout(timer);
     el.classList.add('out');
-    setTimeout(() => el.remove(), 180);
+    setTimeout(() => dropToast(el), 180);
   };
   timer = setTimeout(kill, timeout);
   el.addEventListener('click', kill);

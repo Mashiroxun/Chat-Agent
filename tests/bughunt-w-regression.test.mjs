@@ -59,8 +59,8 @@ test('W2-3：console token 豁免按层级而非拼接字符串', () => {
 // ── W3 进程管理 ────────────────────────────────────────────────────────
 test('W3-1：waitForPidExit 不把 EPERM 当已退出', () => {
   const s = read('electron/self-update-apply.js');
-  const seg = s.slice(s.indexOf('export async function waitForPidExit'), s.indexOf('export async function waitForPidExit') + 500);
-  assert.ok(seg.includes("error?.code === 'EPERM'"), 'EPERM 须继续等待');
+  const seg = s.slice(s.indexOf('export async function waitForPidExit'), s.indexOf('export async function waitForPidExit') + 900);
+  assert.ok(seg.includes("error?.code !== 'EPERM'"), 'EPERM 须继续等待');
   assert.ok(!seg.includes('catch { return true; }'), '不得 catch-all 当作退出');
 });
 

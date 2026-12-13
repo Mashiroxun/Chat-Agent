@@ -6,6 +6,7 @@
 // 旧版单文件 data/memory/group_<群号>.json 会在首次访问时自动迁移。
 import fs from 'node:fs';
 import path from 'node:path';
+import { memberFileName, legacyMemberFileName, hashedMemberFileName } from './member-filename.js';
 import { DATA_DIR, getConfig, updateConfig, getLastConfigPersist } from './config.js';
 import { logger } from './logger.js';
 import { atomicWriteJson } from './atomic-write.js';
@@ -31,17 +32,46 @@ function metaFile(chatKey) {
   return path.join(chatDir(chatKey), '_meta.json');
 }
 
-function memberFileName(userId, name = '') {
-  if (String(userId ?? '').trim()) {
-    const id = String(userId).trim();
-    return /^\d+$/.test(id) ? `${id}.json` : `u_${id.replace(/[^a-z0-9_]/gi, '_')}.json`;
-  }
-  const safe = String(name || 'unknown').trim().replace(/[^a-z0-9_\u4e00-\u9fa5]/gi, '_').slice(0, 40);
-  return `_n_${safe || 'unknown'}.json`;
+/** 文件里记录的身份是否就是这次要写的人（用于判断旧文件能否继续复用）。 */
+function ownsMemberFile(raw, userId, name = '') {
+  if (!raw || typeof raw !== 'object') return false;
+  const id = String(userId ?? '').trim();
+  if (id) return String(raw.userId ?? '') === id;
+  const stored = String(raw.name ?? '').trim();
+  // 老文件可能没写 name：没有证据时按"可能是它"处理，避免升级后整份记忆消失。
+  return !stored || stored === String(name ?? '').trim();
 }
 
+/**
+ * 解析成员文件路径：优先新文件名；旧文件存在且身份匹配时继续用旧文件（不迁移、
+ * 不丢历史）；新文件名已被别人占用时退回带哈希的备用名。
+ */
 function memberFile(chatKey, userId, name = '') {
-  return path.join(chatDir(chatKey), memberFileName(userId, name));
+  const dir = chatDir(chatKey);
+  const id = String(userId ?? '').trim();
+  // 数字 QQ 号本身唯一，文件名就是 `<QQ>.json`，不存在碰撞 —— 直接返回，
+  // 不额外读文件（读失败守卫/测试的读次数都依赖这一点）。
+  if (/^\d+$/.test(id)) return path.join(dir, `${id}.json`);
+  const primary = path.join(dir, memberFileName(userId, name));
+  const legacy = path.join(dir, legacyMemberFileName(userId, name));
+  const hashed = path.join(dir, hashedMemberFileName(userId, name));
+  // 'yes' 属于本人 / 'no' 属于别人（碰撞）/ 'unknown' 读取失败 / 'missing' 不存在。
+  // 读取失败按"可能是本人"处理：宁可继续用旧文件，也不要因为一次 EBUSY 把同一个
+  // 人拆成两份记忆。
+  const ownership = (file) => {
+    const r = readJsonStrict(file);
+    if (r.missing) return 'missing';
+    if (!r.ok) return 'unknown';
+    return ownsMemberFile(r.value, userId, name) ? 'yes' : 'no';
+  };
+  const primaryState = ownership(primary);
+  if (primaryState === 'yes' || primaryState === 'unknown') return primary;
+  const legacyState = legacy === primary ? primaryState : ownership(legacy);
+  if (primaryState === 'missing' && (legacyState === 'yes' || legacyState === 'unknown')) return legacy;
+  const hashedState = (hashed === primary || hashed === legacy) ? primaryState : ownership(hashed);
+  if (hashedState === 'yes' || hashedState === 'unknown') return hashed;
+  if (primaryState === 'missing' && legacyState === 'missing' && hashedState === 'missing') return primary;
+  return hashed;
 }
 
 function readJson(file, fallback) {
@@ -131,17 +161,143 @@ function writeJsonWarn(file, value, what = '记忆') {
   return true;
 }
 
+/**
+ * 由「已读出的成员文件内容」构造内存成员对象。
+ *
+ * 2026-12-05（NEW-P2-001）：扫描循环原先用 loadMember() 二次解析路径取值，
+ *   会把旧名文件的内容替换成 primary 的内容。这里直接用扫到的那份内容，
+ *   保证"看到的就是这个文件的字节"。
+ */
+/**
+ * 2026-12-05（NEW-P2-001 收尾）：canonical 写成功后，删掉同身份的旧名副本。
+ *
+ * 为什么必须做：扫描会把旧名文件的内容并进 canonical 成员（视图正确），但删除/整理
+ *   只写回 canonical —— 旧名文件还留着那些印象，下次扫描又被并回来，表现为
+ *   "删掉的印象重启后又出现"。
+ *
+ * 安全边界（宁可不删，也不能误删别人的文件）：只删**身份可确认**的副本 ——
+ *   文件里没有 QQ 号、且 name 与本次名字逐字相同。
+ *   `a b` 与 `a_b` 这类"清洗后同名"的不同人，旧名路径可能恰好相同，必须靠这条挡住。
+ */
+function dropLegacyCopy(chatKey, name, canonicalFile, { requireSupersetOf = null } = {}) {
+  const nm = String(name || '').trim();
+  if (!nm) return false;
+  let legacy;
+  try { legacy = path.join(chatDir(chatKey), legacyMemberFileName('', nm)); } catch { return false; }
+  try {
+    if (path.resolve(legacy) === path.resolve(canonicalFile)) return false;
+    const raw = JSON.parse(fs.readFileSync(legacy, 'utf8').replace(/^\uFEFF/, ''));
+    if (String(raw?.userId ?? '').trim()) return false;          // 有 QQ 号：不是这个人的无号副本
+    if (String(raw?.name ?? '').trim() !== nm) return false;     // 同名不同人：绝不删
+    // 追加路径额外要求"刚写的内容是旧名文件的超集"：若缓存是在旧名文件出现之前建立的
+    // （外部写入且没走 invalidate），旧名里可能有本次没合并进来的印象 —— 那时删它等于丢数据。
+    // 删除/整理路径不要求超集，因为"丢掉那些印象"本来就是本次的意图。
+    if (requireSupersetOf) {
+      const have = new Set((requireSupersetOf.impressions || []).map((e) => String(e?.content ?? '')));
+      const missing = (Array.isArray(raw?.impressions) ? raw.impressions : [])
+        .map((e) => String(e?.content ?? '')).filter((c) => c && !have.has(c));
+      if (missing.length) {
+        logger.warn('memory', `旧名文件里有 ${missing.length} 条本次未合并的印象，暂不删除：${path.basename(legacy)}`);
+        return false;
+      }
+    }
+    fs.rmSync(legacy, { force: true });
+    logger.info('memory', `已清理旧名成员文件：${path.basename(legacy)}（内容已写入 ${path.basename(canonicalFile)}）`);
+    return true;
+  } catch { return false; }   // 不存在 / 读不出 / 删不掉：保持原样，下次再试
+}
+
+/**
+ * 2026-12-05 修（第十三轮 D-2，P2）：删掉某个"无 QQ 号身份"（按名字）的**全部候选文件名**。
+ *
+ * 为什么需要它：内容合并进 canonical 之后，只删 `memberFile(chatKey,'',nm)` 是不够的 ——
+ *   那个函数按"哪个文件存在"解析：旧名文件 `_n_xxx.json` 与哈希名
+ *   `_n_xxx_<hash>.json` 并存时它返回哈希名，于是旧名文件留守，每次启动又被并回来
+ *   （表现为"删掉的印象重启后复活"）。这里把三种候选名（legacy / 新版 / 哈希）逐个
+ *   去重后都处理掉。
+ *
+ * 安全边界（宁可不删，也不能误删别人的文件）：
+ *   · 解析后路径等于 keepFile（目标 canonical）的跳过；
+ *   · 只删文件里**没有 QQ 号**、且 name 为空或与本次名字逐字相同的；
+ *   · 给了 subsetOf 时还要求"这份文件里的印象都已存在于目标成员"（与 dropLegacyCopy
+ *     的超集检查同口径）—— 否则说明有本次没合进来的内容，删了就是丢数据。
+ *
+ * @returns {number} 实际删掉的文件数
+ */
+function removeNameIdentityFiles(chatKey, name, { keepFile = null, subsetOf = null, note = '' } = {}) {
+  const nm = String(name || '').trim();
+  if (!nm) return 0;
+  let dir;
+  try { dir = chatDir(chatKey); } catch { return 0; }
+  const candidates = [];
+  for (const nameFn of [legacyMemberFileName, memberFileName, hashedMemberFileName]) {
+    try { candidates.push(path.join(dir, nameFn('', nm))); } catch { /* 名字异常：跳过这一种 */ }
+  }
+  const keep = keepFile ? path.resolve(keepFile) : '';
+  const seen = new Set();
+  let deleted = 0;
+  for (const file of candidates) {
+    const resolved = path.resolve(file);
+    if (seen.has(resolved)) continue;          // 安全名时三种候选完全同名 → 只处理一次
+    seen.add(resolved);
+    if (keep && resolved === keep) continue;   // 绝不误删目标 canonical
+    const r = readJsonStrict(file);
+    if (r.missing) continue;                   // 本来就没有这份副本
+    const raw = r.ok ? r.value : null;
+    if (!raw || typeof raw !== 'object') {
+      logger.warn('memory', `旧名成员文件 ${path.basename(file)} 读不出来（${r.error || '内容为空'}），本次不删（无法确认身份）`);
+      continue;
+    }
+    if (String(raw.userId ?? '').trim()) continue;   // 有 QQ 号：不是这个人的"无号副本"
+    const stored = String(raw.name ?? '').trim();
+    if (stored && stored !== nm) continue;           // `a b` 与 `a_b` 清洗后同路径但不是同一人 → 绝不删
+    if (subsetOf) {
+      const have = new Set((subsetOf.impressions || []).map((e) => String(e?.content ?? '')));
+      const missing = (Array.isArray(raw.impressions) ? raw.impressions : [])
+        .map((e) => String(e?.content ?? '')).filter((c) => c && !have.has(c));
+      if (missing.length) {
+        logger.warn('memory', `旧名成员文件 ${path.basename(file)} 里有 ${missing.length} 条未合入目标的印象，本次不删`);
+        continue;
+      }
+    }
+    try {
+      fs.rmSync(file, { force: true });
+      deleted += 1;
+      logger.info('memory', `已清理旧名成员文件：${path.basename(file)}${note ? `（${note}）` : ''}`);
+    } catch (error) {
+      logger.warn('memory', `旧名成员文件 ${path.basename(file)} 删除失败，保留待下次：${error?.code || (error?.message ?? error)}`);
+    }
+  }
+  return deleted;
+}
+
+function memberFromRaw(raw, userId = '', name = '') {
+  // impressions 是外部可改的 JSON；null/字符串条目会让
+  // `target.impressions.map(e => e.content)` / `flat(e.content)` 直接抛 TypeError。
+  // 读取时统一规整成 {content, createdAt}，坏条目丢弃而不是拖垮整个会话。
+  const impressions = Array.isArray(raw?.impressions)
+    ? raw.impressions
+      .filter((e) => e && typeof e === 'object')
+      .map((e) => ({
+        content: String(e.content ?? ''),
+        createdAt: Number(e.createdAt) || 0
+      }))
+      .filter((e) => e.content)
+    : [];
+  return {
+    userId: String(raw?.userId ?? userId ?? ''),
+    name: String(raw?.name ?? name ?? ''),
+    impressions,
+    updatedAt: Number(raw?.updatedAt) || 0,
+    lastConsolidatedAt: Number(raw?.lastConsolidatedAt) || 0
+  };
+}
+
 function loadMember(chatKey, userId, name = '') {
   const file = memberFile(chatKey, userId, name);
   const r = readJsonStrict(file);
   const raw = r.ok ? r.value : null;
-  const member = {
-    userId: String(raw?.userId ?? userId ?? ''),
-    name: String(raw?.name ?? name ?? ''),
-    impressions: Array.isArray(raw?.impressions) ? raw.impressions : [],
-    updatedAt: Number(raw?.updatedAt) || 0,
-    lastConsolidatedAt: Number(raw?.lastConsolidatedAt) || 0
-  };
+  const member = memberFromRaw(raw, userId, name);
   if (!r.ok) {
     logger.warn('memory', `成员记忆 ${file} 读取失败（${r.error}），本次运行对该成员只读`);
     member[MEMBER_READ_ERROR] = r.error; // 兼容旧的错误信息引用
@@ -166,6 +322,9 @@ export class MemoryStore {
     // 没有守卫时它会无限递归，只能靠 V8 栈溢出终止（实测 20 条印象 = 138 秒同步阻塞，
     // 且栈溢出被catch 吞掉 → 迁移"看起来成功了"）。见 #migrateLegacy。
     this.migrating = new Set();
+    // 某会话扫描时遇到读不出的成员：缓存仍要可用（其它成员不能被一个坏文件
+    // 拖成“整会话无缓存”），但 5 秒后重扫一次，读恢复后自动补齐。
+    this.scanRetryAt = new Map(); // chatKey -> Date.now()
   }
 
   /** 扫描所有有记忆的会话（文件夹或旧版单文件）。 */
@@ -198,6 +357,7 @@ export class MemoryStore {
     // BUGHUNT-V2 BUG-C4：连同 prompt 侧的 sticky 快照一起清，否则导入/回滚后
     // LLM 在 sticky TTL 内仍看到旧记忆（生产链路只调本方法，从不碰 prompt 缓存）。
     invalidateStickyMemory(k);
+    this.scanRetryAt.delete(k);
     return this.cache.delete(k);
   }
 
@@ -251,7 +411,7 @@ export class MemoryStore {
         migrated.push({
           userId,
           name: target,
-          content: String(e.content).slice(0, 300),
+          content: safeSlice(String(e.content), 300),
           createdAt: Number(e.createdAt) || Date.now()
         });
       }
@@ -274,21 +434,93 @@ export class MemoryStore {
 
   #ensureChat(chatKey) {
     this.#migrateLegacy(chatKey);
-    if (!this.cache.has(chatKey)) {
+    if (this.cache.has(chatKey)) {
+      const retryAt = this.scanRetryAt.get(chatKey);
+      // 正常缓存直接复用；扫描时遇到坏成员则最多每 5 秒重扫一次（读恢复后补齐），
+      // 而不是把一个坏文件变成“整个会话永远无缓存”。
+      if (!retryAt || !expiredSince(retryAt, 5000)) return this.cache.get(chatKey);
+      this.cache.delete(chatKey);
+    }
+    {
       const map = new Map();
+      let scanFailed = false;
+      // 2026-12-05 修（NEW-P2-001）：同一身份同时存在旧名与哈希名两份文件时，
+      //   旧实现「用扫描到的文件名当键、却用 loadMember() 重新解析路径取值」——
+      //   loadMember 在 primary（哈希名）存在时只读 primary，于是
+      //   ① 同一人出现两条完全相同的记录；② 旧文件里的印象既不上界面也不进提示词。
+      //   现在：键仍按文件（同名不同人不能合并），但**读自己扫到的这份内容**；
+      //   若该文件不是该身份的 canonical（即它是旧名副本），把内容并进 canonical 条目。
+      const upsert = (k, m) => {
+        const prev = map.get(k);
+        if (!prev) { map.set(k, m); return; }
+        const seen = new Set((prev.impressions || []).map((e) => String(e?.content ?? '')));
+        for (const e of (m.impressions || [])) {
+          const c = String(e?.content ?? '');
+          if (!c || seen.has(c)) continue;
+          seen.add(c);
+          prev.impressions.push(e);
+        }
+        prev.updatedAt = Math.max(Number(prev.updatedAt) || 0, Number(m.updatedAt) || 0);
+        prev.lastConsolidatedAt = Math.max(Number(prev.lastConsolidatedAt) || 0, Number(m.lastConsolidatedAt) || 0);
+        // 合并后必须按 createdAt 升序：提示词用 impressions.slice(-3) 取"最近三条"，
+        // 两份文件拼接（canonical 在前、旧名在后）会让"较老的旧名印象"排在末尾，
+        // 结果注入的是最老的几条、把较新的挤掉，还标成"另有 N 条较早印象未列出"。
+        if (prev.impressions.length > 1) {
+          prev.impressions.sort((a, b) => (Number(a?.createdAt) || 0) - (Number(b?.createdAt) || 0));
+        }
+      };
       try {
         for (const f of fs.readdirSync(chatDir(chatKey))) {
           if (!f.endsWith('.json') || f === '_meta.json') continue;
-          const raw = readJson(path.join(chatDir(chatKey), f), null);
+          // 2026-12-04（V-02）：必须区分"文件为空"与"读失败"。
+          //   原实现用 readJson(..., null)，EBUSY / EACCES / 内容损坏一律返回 null，
+          //   随后 `if (!raw) continue` 静默跳过 —— 该成员的印象在本进程内从提示词
+          //   与记忆页一起消失，且这份"缺人"的快照被 cache.set 长期缓存，
+          //   只有重启或 invalidate 才恢复。
+          const scanned = path.join(chatDir(chatKey), f);
+          // 用三态读取（与 loadMember/readJson 同口径：剥 BOM、区分 ENOENT）。
+          // 一个坏成员只跳过自己，不再把整个会话打成“无缓存”。
+          const readState = readJsonStrict(scanned);
+          if (!readState.ok) {
+            scanFailed = true;
+            logger.warn('memory', `成员记忆 ${f} 读取失败，本次跳过该成员（其它成员继续可用，5 秒后重试）：${readState.error}`);
+            continue;
+          }
+          if (readState.missing) continue;
+          const raw = readState.value;
           if (!raw) continue;
-          const key = raw.userId ? String(raw.userId) : `_n_${f}`;
-          map.set(key, loadMember(chatKey, raw.userId, raw.name));
+          const uid = String(raw.userId ?? '').trim();
+          if (uid) { map.set(uid, loadMember(chatKey, uid, raw.name)); continue; }
+          // 无 QQ 号：先判断这份文件是不是该身份的 canonical（primary/legacy 解析结果）。
+          const nm = String(raw.name ?? '').trim();
+          // 读到内容了 → 此前的读失败登记必须解除（原先只有 loadMember 会清）。
+          try { READ_FAILED_FILES.delete(normalizePath(scanned)); } catch { /* ignore */ }
+          let canonical = scanned;
+          try { canonical = memberFile(chatKey, '', nm); } catch { /* 解析失败按自身处理 */ }
+          const isCanonical = path.resolve(canonical) === path.resolve(scanned);
+          // 只有「名字可用 + canonical 真实存在」才按旧名副本合并：
+          //   · 名字为空的老文件无法确定身份 —— 按自身文件名落键，绝不能并到
+          //     `_n_unknown.json`（那会把两个人的印象合成一个）。
+          //   · canonical 不存在时按自身落键，避免与 #appendRaw 的键分叉。
+          //   · 合并前必须经 loadMember 读一次 canonical：它在读失败时登记只读保护。
+          //     直接用旧名内容建条目会绕过这层保护 —— canonical 暂时读不出来时，
+          //     后续 append 就会在没有保护的情况下把那份文件覆盖掉（印象全丢）。
+          if (nm && !isCanonical && fs.existsSync(canonical)) {
+            const key = `_n_${path.basename(canonical)}`;
+            upsert(key, loadMember(chatKey, '', nm));
+            upsert(key, memberFromRaw(raw, '', nm));
+            continue;
+          }
+          upsert(`_n_${f}`, memberFromRaw(raw, '', nm));
         }
       } catch { /* 尚无文件夹 */ }
       this.#mergeNameDuplicates(chatKey, map);
+      // 扫描成功（或只有坏成员）都缓存其它成员；坏成员用 5 秒重试窗口自愈。
       this.cache.set(chatKey, map);
+      if (scanFailed) this.scanRetryAt.set(chatKey, Date.now());
+      else this.scanRetryAt.delete(chatKey);
     }
-    return this.cache.get(chatKey);
+    return this.cache.get(chatKey) || new Map();
   }
 
   /**
@@ -332,6 +564,8 @@ export class MemoryStore {
         target.impressions.push({ ...e });
         added += 1;
       }
+      // 目标 canonical 路径先算出来：下面清副本时要保证绝不碰它。
+      const targetFile = memberFile(chatKey, targetId, target.name);
       if (added) {
         target.impressions.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
         target.updatedAt = Math.max(Number(target.updatedAt) || 0, Number(m.updatedAt) || 0);
@@ -339,13 +573,19 @@ export class MemoryStore {
         //   MEMBER_READ_ERROR 读失败态、拒绝写入以防整份覆盖。原代码丢弃返回值后
         //   照删来源文件 → 来源印象永久丢失，恰好绕过该保护。写失败就保留来源文件，
         //   不删、不入 toDelete，下次重启可重试（与 #appendRaw:290 口径一致）。
-        if (!writeJson(memberFile(chatKey, targetId, target.name), target)) {
+        if (!writeJson(targetFile, target)) {
           logger.warn('memory', `合并重复记忆写失败，保留来源文件待重试：${nm} → ${targetId}`);
           continue;
         }
       }
-      // 删除已被并入的兜底文件
-      try { fs.rmSync(memberFile(chatKey, '', nm), { force: true }); } catch { /* ignore */ }
+      // 2026-12-05 修（第十三轮 D-2）：删除已被并入的兜底文件 —— 必须删**全部候选文件名**。
+      //   旧实现只删 memberFile(chatKey,'',nm)，而它的返回值取决于"哪个文件存在"：
+      //   旧名 `_n_xxx.json` 与哈希名 `_n_xxx_<hash>.json` 并存时它返回哈希名，于是
+      //   旧名文件长期留存，每次启动又被并回 QQ 成员 —— 删掉的印象重启后复活
+      //   （QA 复现：12345.json 里 Y 复活）。这里按 legacy/新版/哈希 三个候选名去重后
+      //   全部清掉，并跳过 targetFile、要求来源内容已全部合入（added===0 时天然满足，
+      //   因此"来源全是重复"也能删）。写失败已 continue，走不到这里 → 不会删任何文件。
+      removeNameIdentityFiles(chatKey, nm, { keepFile: targetFile, subsetOf: target, note: `已并入 ${targetId}` });
       toDelete.push(key);
       logger.info('memory', `合并重复记忆：${nm}（无 QQ 号）→ ${targetId}，并入 ${added} 条`);
     }
@@ -354,10 +594,13 @@ export class MemoryStore {
 
   #appendRaw(chatKey, userId, name, content, createdAt = Date.now()) {
     const map = this.#ensureChat(chatKey);
-    const key = userId ? String(userId) : `_n_${memberFileName('', name)}`;
+    // 键必须跟**实际落盘文件**一致：旧文件可能仍沿用旧名（memberFile 的兼容分支），
+    // 用 memberFileName() 直接拼键会在"升级后第一次写入"时与 #ensureChat 的键分叉。
+    const file = memberFile(chatKey, userId, name);
+    const key = userId ? String(userId) : `_n_${path.basename(file)}`;
     const member = map.get(key) || loadMember(chatKey, userId, name);
     const entry = {
-      content: String(content ?? '').slice(0, 300),
+      content: safeSlice(String(content ?? ''), 300),
       createdAt: Number(createdAt) || Date.now()
     };
     if (!member.impressions.some((e) => e.content === entry.content)) {
@@ -366,7 +609,6 @@ export class MemoryStore {
     member.userId = String(userId ?? member.userId ?? '');
     member.name = String(name || member.name || '');
     member.updatedAt = Date.now();
-    const file = memberFile(chatKey, userId, name);
     if (!writeJson(file, member)) {
       // 2026-11-25 修（P2）：成员进 cache 后 append 走 map.get 分支、不再调
       // loadMember，所以"文件恢复可读后解除只读"永远到不了 —— 一次瞬时 EBUSY
@@ -397,6 +639,7 @@ export class MemoryStore {
           READ_FAILED_FILES.delete(normalizePath(file));
           delete merged[MEMBER_READ_ERROR];
           map.set(key, merged);
+          if (!merged.userId) dropLegacyCopy(chatKey, merged.name, file, { requireSupersetOf: merged });
           logger.info('memory', `成员记忆 ${file} 已恢复可读并补写成功`);
           this.#touchPromptCache(chatKey);
           return entry;
@@ -405,6 +648,7 @@ export class MemoryStore {
       throw new Error(`成员记忆暂时不可写（原文件读取失败，已保留原内容）：${member[MEMBER_READ_ERROR] || '未知原因'}`);
     }
     map.set(key, member);
+    if (!member.userId) dropLegacyCopy(chatKey, member.name, file, { requireSupersetOf: member });
     this.#touchPromptCache(chatKey);
     return entry;
   }
@@ -498,7 +742,7 @@ export class MemoryStore {
     const entries = allEntries
       .slice(0, 20)
       .map((content) => {
-        const c = content.slice(0, 300);
+        const c = safeSlice(String(content ?? ''), 300);
         return { content: c, createdAt: prevAt.get(c) || now };
       });
     const member = {
@@ -570,7 +814,7 @@ export class MemoryStore {
       .map((s) => String(s ?? '').trim())
       .filter(Boolean)
       .slice(0, 20)
-      .map((content) => ({ content: content.slice(0, 300), createdAt: now }));
+      .map((content) => ({ content: safeSlice(content, 300), createdAt: now }));
     const member = {
       userId: uid,
       name: finalName,
@@ -627,7 +871,8 @@ export class MemoryStore {
     if (uid && !/^\d{1,15}$/.test(uid)) throw new Error('userId 必须是数字 QQ 号');
     if (!uid && !nm) throw new Error('该成员缺 QQ 号且没有名字，无法定位印象文件');
     const map = this.#ensureChat(chatKey);
-    const key = uid || `_n_${memberFileName('', nm)}`;
+    const file = memberFile(chatKey, uid, nm);
+    const key = uid || `_n_${path.basename(file)}`;
     const old = map.get(key) || loadMember(chatKey, uid, nm);
     const finalName = nm || String(old.name || '').trim() || uid || '某人';
     let list = Array.isArray(contents) ? contents : [contents];
@@ -681,7 +926,7 @@ export class MemoryStore {
       })
       .filter((e) => e.content)
       .slice(0, 20)
-      .map((e) => ({ content: e.content.slice(0, 300), createdAt: e.createdAt }));
+      .map((e) => ({ content: safeSlice(String(e.content ?? ''), 300), createdAt: e.createdAt }));
     const next = {
       userId: uid,
       name: finalName,
@@ -704,6 +949,7 @@ export class MemoryStore {
       return { ok: false, error: '巩固结果替换失败（文件不可写），改动未保存' };
     }
     map.set(key, next);
+    if (!next.userId) dropLegacyCopy(chatKey, next.name, memberFile(chatKey, uid, finalName));
     this.#touchPromptCache(chatKey);
     return {
       userId: next.userId,
@@ -736,14 +982,23 @@ export class MemoryStore {
     const fromUid = String(from.userId ?? '').trim();
     const fromName = String(from.name ?? '').trim();
     const map = this.#ensureChat(chatKey);
-    // 按身份找来源条目：有 QQ 号按号找；无号按名字找 _n_ 条目
+    // 按身份找来源条目：有 QQ 号按号找；**fromUid 存在时绝不按名字兜底** ——
+    //   前者（缓存陈旧/并发文件变更）与后者（同名无号条目）不是同一份数据，
+    //   后续若按 fromUid 删文件，会删掉从未读取/合并的文件。
     let srcKey = null;
     let src = null;
     if (fromUid) {
       src = map.get(fromUid) || null;
       srcKey = src ? fromUid : null;
-    }
-    if (!src && fromName) {
+      if (!src) {
+        // 缓存可能刚被 import/回滚 invalidate，而磁盘上仍有该 uid；重新读一次。
+        const freshFile = memberFile(chatKey, fromUid, fromName);
+        if (fs.existsSync(freshFile)) {
+          src = loadMember(chatKey, fromUid, fromName);
+          srcKey = fromUid;
+        }
+      }
+    } else if (fromName) {
       for (const [k, m] of map.entries()) {
         if (String(m.userId || '').trim()) continue;
         if (String(m.name || '').trim() !== fromName) continue;
@@ -753,6 +1008,24 @@ export class MemoryStore {
       }
     }
     if (!src || srcKey === to) return { merged: false, added: 0 };
+
+    // 来源文件与目标文件必须先算出来，删除时只允许删这一个文件，且绝不碰 target。
+    const targetFile = memberFile(chatKey, to, fromName || String(src.name || '').trim());
+    const srcFile = (() => {
+      if (fromUid) return memberFile(chatKey, fromUid, src.name || fromName);
+      const key = String(srcKey || '');
+      if (key.startsWith('_n_')) return path.join(chatDir(chatKey), key.slice(3));
+      return memberFile(chatKey, '', src.name || fromName);
+    })();
+    // 读失败的文件绝不能被 mergeMemberInto 当“无内容来源”删掉。
+    if (src[MEMBER_READ_ERROR] || READ_FAILED_FILES.has(normalizePath(srcFile))) {
+      logger.warn('memory', `整理反查来源读取失败，保留原文件待重试：${srcFile}`);
+      return { merged: false, added: 0, readFailed: true };
+    }
+    if (path.resolve(srcFile) === path.resolve(targetFile)) {
+      return { merged: false, added: 0, skipped: true };
+    }
+
     const target = map.get(to) || loadMember(chatKey, to, fromName);
     const targetName = String(target.name || '').trim();
     // 安全阀：目标已有名字且与来源不一致 → 疑似不同人，不合并
@@ -775,15 +1048,23 @@ export class MemoryStore {
     //   整体放弃本次合并：来源文件、内存条目都保留（下次重启从磁盘重载会恢复
     //   target），不删任何来源。target 内存里已 push 的几条留着无害 —— 来源在、
     //   重启会重载；若在这里 splice 回滚，因上面已 sort 重排，反而可能误删原有条目。
-    if (!writeJson(memberFile(chatKey, to, target.name), target)) {
+    if (!writeJson(targetFile, target)) {
       logger.warn('memory', `整理反查写失败，保留来源条目待重试：${src.name || fromName || fromUid} → ${to}`);
       return { merged: false, added: 0, writeFailed: true };
     }
     map.set(to, target);
-    // 删除旧条目（文件 + 内存）——即时生效，不再等重启时的 #mergeNameDuplicates
-    try { fs.rmSync(memberFile(chatKey, fromUid, src.name || fromName), { force: true }); } catch { /* ignore */ }
-    if (!fromUid && fromName && src.name !== fromName) {
-      try { fs.rmSync(memberFile(chatKey, '', fromName), { force: true }); } catch { /* ignore */ }
+    // 删除旧条目（文件 + 内存）——即时生效，不再等重启时的 #mergeNameDuplicates。
+    // 无号来源可能有 legacy/新版/哈希多个候选名，交给带身份+超集校验的
+    // removeNameIdentityFiles；有号来源只删它自己的 canonical 文件。
+    if (!fromUid) {
+      const nm = String(src.name || fromName || '').trim();
+      if (nm) {
+        removeNameIdentityFiles(chatKey, nm, { keepFile: targetFile, subsetOf: target, note: '整理反查' });
+      } else {
+        try { fs.rmSync(srcFile, { force: true }); } catch { /* ignore */ }
+      }
+    } else {
+      try { fs.rmSync(srcFile, { force: true }); } catch { /* ignore */ }
     }
     map.delete(srcKey);
     this.#touchPromptCache(chatKey);
@@ -791,35 +1072,44 @@ export class MemoryStore {
     return { merged: true, added };
   }
 
-  /** 删除某成员的印象文件。 */
+  /** 删除某成员的印象文件。返回 {ok, error}：删不掉不能报成功。 */
   removeMember(chatKey, userId) {
     const uid = String(userId ?? '').trim();
-    if (!/^\d{1,15}$/.test(uid)) return false;
+    if (!/^\d{1,15}$/.test(uid)) return { ok: false, error: 'userId 必须是数字 QQ 号' };
     const map = this.#ensureChat(chatKey);
     const m = map.get(uid) || loadMember(chatKey, uid);
+    // 2026-12-04（P2）：先删文件、成功后才删内存。旧实现先 map.delete 再吞掉
+    // rm 失败并返回 true —— 文件被 AV/编辑器占用时界面显示已删、重启又回来。
+    try {
+      fs.rmSync(memberFile(chatKey, uid, m.name), { force: true });
+    } catch (error) {
+      return { ok: false, error: `删除成员记忆失败（文件被占用或只读）：${error?.message ?? error}` };
+    }
     map.delete(uid);
     this.#touchPromptCache(chatKey);
-    try { fs.rmSync(memberFile(chatKey, uid, m.name), { force: true }); } catch { /* ignore */ }
-    return true;
+    return { ok: true };
   }
 
   /**
    * 删除一个会话的**全部**记忆（记忆页「删除本会话记忆」按钮）。
    * 成员文件、_meta.json、旧版单文件与备份一并清掉；目录本身保留
    * （可能是挂载点/被占用，删不掉也无妨——里面已空）。
-   * @returns {boolean} 是否删掉了东西
+   * @returns {{ok:boolean, removed:boolean, error?:string}}
    */
   removeChat(chatKey) {
     const dir = chatDir(chatKey);
     let removed = false;
+    let failed = false;
     try {
       for (const f of fs.readdirSync(dir)) {
-        fs.rmSync(path.join(dir, f), { recursive: true, force: true });
-        removed = true;
+        try {
+          fs.rmSync(path.join(dir, f), { recursive: true, force: true });
+          removed = true;
+        } catch { failed = true; }   // 不能因为一个文件被占用就静默停下
       }
     } catch { /* 目录不存在 = 没有记忆可删 */ }
     // 旧版单文件（迁移前的形态）
-    try { fs.rmSync(legacyFile(chatKey), { force: true }); removed = true; } catch { /* ignore */ }
+    try { fs.rmSync(legacyFile(chatKey), { force: true }); removed = true; } catch { failed = true; }
     // 备份：注释承诺"一并清掉"，之前只删当前目录，备份里的群友印象仍在。
     // backups/ 下有两种形态：① 整理时的 backups/<会话>/ 目录；
     // ② 旧版单文件迁移时的 backups/<会话>.<时间戳>.json 散文件。两种都要删。
@@ -828,20 +1118,22 @@ export class MemoryStore {
       const name = chatDirName(chatKey);
       const backupDir = path.join(backupRoot, name);
       if (fs.existsSync(backupDir)) {
-        fs.rmSync(backupDir, { recursive: true, force: true });
-        removed = true;
+        try { fs.rmSync(backupDir, { recursive: true, force: true }); removed = true; } catch { failed = true; }
       }
       for (const f of fs.readdirSync(backupRoot)) {
         if (f.startsWith(`${name}.`) && f.endsWith('.json')) {
-          fs.rmSync(path.join(backupRoot, f), { force: true });
-          removed = true;
+          try { fs.rmSync(path.join(backupRoot, f), { force: true }); removed = true; } catch { failed = true; }
         }
       }
     } catch { /* ignore */ }
-    // 内存缓存同步清掉，否则同进程内 members() 还能读到旧数据
-    this.#ensureChat(chatKey).clear();
-    this.#touchPromptCache(chatKey);
-    return removed;
+    // 只有全部删成功才清内存缓存；部分失败就保留，用户还能看到并重试。
+    if (!failed) {
+      this.#ensureChat(chatKey).clear();
+      this.#touchPromptCache(chatKey);
+    }
+    return failed
+      ? { ok: false, removed, error: '部分记忆文件未能删除（被占用或只读），请关闭占用程序后重试' }
+      : { ok: true, removed };
   }
 
   remove(chatKey, category, { userId = '', target = '', content = '' } = {}) {
@@ -853,65 +1145,86 @@ export class MemoryStore {
     //   如实告知（ok:false + error），让工具能把真因回给模型。
     let persistFailed = false;
     let affectedMembers = 0;
+    const touchedNames = new Set();   // 本次真正改动过的"无 QQ 号"成员名（用于清理旧名副本）
     for (const [key, m] of [...map.entries()]) {
       if (userId) {
         if (String(m.userId) === String(userId)) {
-          if (content) {
-            const before = m.impressions.length;
-            m.impressions = m.impressions.filter((e) => e.content !== content);
-            removed = removed || m.impressions.length !== before;
-          } else {
+          const current = Array.isArray(m.impressions) ? m.impressions : [];
+          const nextImpressions = content
+            ? current.filter((e) => e.content !== content)
+            : [];
+          const changed = content ? nextImpressions.length !== current.length : true;
+          if (changed) {
             removed = true;
-            m.impressions = [];
-          }
-          if (!m.impressions.length) {
-            let goneOk = false;
-            try { fs.rmSync(memberFile(chatKey, m.userId, m.name), { force: true }); goneOk = true; } catch { goneOk = false; }
-            if (goneOk) map.delete(key);
-            else persistFailed = true;   // 文件删不掉：内存保留，返回时如实告知
-          } else {
-            m.updatedAt = Date.now();
-            if (!writeJsonWarn(memberFile(chatKey, m.userId, m.name), m, '印象删除')) persistFailed = true;
+            const file = memberFile(chatKey, m.userId, m.name);
+            if (!nextImpressions.length) {
+              try { fs.rmSync(file, { force: true }); map.delete(key); }
+              catch { persistFailed = true; }   // 文件删不掉：内存保持原样
+            } else {
+              const next = { ...m, impressions: nextImpressions, updatedAt: Date.now() };
+              if (writeJsonWarn(file, next, '印象删除')) {
+                m.impressions = next.impressions;
+                m.updatedAt = next.updatedAt;
+              } else {
+                persistFailed = true;
+              }
+            }
           }
         }
       } else if (target) {
         const matchName = String(target).trim();
         if (String(m.name || m.userId) === matchName) {
-          if (content) {
-            const before = m.impressions.length;
-            m.impressions = m.impressions.filter((e) => e.content !== content);
-            removed = removed || m.impressions.length !== before;
-          } else {
+          const current = Array.isArray(m.impressions) ? m.impressions : [];
+          const nextImpressions = content
+            ? current.filter((e) => e.content !== content)
+            : [];
+          const changed = content ? nextImpressions.length !== current.length : true;
+          if (changed) {
             removed = true;
-            m.impressions = [];
-          }
-          if (!m.impressions.length) {
-            let goneOk = false;
-            try { fs.rmSync(memberFile(chatKey, m.userId, m.name), { force: true }); goneOk = true; } catch { goneOk = false; }
-            if (goneOk) map.delete(key);
-            else persistFailed = true;   // 文件删不掉：内存保留，返回时如实告知
-          } else {
-            m.updatedAt = Date.now();
-            if (!writeJsonWarn(memberFile(chatKey, m.userId, m.name), m, '印象删除')) persistFailed = true;
+            const file = memberFile(chatKey, m.userId, m.name);
+            if (!nextImpressions.length) {
+              try {
+                fs.rmSync(file, { force: true });
+                map.delete(key);
+                if (!m.userId) touchedNames.add(String(m.name || '').trim());
+              } catch { persistFailed = true; }
+            } else {
+              const next = { ...m, impressions: nextImpressions, updatedAt: Date.now() };
+              if (writeJsonWarn(file, next, '印象删除')) {
+                m.impressions = next.impressions;
+                m.updatedAt = next.updatedAt;
+                if (!m.userId) touchedNames.add(String(m.name || '').trim());
+              } else {
+                persistFailed = true;
+              }
+            }
           }
         }
       } else if (content) {
         // 2026-11-24 复审修（第五轮）：全删分支不看 content —— 工具参数描述「只删这条内容」
         //   会诱导模型只传 content，原先此调用返回 removed=false，补全删分支后若不看
         //   content 会把整群印象清空且不可逆。改为跨成员按内容删，删空一个成员就移除其文件。
-        const before = m.impressions.length;
-        m.impressions = m.impressions.filter((e) => e.content !== content);
-        if (m.impressions.length !== before) {
+        const current = Array.isArray(m.impressions) ? m.impressions : [];
+        const nextImpressions = current.filter((e) => e.content !== content);
+        if (nextImpressions.length !== current.length) {
           removed = true;
-          if (!userId && !target) affectedMembers += 1;   // 统计"按内容跨成员删除"影响面
-          if (!m.impressions.length) {
-            let goneOk = false;
-            try { fs.rmSync(memberFile(chatKey, m.userId, m.name), { force: true }); goneOk = true; } catch { goneOk = false; }
-            if (goneOk) map.delete(key);
-            else persistFailed = true;   // 文件删不掉：内存保留，返回时如实告知
+          affectedMembers += 1;   // 统计"按内容跨成员删除"影响面
+          const file = memberFile(chatKey, m.userId, m.name);
+          if (!nextImpressions.length) {
+            try {
+              fs.rmSync(file, { force: true });
+              map.delete(key);
+              if (!m.userId) touchedNames.add(String(m.name || '').trim());
+            } catch { persistFailed = true; }
           } else {
-            m.updatedAt = Date.now();
-            if (!writeJsonWarn(memberFile(chatKey, m.userId, m.name), m, '印象删除')) persistFailed = true;
+            const next = { ...m, impressions: nextImpressions, updatedAt: Date.now() };
+            if (writeJsonWarn(file, next, '印象删除')) {
+              m.impressions = next.impressions;
+              m.updatedAt = next.updatedAt;
+              if (!m.userId) touchedNames.add(String(m.name || '').trim());
+            } else {
+              persistFailed = true;
+            }
           }
         }
       } else {
@@ -922,7 +1235,15 @@ export class MemoryStore {
         removed = true;
         let goneAll = false;
         try { fs.rmSync(memberFile(chatKey, m.userId, m.name), { force: true }); goneAll = true; } catch { goneAll = false; }
-        if (goneAll) map.delete(key); else persistFailed = true;
+        if (goneAll) { map.delete(key); if (!m.userId) touchedNames.add(String(m.name || '').trim()); }
+        else persistFailed = true;
+      }
+    }
+    // 写回只落 canonical；旧名副本还留着被删掉的印象，下次扫描会并回来 —— 一并清掉。
+    if (!persistFailed && touchedNames.size) {
+      for (const nm of touchedNames) {
+        if (!nm) continue;
+        try { dropLegacyCopy(chatKey, nm, memberFile(chatKey, '', nm)); } catch { /* ignore */ }
       }
     }
     if (removed) this.#touchPromptCache(chatKey);
@@ -940,6 +1261,10 @@ export class MemoryStore {
     const map = this.#ensureChat(chatKey);
     for (const m of map.values()) {
       try { fs.rmSync(memberFile(chatKey, m.userId, m.name), { force: true }); } catch { /* ignore */ }
+      // 2026-12-05 修（D-2 收尾）：canonical 删掉后旧名/哈希名副本还留着，下次启动扫描会把
+      //   它们并回来，"清空"等于没做。按同一套候选名去重后一并清掉（QQ 号成员的 canonical
+      //   是 `<id>.json`，候选名全是 `_n_*`，不会互撞）。
+      try { removeNameIdentityFiles(chatKey, m.name, { note: '清空记忆' }); } catch { /* ignore */ }
     }
     map.clear();
     this.#touchPromptCache(chatKey);
@@ -983,12 +1308,12 @@ export class MemoryStore {
       const name = safeSlice(flat(who), 60);
       // 2026-11-29（SILENT-1 T1）：每人只注入最近 3 条，第 4 条起永远看不到 ——
       //   模型会以为这个群友就这些特征。明确告知还剩多少条。
-      const shown = m.impressions.slice(-3);
+      const shown = (m.impressions || []).slice(-3);
       for (const e of shown) {
-        const content = flat(e.content);
+        const content = flat(e?.content ?? '');
         lines.push(`- ${name}：${content.length > 120 ? safeSlice(content, 120) + '…' : content}`);
       }
-      const hidden = m.impressions.length - shown.length;
+      const hidden = (m.impressions ? m.impressions.length : 0) - shown.length;
       if (hidden > 0) lines.push(`- ${name}：（另有 ${hidden} 条较早印象未列出）`);
     }
     return lines.join('\n');

@@ -27,7 +27,11 @@ test('P2 instance-lock：心跳陈腐用 expiredSince', () => {
 
 test('P2 self-update：助手锁心跳用 expiredSince', () => {
   const s = src('src/self-update.js');
-  assert.match(s, /expiredSince\(lock\.at, HELPER_LOCK_STALE_MS\)/);
+  // 2026-12-06：先挡住"来自未来"的心跳（时钟回拨/NTP 校准），只有 at <= now 才按
+  // HELPER_LOCK_STALE_MS 判陈腐。2026-12-11（D3A-4）拆成 if/else 分支，并在 else 里
+  // 对超出 LOCK_FUTURE_TOLERANCE_MS 的未来时间戳 fail-closed（语义不变，结构更清晰）。
+  assert.match(s, /if \(at <= now\) \{[\s\S]*?expiredSince\(at, HELPER_LOCK_STALE_MS, now\)[\s\S]*?return false;/);
+  assert.match(s, /at > now \+ LOCK_FUTURE_TOLERANCE_MS/);
 });
 
 test('P2 protocol-onboard：登录退避改起始时刻+withinWindow', () => {
@@ -152,7 +156,8 @@ test('NEW-01~03：orchestrator/sender 最后 3 处裸减法已清', () => {
   assert.match(orch, /expiredSince\(wakeStartedAt, TIME_BUDGET\)/);
   assert.doesNotMatch(orch, /Date\.now\(\) > wakeReqBudget\.deadline/);
   const sd = src('src/sender.js');
-  assert.match(sd, /expiredSince\(t, win, now\)/);
+  assert.match(sd, /withinWindow\(at, ownWin, now\)/, '去重清理按条目自己的窗口做时钟安全判定');
+  assert.doesNotMatch(sd, /expiredSince\(t, win, now\)/, '不得再按本次调用的短窗口清理长窗口条目');
 });
 
 test('cutoff 模式 6 处已改为 elapsed 判据', () => {

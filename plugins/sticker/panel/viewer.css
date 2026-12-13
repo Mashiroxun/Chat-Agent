@@ -484,3 +484,19 @@ code, .mono {
   font-size: 15px;
   line-height: 1.2;
 }
+
+/* 2026-12-06：面板里其余可点控件的按下反馈（.btn 原本已有）。 */
+.chip {
+  transition: transform .1s var(--ease-out-quart, ease), background-color .12s ease, color .12s ease;
+}
+.chip:active { transform: scale(.96); }
+.card {
+  transition: transform .1s var(--ease-out-quart, ease), border-color .12s ease;
+}
+.card:active { transform: scale(.985); }
+.ov__x {
+  transition: transform .1s var(--ease-out-quart, ease), color .12s ease;
+}
+.ov__x:active { transform: scale(.9); }
+.ov__meta dd.id:active { opacity: .6; }
+.inp--sel:active { transform: translateY(1px); }

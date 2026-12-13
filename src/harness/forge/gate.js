@@ -19,11 +19,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';   // M6（2026-10-14）：语法闸结果缓存的哈希
 import { spawnSync } from 'node:child_process';
-import { draftDir } from './forge-tools.js';
+import { draftDir, MAX_DRAFT_DIR_DEPTH } from './forge-tools.js';
 import { scrubComments } from '../../comment-strip.js';
+// 反混淆归一化（2026-12-05）：还原字符串转义、把 `'proc' + 'ess'` 折成一个字面量，
+// 让规则看见被拆开 / 转义过的名字；文本与原文等长、行数相同，命中位置可按行号对回原文。
+import { deobfuscateLiterals, decodeIdentifierEscapes, stripStringLiterals } from '../../deobfuscate.js';
 // 2026-11-29（P2-1）：危险正则抽为共享真源，消灭与 fix/checks.js 的手抄漂移。
 // 规则集合 / level / 文案仍由本文件自留（生成新扩展的场景语义），只有正则同源。
-import { DANGER_PATTERNS } from '../danger-rules.mjs';
+import { DANGER_PATTERNS, hitsGlobalAlias } from '../danger-rules.mjs';
 
 // 闸门的文件数上限。**注意与写盘时的防跑飞上限（forge-tools 的 20）是两件事**：
 // 写盘那道上限管的是"模型别一次生成上百个文件"；这道只管"这个包是不是离谱地大"。
@@ -39,6 +42,24 @@ export const GATE_MAX_FILES = 200;
 //   notice  —— 只提示，不拦。
 //
 // why 会直接展示给模型，所以要写成"为什么不行 + 怎么改"。
+/**
+ * 裸 fetch / 全局 fetch 判定（审计 P2-2）。与加载器 FETCH_BYPASS 同口径，但
+ * 先剥字符串再判，避免把文档字符串里的 `fetch(` 当成真实调用；计算属性
+ * `obj['fetch']()` 在剥字符串后会丢 key，所以单独在脱敏原文上判。
+ */
+const BARE_FETCH_CALL_RE = /(?<![\w$.])fetch\s*\(|(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])fetch\b|(?:const|let|var)\s*\{[^}\n]*\bfetch\b[^}\n]*\}\s*=|(?:const|let|var)\s+[\w$]+\s*=\s*(?:(?:globalThis|global|window|self)\s*(?:\.|\[\s*['"])\s*)?fetch\b|(?<![\w$.])fetch\s*\.\s*(?:bind|call|apply)\s*\(|(?:const|let|var)\s+[\w$]+\s*=\s*\(\s*0\s*,\s*fetch\s*\)/;
+const BARE_FETCH_COMPUTED_RE = /\b[\w$]+\s*\[\s*['"]fetch['"]\s*\]\s*\(/;
+function hitsBareFetch(code) {
+  const scrubbed = scrubComments(String(code || ''));
+  const callHit = (s) => BARE_FETCH_CALL_RE.test(stripStringLiterals(s))
+    || BARE_FETCH_COMPUTED_RE.test(s);
+  if (callHit(scrubbed)) return true;
+  const norm = deobfuscateLiterals(scrubbed);
+  if (norm !== scrubbed && callHit(norm)) return true;
+  const decoded = decodeIdentifierEscapes(norm);
+  return decoded !== norm && callHit(decoded);
+}
+
 const DANGER_RULES = [
   {
     id: 'child-process',
@@ -58,8 +79,8 @@ const DANGER_RULES = [
     // `const p=process; p.exit()`、模板方括号 `process[`exit`]()`）。与同文件
     // builtin-module-bypass / env-read 规则的等价写法覆盖口径对齐，把这些形态补上。
     re: DANGER_PATTERNS.processExit,
-    title: '终止进程（process.exit）',
-    why: '会直接杀掉整个应用，且在工具调用中触发时用户看不到任何解释。'
+    title: '终止/杀死进程（process.exit / process.kill）',
+    why: '会直接杀掉整个应用或本机别的进程，且在工具调用中触发时用户看不到任何解释。'
       + '要表达"这次调用失败"，请 return { isError: true }。'
   },
   {
@@ -133,6 +154,18 @@ const DANGER_RULES = [
     why: '试图访问扩展目录之外的位置。扩展只应操作自己的目录或 api 提供的路径。'
   },
   {
+    // 2026-12-05（P1）：取走全局对象 / process 本身 —— `(0, globalThis)`、`g['proc' + 'ess']`、
+    //   `process?.[…]`、`true ? globalThis : x`、`export default process`。上面的别名规则都锚在
+    //   字面量上，这一组写法实测整组过闸。按结构判定（见 danger-rules.mjs 的 findGlobalTake），
+    //   整函数 check，不定位行号。
+    id: 'global-alias',
+    level: 'block',
+    check: (code) => hitsGlobalAlias(code),
+    title: '取得全局对象 / process 本身（别名、逗号表达式、三元、解构、可选链）',
+    why: "const g = (0, globalThis)、g['proc' + 'ess']、process?.[…] 这类写法是在绕开上面几条模块 / 进程规则的别名检查。"
+      + '生成的扩展没有理由拿到全局对象或 process 本身；需要什么能力请用 api.*。'
+  },
+  {
     id: 'dynamic-eval',
     level: 'confirm',
     // eslint-disable-next-line no-useless-escape
@@ -140,6 +173,7 @@ const DANGER_RULES = [
     title: '动态执行（eval / new Function）',
     why: '入参若可被外部影响，等于任意代码执行。计算器这类"只算数字表达式"是正当用法，'
       + '但请确保入参先经过严格白名单校验（例如只允许数字与运算符）。'
+      + '加载器对 eval/Function/constructor 是硬拒绝——未受信任的第三方扩展即使人工勾选也加载不了。'
   },
   {
     id: 'network',
@@ -148,6 +182,19 @@ const DANGER_RULES = [
     title: '网络访问',
     why: '生成的扩展要联网必须有清单权限声明。请确认这是需求的必要部分，'
       + '并在 skill.json 的 permissions 里加上 web_fetch。'
+  },
+  {
+    // 2026-12-06（审计 P2-2）：加载器的 FETCH_BYPASS_RE 对「裸 fetch / 全局 fetch」
+    // 是硬拒绝；forge 这里原先只有 confirm，导致「确认后 install 成功、加载器却拒绝」。
+    // 注意不能简单把整条 network 改成 block：api.fetch(...) 是受 guardedFetch 保护的
+    // 推荐写法，必须继续放行（点号前的 fetch 不匹配本规则）。
+    id: 'bare-fetch',
+    level: 'block',
+    check: (code) => hitsBareFetch(code),
+    title: '直接使用全局 fetch（绕过 api.fetch 的 SSRF/超时/大小限制）',
+    why: '扩展联网必须走 api.fetch()（有权限声明与 guardedFetch 防护）。'
+      + '裸 fetch / globalThis.fetch / 把 fetch 赋给变量都会绕过这层防护；'
+      + '加载器会把它当成"直接调用 fetch"硬拒绝。请改用 api.fetch()。'
   },
   {
     id: 'destructive-fs',
@@ -172,11 +219,11 @@ const DANGER_RULES = [
   {
     id: 'dynamic-import',
     level: 'confirm',
-    // import(变量)：import() 后面不是引号/反引号开头 → 运行期才决定加载什么，
+    // import(变量)：import()/require() 后面不是引号/反引号开头 → 运行期才决定加载什么，
     // 静态分析全部失效（含本闸门的其它规则）—— 闸门拦不住你真正 import 的东西。
-    re: /\bimport\s*\(\s*[^'"`)]/,
+    re: /\b(?:import|require)\s*\(\s*[^'"`)]/,
     title: '动态 import（加载目标在运行期才确定）',
-    why: 'import(变量) 会绕过所有静态检查 —— 闸门无法知道你最终加载了什么代码。'
+    why: 'import(变量) / require(变量) 会绕过所有静态检查 —— 闸门无法知道你最终加载了什么代码。'
       + '请改为静态 import 声明，或 import 字符串字面量。'
   },
   {
@@ -194,6 +241,38 @@ const DANGER_RULES = [
     why: 'require/import 的参数字符串是拼出来或模板串插值的 —— 加载目标在运行期才确定，'
       + '静态闸门无法判断它最终加载了什么（拼接出 node:child_process 这类即可拿到完整进程能力）。'
       + '请改成字符串字面量；确实要动态加载自己目录下的文件，请人工确认后继续。'
+  },
+  {
+    // 加载器 REMOTE_SPECIFIER_RE 会硬拒绝 data:/blob: 说明符。forge 侧原先
+    // 只看 "模块名黑名单"，`import('data:text/javascript,...')` 源码里不出现
+    // 任何危险模块名，整组规则零命中 —— 安装成功、加载器却拒绝（或内置升级后
+    // 基线重算直接执行）。这里与加载器同口径，未受信任目标一律 block。
+    id: 'remote-code-import',
+    level: 'block',
+    re: /(?:import|export)\s*(?:\([^)]*\)|[\s\S]*?from\s*)?['"`]\s*(?:data:|blob:)|(?:^|[^\w$.])require\s*\(\s*['"`]\s*(?:data:|blob:)/,
+    title: '从 data:/blob: 加载代码',
+    why: 'data:/blob: 说明符可以在源码里完全隐藏真实代码，静态闸门与肉眼审查都看不到；'
+      + '加载器会把这类说明符按不可信拒绝。请改成本地文件或普通字符串字面量。'
+  },
+  {
+    // 与 plugin-loader 的 CJS_ESCAPE_RE / MAIN_MODULE_RE 同口径。ESM 里虽然
+    // 通常没有 module/mainModule，但 .cjs 入口或历史包仍可能拿到它们。
+    id: 'cjs-escape',
+    level: 'block',
+    re: /\bmainModule\b|\bmodule\s*(?:\[\s*['"](?:constructor|_load|parent|children)['"]|\.\s*(?:constructor|_load|parent|children|require)\b)|\brequire\s*\.\s*(?:cache|main|extensions)\b/,
+    title: 'CommonJS module/require 逃生门',
+    why: 'module.constructor._load / require.cache / mainModule 能在不写 require(\'fs\') 的'
+      + '情况下拿到 Node 内置模块；加载器对第三方模块是硬拒绝。请改用 ESM import 和 api.*。'
+  },
+  {
+    // 与 plugin-loader 的 ESCAPED_SPECIFIER_RE 同口径：`import x from './f\u0069le.js'`
+    // 是合法 ESM，静态解析看到的是转义串；普通第三方被加载器硬拒绝。
+    id: 'escaped-specifier',
+    level: 'block',
+    re: /(?:^|[^\w$.])(?:import|export)\s*(?:[^;]*?\bfrom\s*)?['"`][^'"`]*\\[ux][0-9a-fA-F]{2}|(?:^|[^\w$.])require\s*\(\s*['"`][^'"`]*\\[ux][0-9a-fA-F]{2}/,
+    title: '模块说明符使用 \\u/\\x 转义',
+    why: '说明符转义会让静态闸门与肉眼审查看到不同的路径；加载器会把这类模块按不可信拒绝。'
+      + '请使用普通字符串字面量。'
   },
   {
     id: 'write-protected',
@@ -584,14 +663,48 @@ function gateStructure(base, opts = {}) {
 
   // 入口文件：entry 字段，默认 index.js
   const entryRel = String(manifest.entry || 'index.js');
-  // 入口必须锁死在草稿目录内（与 plugin-loader.js 同一判据）
+  // 入口必须锁死在草稿目录内（与 plugin-loader.js 同一判据）。
+  // 2026-12-06（审计 P2-2）：加载器对绝对路径 entry 永远拒绝（即使它恰好
+  // 解析回草稿内）；forge 原来只检查 relative()，绝对路径能过闸但装完不加载。
+  const entryIsAbsolute = path.isAbsolute(entryRel) || /^[A-Za-z]:/.test(entryRel);
   const entryAbs = path.resolve(base, entryRel);
   const relToBase = path.relative(base, entryAbs);
-  if (!relToBase || relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
+  if (entryIsAbsolute) {
+    push('block', 'entry-absolute', `entry 必须是相对路径：${entryRel}`,
+      '加载器只接受模块目录内的相对 entry；绝对路径会让扩展装完无法加载。');
+  } else if (!relToBase || relToBase.startsWith('..') || path.isAbsolute(relToBase)) {
     push('block', 'entry-escape', `entry 越界：${entryRel}`, 'entry 必须是草稿目录内的相对路径。');
   } else if (!files.includes(relToBase.replace(/\\/g, '/'))) {
     push('block', 'no-entry', `入口文件不存在：${entryRel}`,
       `清单声明 entry=${entryRel}，但草稿里没有这个文件。`);
+  }
+
+  // 2026-12-06（审计 P2-2）：加载器对普通第三方硬拒绝 .cjs 入口与
+  // package.json { "type": "commonjs" }（CJS 包装器可绕过模块能力闸）。
+  // 内置/trustedPlugins 目标不受这条限制（opts.loaderExempt）。
+  if (opts.loaderExempt !== true) {
+    if (/\.cjs$/i.test(entryRel)) {
+      push('block', 'cjs-entry', `入口是 CommonJS：${entryRel}`,
+        '第三方扩展只允许 ESM 入口（.cjs 会被加载器拒绝）。请改成 .js/.mjs，或移除 CJS 写法。');
+    }
+    try {
+      const pkgPath = path.join(base, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (String(pkg?.type || '').toLowerCase() === 'commonjs' && !/\.(?:mjs|cjs)$/i.test(entryRel)) {
+          push('block', 'cjs-package', 'package.json 声明了 type=commonjs',
+            '第三方扩展的入口会被加载器按 CJS 拒绝；请改为 "type": "module" 或删除该声明。');
+        }
+      }
+    } catch { /* package.json 坏了交给加载器/语法闸；这里不额外报 */ }
+  }
+
+  // 深度必须与 copyDir 的 8 层上限一致。旧行为：write/extract 允许写 9+ 层，
+  // 统计与 gate 的 listAll 却静默跳过 → 文件既看不见、装的时候又必然抛错。
+  const tooDeep = findTooDeep(base);
+  if (tooDeep) {
+    push('block', 'too-deep', `目录层级过深：${tooDeep}`,
+      '草稿最多允许 8 层目录。请压平目录结构；否则安装复制会失败（文件也不会参与统计/扫描）。');
   }
 
   // 限额（写工具已按文件拦过，这里按整体再确认一次）
@@ -610,22 +723,35 @@ function gateStructure(base, opts = {}) {
 
 // ── 闸门 2：危险模式 ──────────────────────────────────────────────────────
 //
-// ⚠️ 两档尺度（2026-10-22）：同一把尺子量不了两种东西。
-//   · generated（模型现写的代码）：fs / child_process / net 一票否决 —— 自动生成的扩展
-//     没有正当理由读文件、起进程。
-//   · third-party（别人打的包 / 市场下载的）：这三类降为 **confirm**（勾选可放行）。
-//     原因很实际：本机自带的 media-download 要 fs 落盘、video-frames 要调 ffmpeg、
-//     sticker 要读素材 —— 真实插件几乎都需要。一律 block 的结果不是"更安全"，
-//     而是市场包 100% 装不上，用户只会把整条链路关掉。
-//   不可降的两条：credential-read（读 config.json / apiKey）、process-exit（杀进程）——
-//   它们没有任何第三方扩展的正当用途。
-const THIRD_PARTY_CONFIRM = new Set(['child-process', 'dangerous-import']);
-const THIRD_PARTY_NOTE = '\n第三方扩展包通常需要这些能力（本机自带插件大多如此），因此这里降为「需确认」：你勾选后仍可安装。';
+// ⚠️ 策略必须与 plugin-loader 的 checkPluginTrust 一致（2026-12-06 审计 P2-2）：
+//   · generated（模型现写的）：fs / child_process / eval / 裸 fetch 等一律 block。
+//   · third-party（导入包 / 市场包 / 升级副本）：只有**加载器会放行的目标**
+//     （随包内置模块、config.trustedPlugins 里的目录）才允许把 fs / child_process /
+//     globalThis 等降为 confirm；普通第三方目标保持 block。
+//   原因：checkPluginTrust 对普通第三方的 DANGEROUS_MODULE / EVAL / 裸 fetch /
+//   动态 import 是硬拒绝，且不接收 forge 的 confirmIssues/票据。若 forge 仍按
+//   confirm 放行，用户点完确认只会得到"安装成功但永不加载"；更糟的是加载器报错
+//   会引导用户把这些目录加进 trustedPlugins，等于按提示扩大授权。
+//   `opts.loaderExempt` 由 forge/index.js 的 gateOpts() 根据升级目标是否内置 /
+//   trustedPlugins 传入；默认 false（最严）。
+//   · 不可降的：credential-read（读 config.json / apiKey）、process-exit（杀进程）、
+//     builtin-module-bypass、env-read、path-escape。
+const THIRD_PARTY_CONFIRM = new Set(['child-process', 'dangerous-import', 'global-alias', 'remote-code-import', 'cjs-escape', 'escaped-specifier']);
+// 这些规则被加载器硬拒绝：普通第三方/新装 draft 必须 block；只有 loaderExempt 目标
+// 才保留规则原本的 confirm 语义（内置/已信任模块的更新仍可人工确认后加载）。
+const LOADER_HARD_BLOCK = new Set([
+  'child-process', 'dangerous-import', 'global-alias',
+  'dynamic-eval', 'dynamic-import', 'dynamic-load-nonliteral',
+  'bare-fetch', 'remote-code-import', 'cjs-escape', 'escaped-specifier'
+]);
+const THIRD_PARTY_NOTE = '\n该目标不是随包内置、也不在 config.trustedPlugins 中，'
+  + '加载器会硬拒绝这类能力；因此这里直接阻断，勾选确认也无法让它加载。';
 
 function gateDanger(base, manifest, entryRel, opts) {
   const issues = [];
   const allowNetwork = opts.allowNetwork === true;
   const thirdParty = opts.profile === 'third-party';
+  const loaderExempt = opts.loaderExempt === true;
 
   // 只扫代码文件（.md/.txt 里的示例代码不该触发拦截）
   // 2026-11-19 修（修复轮复核）：scrubComments 改字符串感知逐字符扫描后比原正则
@@ -650,12 +776,22 @@ function gateDanger(base, manifest, entryRel, opts) {
   }
 
   for (const rule of DANGER_RULES) {
-    // 网络规则在"允许联网"时降级为 notice
+    // 网络规则在"允许联网"时降级为 notice（api.fetch 的页面提示）。
     let level = (rule.id === 'network' && allowNetwork) ? 'notice' : rule.level;
     let why = rule.why;
-    if (thirdParty && level === 'block' && THIRD_PARTY_CONFIRM.has(rule.id)) {
+    // 未受加载器豁免的目标：加载器会硬拒绝的能力在这里也 block，避免
+    // "install ok → 加载器拒绝" 的半安装/误授权链路。
+    if (!loaderExempt && LOADER_HARD_BLOCK.has(rule.id)) {
+      level = 'block';
+      if (thirdParty) why = `${rule.why}${THIRD_PARTY_NOTE}`;
+    } else if (thirdParty && loaderExempt && level === 'block' && THIRD_PARTY_CONFIRM.has(rule.id)) {
+      // 内置 / 已信任目标：加载器不会硬拒绝，保留"人工确认后可升级"的历史语义。
       level = 'confirm';
-      why = `${rule.why}${THIRD_PARTY_NOTE}`;
+      why = `${rule.why}\n该目标是内置模块或 config.trustedPlugins 目录，加载器会放行；`
+        + '但仍需你确认这类高危能力。';
+    } else if (rule.id === 'bare-fetch' && loaderExempt) {
+      // 内置/信任目标可以自己承担裸 fetch 的风险；普通目标已在上一个分支 block。
+      level = 'confirm';
     }
 
     // 全文级规则：check(fullText) —— 单看一行判断不了的模式（见 timer-leak 注释）
@@ -679,14 +815,26 @@ function gateDanger(base, manifest, entryRel, opts) {
     // 危险规则（尤其 block 档）若逐行 split('\n') 判定，跨行写法会被拆散而漏判：
     //   `import foo\n from 'node:fs'`、`process\n.env` 单行都不命中但 node --check 通过
     //   —— 旧实现因此放行，属 P1 绕过。全文判定用脱敏文本（去掉注释），详见 scrubComments。
-    const useFullText = rule.level === 'block';
+    const useFullText = level === 'block';
     for (const s of srcs) {
-      const fullHit = useFullText ? rule.re.test(s.scrubbed) : false;
-      // 惰性预计算：原文行数组 + 脱敏行数组（每文件一次，规则循环复用）
+      // 惰性预计算：原文行数组 + 脱敏行数组 + 归一化文本（每文件一次，规则循环复用）
       if (!s.lines) {
         s.lines = s.text.split('\n');
         s.scrubbedLines = s.lines.map((line) => scrubComments(line));
+        // 2026-12-05：反混淆归一化文本（与原文行数相同）。规则在脱敏原文与归一化文本上
+        //   各跑一遍、取并集 —— 归一化只会让被拆开 / 转义的字面量显形，不会让原文的命中变没。
+        s.norm = deobfuscateLiterals(s.text);
+        s.normLines = s.norm.split('\n');
+        // 标识符里的 \u / \x 转义（`fet\u0063h` / `proc\u0065ss`）与字面名字等价，
+        //   字符串归一化不会碰它们，单独解一份只用于检测。
+        s.scan = decodeIdentifierEscapes(s.norm);
+        s.scanLines = s.scan.split('\n');
       }
+      const fullHit = useFullText
+        ? (rule.re.test(s.scrubbed)
+          || (s.norm !== s.scrubbed && rule.re.test(s.norm))
+          || (s.scan !== s.scrubbed && rule.re.test(s.scan)))
+        : false;
       const lines = s.lines;
       let hit = null;
       for (let i = 0; i < lines.length; i++) {
@@ -694,7 +842,7 @@ function gateDanger(base, manifest, entryRel, opts) {
         // 2026-11-19 修：行尾去注释同样要字符串感知（原 /\/\/.*$/ 会把
         // 'http://x' 当成注释吞掉，与本轮 scrubComments 的缺陷同源）
         const code = s.scrubbedLines[i];
-        if (!rule.re.test(code)) continue;
+        if (!rule.re.test(code) && !rule.re.test(s.normLines[i] ?? '') && !rule.re.test(s.scanLines[i] ?? '')) continue;
         // 跳过明显的注释整行
         if (/^\s*(\/\/|\*|\/\*)/.test(line)) continue;
         hit = { line: i + 1, snippet: line.trim().slice(0, 160) };
@@ -997,9 +1145,35 @@ function gateEnv(base, manifest, entryRel, env) {
   return { ok: issues.every((i) => i.level !== 'block'), issues };
 }
 
+/**
+ * 找出第 9 层及更深的目录/文件（copyDir 的硬上限是 8 层，超过会抛错）。
+ * 返回第一个越界相对路径；没有返回空串。
+ */
+function findTooDeep(base) {
+  let hit = '';
+  const walk = (dir, depth) => {
+    if (hit) return;
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const fp = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        const next = depth + 1;
+        if (next > MAX_DRAFT_DIR_DEPTH) {
+          hit = path.relative(base, fp).replace(/\\/g, '/');
+          return;
+        }
+        walk(fp, next);
+        if (hit) return;
+      }
+    }
+  };
+  walk(base, 0);
+  return hit;
+}
+
 /** 列出草稿内所有文件（相对路径，正斜杠）。 */
-function listAll(base) {
-  const out = [];
+function listAll(base) {  const out = [];
   const walk = (dir, depth) => {
     if (depth > 8) return;
     let ents;

@@ -26,7 +26,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DATA_DIR } from './config.js';
+import { DATA_DIR, getConfig } from './config.js';
 import { SKILLS_DIR, PLUGINS_DIR, isBuiltinModuleDir } from './plugin-loader.js';
 import { buildZip } from './zip-build.js';
 import { parseZip } from './zip-install.js';
@@ -95,13 +95,21 @@ const DATA_CATEGORIES = [
  * 这里统一脱敏：数字身份换成稳定假 ID（保留可合并语义），昵称/正文里的
  * 可识别串掩码。只作用于导出副本，不动磁盘上的真实数据。
  * ───────────────────────────────────────────────────────────────────────── */
-const PII_NAME_KEYS = new Set(['senderName', 'name', 'nickname', 'selfName', 'who', 'remark', 'title', 'ownerName']);
+const PII_NAME_KEYS = new Set([
+  'senderName', 'name', 'nickname', 'selfName', 'who', 'remark', 'title', 'ownerName',
+  // 2026-12-06：提醒/表情/事件里常见但此前没枚举到的名字字段。
+  'operatorName', 'uploader', 'authorName', 'fromName', 'toName', 'createdByName'
+]);
 // 身份类字段：值无论 string 还是 number 都整体哈希（QQ 号 / 群号 / 消息 id）。
 // 注意不含本地自增 id、时间戳 ts —— 那些是结构元数据，脱敏会破坏会话排序与合并。
 const PII_ID_KEYS = new Set([
   'mid', 'messageId', 'senderId', 'userId', 'user_id', 'groupId', 'group_id',
-  'chatId', 'selfId', 'self_id', 'operatorId', 'targetId', 'atUserId', 'ownerId'
+  'chatId', 'selfId', 'self_id', 'operatorId', 'targetId', 'atUserId', 'ownerId',
+  // 2026-12-06：提醒条目的 createdBy 是机器人/创建者 QQ 号，不能因为不在旧名单就漏掉。
+  'createdBy', 'createdById', 'uploaderId', 'authorId', 'fromId', 'toId'
 ]);
+// URL/file/path 字段里的敏感 query：即使值里不含 5-12 位数字也要处理。
+const SENSITIVE_QUERY_KEY = /^(?:rkey|sign|signature|sig|token|access_token|auth|key|expires?|expire|timestamp|ts)$/i;
 // 自由文本字段：正文/印象/提醒内容，用文本正则掩码其中夹带的号码邮箱。
 const PII_TEXT_KEYS = new Set([
   'text', 'content', 'note', 'body', 'message', 'desc', 'description', 'title',
@@ -116,12 +124,94 @@ function stableAnonId(raw) {
   return `anon_${h}`;
 }
 
-/** 对一段自由文本做 PII 掩码（QQ号/手机号/邮箱/长数字）。 */
-function redactPiiText(text) {
-  return String(text ?? '')
+/**
+ * 从 memory 文件与 config.memberNotes 收集已知成员名，供导出正文脱敏用。
+ * 只在导出时跑一次；限制单文件大小，避免扫描异常大文件。
+ */
+const NAME_SCAN_MAX_BYTES = 2 * 1024 * 1024;
+function collectKnownNames() {
+  const names = new Set();
+  const add = (v) => {
+    const s = String(v ?? '').trim();
+    if (s.length < 2 || s.length > 40) return;   // 单字名字替换会误伤大量正常文本
+    if (/^\d+$/.test(s) || s === '[已脱敏]') return;
+    names.add(s);
+  };
+  try {
+    const notes = getConfig()?.memberNotes;
+    if (notes && typeof notes === 'object') {
+      for (const v of Object.values(notes)) {
+        if (typeof v === 'string' || typeof v === 'number') add(v);
+      }
+    }
+  } catch { /* 配置读不到不影响其余脱敏 */ }
+  const walk = (dir, depth) => {
+    if (depth > 4) return;
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of ents) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) { walk(p, depth + 1); continue; }
+      if (!e.isFile() || !/\.json$/i.test(e.name)) continue;
+      try {
+        if (fs.statSync(p).size > NAME_SCAN_MAX_BYTES) continue;
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+        if (!parsed || typeof parsed !== 'object') continue;
+        add(parsed.name);
+        if (Array.isArray(parsed.aliases)) for (const a of parsed.aliases) add(a);
+        if (Array.isArray(parsed.impressions)) for (const i of parsed.impressions) add(i?.target);
+      } catch { /* 单个坏文件跳过 */ }
+    }
+  };
+  walk(path.join(DATA_DIR, 'memory'), 0);
+  return names;
+}
+
+/** 清掉 URL 中可能仍有效的签名 query / userinfo；无敏感项时原样返回。 */
+function redactUrlLike(value) {
+  const s = String(value ?? '');
+  const looksLikeUrl = /^[a-z][a-z0-9+.-]*:\/\//i.test(s);
+  if (!s.includes('?') && !looksLikeUrl) return s;
+  try {
+    const u = new URL(s);
+    let changed = false;
+    if (u.username || u.password) { u.username = ''; u.password = ''; changed = true; }
+    for (const k of [...u.searchParams.keys()]) {
+      if (!SENSITIVE_QUERY_KEY.test(k)) continue;
+      u.searchParams.set(k, '***');
+      changed = true;
+    }
+    return changed ? u.toString() : s;
+  } catch {
+    // 不是标准 URL（本地路径里出现 ? 等）：只保留问号前的部分。
+    return s.includes('?') ? `${s.split('?')[0]}?[已脱敏]` : s;
+  }
+}
+
+/** 对一段自由文本做 PII 掩码（QQ号/手机号/邮箱/长数字/@昵称/已知成员名）。 */
+function redactPiiText(text, names = null) {
+  let out = String(text ?? '')
     .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, '[邮箱]')                 // 邮箱
     .replace(/1[3-9]\d{9}/g, '[手机号]')                            // 中国大陆手机号
     .replace(/\b[1-9]\d{4,11}\b/g, (m) => stableAnonId(m));         // QQ号/群号等长数字
+  // 正文里夹带的 URL 同样可能带 rkey/sign/token；导出副本里先清 query/userinfo。
+  out = out.replace(/https?:\/\/[^\s"'<>]+/gi, (u) => redactUrlLike(u));
+  // @昵称：不依赖名单，先整体掩码，避免“@某个没进 memory 的人”继续带名字。
+  out = out.replace(/@[^\s，,。！？!?；;:：、]{1,24}/g, '@[已脱敏]');
+  if (names && names.size) {
+    // 长名字优先，避免“张三丰”先被“张三”截断；用单次正则替代逐名字 split/join，
+    // 防止大群（几千成员）导出时对整段正文做几千次字符串复制。
+    const list = [...names]
+      .filter((n) => n.length >= 2 && !/[\r\n]/.test(n))
+      .sort((a, b) => b.length - a.length);
+    if (list.length) {
+      try {
+        const escaped = list.map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        out = out.replace(new RegExp(escaped.join('|'), 'g'), '[已脱敏]');
+      } catch { /* 名单含异常字符时退回不替换，避免导出失败 */ }
+    }
+  }
+  return out;
 }
 
 /**
@@ -131,7 +221,7 @@ function redactPiiText(text) {
  *   · 文本字段 → 掩码其中夹带的号码/邮箱；
  *   · 其他字段（ts / 本地 id / 计数等）→ 原样保留，绝不破坏会话结构。
  */
-export function redactPiiValue(value, key = '') {   // 2026-11-27：导出以便脱敏行为测试
+export function redactPiiValue(value, key = '', names = null) {   // 2026-11-27：导出以便脱敏行为测试
   if (value == null) return value;
   // 2026-11-27 修（P1 隐私）：消息文件顶层是 { chatKey: 'group:1000000001', ... }，
   // chatKey 不在原 PII_ID_KEYS 里 —— 导出整包时群号会原样带出去，和 UI
@@ -146,9 +236,9 @@ export function redactPiiValue(value, key = '') {   // 2026-11-27：导出以便
   // 群号（如 gchatpic_new/1000000002/1000000003-...）和带 rkey 的下载地址。
   // 这些数字无法像 chatKey 那样“换假 ID 后仍有意义”—— 改了 URL 就打不开，
   // 留着又泄漏身份。脱敏副本里直接清空，保留 kind 等结构字段。
-  if (/(url|file|path)$/i.test(key)
-      && typeof value === 'string' && /\d{5,12}/.test(value)) {
-    return '';
+  // 2026-12-06：不含 QQ/群号数字的 URL 仍可能带 rkey/sign/token，统一清掉 query。
+  if (/(url|file|path)$/i.test(key) && typeof value === 'string') {
+    return /\d{5,12}/.test(value) ? '' : redactUrlLike(value);
   }
   // 2026-11-27 修（P1 隐私）：表情配置（stickers.json）里的 id/resId 形如
   // `1000000005_0_0_...`，开头是添加者 QQ 号；url/localFile 还带本机用户目录。
@@ -164,21 +254,26 @@ export function redactPiiValue(value, key = '') {   // 2026-11-27：导出以便
   if (key === 'key' && typeof value === 'string' && /^(group|private):\d+$/.test(value)) {
     return value.replace(/\d{5,12}/g, (m) => stableAnonId(m));
   }
-  if (PII_NAME_KEYS.has(key)) return typeof value === 'string' ? '[已脱敏]' : value;
+  if (PII_NAME_KEYS.has(key)) {
+    // 名字字段本身是数字（如 uploader: 10001）时按身份哈希，不能原样带出。
+    return typeof value === 'string'
+      ? '[已脱敏]'
+      : (typeof value === 'number' ? stableAnonId(value) : value);
+  }
   if (typeof value === 'string' || typeof value === 'number') {
     if (PII_ID_KEYS.has(key)) return stableAnonId(value);
-    if (PII_TEXT_KEYS.has(key)) return redactPiiText(value);
+    if (PII_TEXT_KEYS.has(key)) return redactPiiText(value, names);
     return value;
   }
   if (typeof value !== 'object') return value;
-  if (Array.isArray(value)) return value.map((v) => redactPiiValue(v, key));
+  if (Array.isArray(value)) return value.map((v) => redactPiiValue(v, key, names));
   const out = {};
-  for (const [k, v] of Object.entries(value)) out[k] = redactPiiValue(v, k);
+  for (const [k, v] of Object.entries(value)) out[k] = redactPiiValue(v, k, names);
   return out;
 }
 
 /** 把导出用的文件内容脱敏：JSON 文件解析后递归处理，非 JSON 退回文本掩码。 */
-function redactBundleFile(abs, rel) {
+function redactBundleFile(abs, rel, names = null) {
   let raw;
   // 2026-11-29（静默失败专项）：读失败原来返回空 Buffer —— 导出包里多出一个 0 字节
   //   的同名文件，看起来"导出成功"，实际那份数据全丢。改为抛出，由调用方跳过并计数。
@@ -187,10 +282,10 @@ function redactBundleFile(abs, rel) {
   if (/\.json$/i.test(rel)) {
     try {
       const parsed = JSON.parse(raw);
-      return Buffer.from(`${JSON.stringify(redactPiiValue(parsed), null, 2)}\n`, 'utf8');
+      return Buffer.from(`${JSON.stringify(redactPiiValue(parsed, '', names), null, 2)}\n`, 'utf8');
     } catch { /* 落到文本掩码 */ }
   }
-  return Buffer.from(redactPiiText(raw), 'utf8');
+  return Buffer.from(redactPiiText(raw, names), 'utf8');
 }
 
 /** 文件名/路径里若含长数字（群号、QQ号文件名），也换成假 ID。 */
@@ -221,9 +316,22 @@ function walkFiles(root, { limit = BUNDLE_MAX_FILES, maxTotal = BUNDLE_MAX_TOTAL
   //   直接 return/continue 静默丢弃，包和 bundle.json 都不声明，接收端以为拿到了全量。
   //   现在把被截断的计数挂在返回数组上（普通调用方照常按数组用），由 exportBundle
   //   汇总写进 manifest 与返回值。
-  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
+  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0, byDepth: 0 };
+  // 只数文件，不读内容：用于“文件数已满后剩余目录子树”的截断计数。
+  const countFiles = (dir, depth) => {
+    if (depth > 10) return 0;
+    let ents = [];
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+    let n = 0;
+    for (const e of ents) {
+      if (e.isDirectory()) {
+        if (!SKIP_DIR.has(e.name)) n += countFiles(path.join(dir, e.name), depth + 1);
+      } else if (e.isFile() && !SKIP_FILE.has(e.name)) n += 1;
+    }
+    return n;
+  };
   const walk = (dir, depth) => {
-    if (depth > 10) return;
+    if (depth > 10) { truncated.byDepth += 1; return; }
     let ents = [];
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     // 确定性遍历：打包内容顺序稳定，也让"超限后仍收小文件"的行为可复现/可测。
@@ -231,7 +339,11 @@ function walkFiles(root, { limit = BUNDLE_MAX_FILES, maxTotal = BUNDLE_MAX_TOTAL
     for (const e of ents) {
       if (out.length >= limit) {
         // 文件数已满：剩余候选文件逐个计入截断（目录本身不算文件，其内容不再递归）。
-        if (!e.isDirectory()) truncated.byFileCount += 1;
+        if (e.isDirectory()) {
+          if (!SKIP_DIR.has(e.name)) truncated.byFileCount += countFiles(path.join(dir, e.name), depth + 1);
+        } else {
+          truncated.byFileCount += 1;
+        }
         continue;
       }
       const abs = path.join(dir, e.name);
@@ -317,7 +429,7 @@ export function listBundleOptions() {
     let files = 0;
     let bytes = 0;
     // 2026-11-25 修（审计 #17）：把截断计数暴露给界面（bundle.js 内即可，不需改 UI 文件）。
-    const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
+    const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0, byDepth: 0 };
     for (const d of c.dirs) {
       const list = walkFiles(path.join(DATA_DIR, d));
       files += list.length;
@@ -349,12 +461,17 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
   if (!picked.size && !dataKeys.size) {
     return { ok: false, error: '没有勾选任何内容（至少选一个扩展或一类数据）' };
   }
+  // 2026-12-06：只在确实导出含正文的数据时才收集成员名，避免无谓扫盘。
+  const knownNames = (dataKeys.has('messages') || dataKeys.has('memory')
+    || dataKeys.has('reminders') || dataKeys.has('stickers'))
+    ? collectKnownNames()
+    : null;
 
   const entries = [];
   const manifestModules = [];
   let dataFiles = 0;
   // 2026-11-25 修（审计 #17）：汇总各目录 walkFiles 的截断计数，写进 manifest 与返回值。
-  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 };
+  const truncated = { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0, byDepth: 0 };
   const noteTruncation = (list) => {
     if (!list?.truncated) return;
     for (const k of Object.keys(truncated)) truncated[k] += Number(list.truncated[k]) || 0;
@@ -403,7 +520,7 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
         try {
           entries.push({
             name: `data/${d}/${needRedact ? redactBundlePath(f.rel) : f.rel}`,
-            data: needRedact ? redactBundleFile(f.abs, f.rel) : fs.readFileSync(f.abs)
+            data: needRedact ? redactBundleFile(f.abs, f.rel, knownNames) : fs.readFileSync(f.abs)
           });
           n += 1;
           bytes += f.bytes;
@@ -421,7 +538,7 @@ export function exportBundle({ modules = [], data = [], note = '', appVersion = 
         // 添加者 QQ 号与本机用户目录 —— 三类都必须脱敏。
         const needRedact = ['reminders', 'usage', 'stickers'].includes(cat.key);
         try {
-          entries.push({ name: `data/${f}`, data: needRedact ? redactBundleFile(abs, f) : fs.readFileSync(abs) });
+          entries.push({ name: `data/${f}`, data: needRedact ? redactBundleFile(abs, f, knownNames) : fs.readFileSync(abs) });
           n += 1;
           bytes += st.size;
         } catch (e) {
@@ -524,6 +641,11 @@ function pruneImportRoot(keep = 5) {
 export function inspectBundle({ filePath = '', buffer = null } = {}) {
   let p = String(filePath || '').trim();
   let buf = buffer;
+  // 外部路径（桌面端选择/拖放）的包：先读入内存并完成全部校验，最后才复制到
+  // import-bundles 留档。旧实现是“先 copyFileSync 再解析”，任何非 zip / 无
+  // bundle.json 的误选都会在 data/import-bundles 留下一个最多 256MB 的副本，
+  // 且失败路径永远不清理 —— 反复点错即可把磁盘填满。
+  let externalSource = false;
   if (!Buffer.isBuffer(buf)) {
     if (!p) return { ok: false, error: '缺少包文件路径' };
     // 2026-11-28 修（P2）：不接受 UNC / 设备路径 —— Windows 上 realpath/stat 会
@@ -538,26 +660,16 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
     try { real = fs.realpathSync(abs); }
     catch { return { ok: false, error: '文件不存在或不可读' }; }
     if (!READ_ROOTS().some((root) => pathWithin(real, root))) {
-      // ⚠️ 2026-11-22 修（P1-23）：桌面端「选择 zip 文件」/拖放拿到的是用户
-      //   任意目录下的真实路径，旧实现一律以"不在允许目录"拒绝 —— 而 UI 又没有
-      //   把文件复制进 data/exports 的入口，等于整包导入在桌面端只能手工搬文件。
-      //   这里先把文件复制到受控的 import-bundles/（与解包临时区同一根），
-      //   再走原读取链路；仍然不接受直接读任意路径，边界保持不变。
+      // 2026-11-22 修（P1-23）：桌面端「选择 zip 文件」/拖放拿到的是用户
+      //   任意目录下的真实路径。现在先只做大小/普通文件校验并读入内存，
+      //   等 bundle.json / 格式全部验证通过后才落一份 manual-*.zip 留档。
       let st0 = null;
       try { st0 = fs.statSync(real); } catch { return { ok: false, error: '文件不存在或不可读' }; }
       if (!st0.isFile()) return { ok: false, error: '文件不存在或不是普通文件' };
       if (st0.size > MAX_BUNDLE_ZIP_BYTES) {
         return { ok: false, error: `包体积 ${(st0.size / 1048576).toFixed(1)}MB 超过上限 ${Math.round(MAX_BUNDLE_ZIP_BYTES / 1048576)}MB` };
       }
-      try {
-        fs.mkdirSync(IMPORT_ROOT, { recursive: true });
-        const copied = path.join(IMPORT_ROOT,
-          `manual-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.zip`);
-        fs.copyFileSync(real, copied);
-        real = fs.realpathSync(copied);
-      } catch (error) {
-        return { ok: false, error: `复制包文件到导入目录失败：${error?.message ?? error}` };
-      }
+      externalSource = true;
     }
     let st = null;
     try { st = fs.statSync(real); } catch { /* 不存在 */ }
@@ -569,6 +681,10 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
     p = real;
   }
   if (!buf.length) return { ok: false, error: '包是空的' };
+  // stat 与 readFile 之间文件仍可能被替换/增长；以实际读到的字节再复核一次上限。
+  if (buf.length > MAX_BUNDLE_ZIP_BYTES) {
+    return { ok: false, error: `包体积 ${(buf.length / 1048576).toFixed(1)}MB 超过上限 ${Math.round(MAX_BUNDLE_ZIP_BYTES / 1048576)}MB` };
+  }
 
   let entries = [];
   try {
@@ -669,6 +785,21 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
     scan = { ok: true, messages: [], memory: { available: false, chats: [] }, stats: [], excluded: [] };
   }
 
+  // 外部来源的包在全部校验、解包完成后再留档；校验失败时不会产生任何副本。
+  // 复制失败不阻断接收（副本只是留档），但半截文件要删掉。
+  if (externalSource) {
+    let copied = '';
+    try {
+      fs.mkdirSync(IMPORT_ROOT, { recursive: true });
+      copied = path.join(IMPORT_ROOT,
+        `manual-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}.zip`);
+      fs.writeFileSync(copied, buf);
+      p = copied;
+    } catch (error) {
+      if (copied) { try { fs.rmSync(copied, { force: true }); } catch { /* ignore */ } }
+      logger.warn('bundle', `外部包留档失败（不影响本次接收）：${String(error?.message ?? error)}`);
+    }
+  }
   pruneImportRoot();
   logger.info('bundle', `接收整包：${p || '(upload)'} → ${bundleId}（${modules.length} 个扩展 / ${files} 个文件 / ${(bytes / 1024).toFixed(0)}KB）`);
   return {
@@ -684,7 +815,7 @@ export function inspectBundle({ filePath = '', buffer = null } = {}) {
       // 2026-11-29（BACKUP-3）：bundle.json 里如实写了导出时被上限截断的文件数，
       // 但这里此前只挑了几个字段，把 truncated 丢了 —— 接收端 UI 拿不到，
       // 无法提示"这个包不完整"。原样带回（老包没有该字段则用全零兜底）。
-      truncated: manifest.truncated || { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0 }
+      truncated: manifest.truncated || { byFileCount: 0, byTotalBytes: 0, byLargeFile: 0, byDepth: 0 }
     },
     modules,
     data: (manifest.data || []).map((d) => ({

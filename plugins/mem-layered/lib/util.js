@@ -30,6 +30,50 @@ export function readJson(file, fallback = null) {
 }
 
 /**
+ * 严格读 JSON：区分「文件不存在」与「读取/解析失败」。
+ * 2026-12-04：巩固逻辑需要知道这一点 —— 瞬时 EBUSY/EPERM 若被当成"块不存在"，
+ * 会用只含新消息的块覆盖旧块，历史碎片永久丢失。
+ */
+export function readJsonStrict(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { ok: true, value: null, missing: true };
+    return { ok: false, value: null, error: String(error?.message ?? error), code: String(error?.code || '') };
+  }
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  try {
+    const parsed = JSON.parse(text);
+    return { ok: true, value: parsed === undefined ? null : parsed };
+  } catch (error) {
+    // parseError 与 IO 错误必须分开：前者是坏档（可隔离），后者是瞬时占用（绝不能覆盖）。
+    return {
+      ok: false,
+      value: null,
+      error: String(error?.message ?? error),
+      code: 'PARSE',
+      parseError: true
+    };
+  }
+}
+
+/**
+ * 坏档隔离：把无法解析的 JSON 改名保留，避免下一次启动/写回直接覆盖证据。
+ * 仅在 **解析失败** 时调用；EBUSY/EACCES/EPERM 等 IO 错误不能隔离（文件本身可能是好的，
+ * 隔离反而会把“暂时打不开”变成“永久改名”）。
+ */
+export function quarantineFile(file, label = 'corrupt') {
+  try {
+    const target = `${file}.${label}-${Date.now()}`;
+    fs.renameSync(file, target);
+    return target;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 原子写：先写临时文件再 rename。
  * 崩溃/断电时最坏是留下一个 .tmp，永远不会出现"半截 JSON 把索引写坏"。
  */

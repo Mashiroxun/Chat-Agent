@@ -1,0 +1,388 @@
+/* ================================================================
+   11-a11y-fixes.css — 2026-12-10 可访问性/一致性修复层
+   ----------------------------------------------------------------
+   本文件只做「有证据的修复」，不重排原有布局：
+     · 强调色文字 / 选中态文字 / 主按钮与顶栏白字对比度
+     · 输入框默认边界、卡片路径文字、列表头按钮
+     · 表单错误提示、屏幕阅读器专用文本、reduce 下的延迟归零
+   加载顺序：必须排在 01–10 与 desktop-pet-panel 之后，靠源顺序覆盖。
+   ================================================================ */
+
+/* ── 1. 强调色文字角色 ─────────────────────────────────────────────
+   --accent 继续做填充/描边；文字统一走 --accent-text / --sel-text。
+   深色：--accent-text #7fb0ff（card 6.95:1）
+   浅色：--accent-text #1f5aa8（白底 6.80:1）
+   --sel-text：深色选中底 6.67:1，浅色选中底 6.03:1。 */
+.ut-link,
+.nav-btn.nav-btn-primary,
+.nav-btn.nav-btn-market,
+.session-activity,
+.filter-chip.on,
+.status-running,
+.freq-high,
+.list-more.can-load,
+.archive-table .w.self {
+  color: var(--accent-text);
+}
+
+#tabs .nav-item.active {
+  color: var(--sel-text-on-white);
+}
+
+/* 2026-12-10：按用户偏好，顶栏完全回到原版：
+   亮蓝渐变 + 白字、白色胶囊选中、白色窗口图标、原版白色 hover 蒙层。 */
+#topbar {
+  color: #fff;
+}
+.brand {
+  color: #fff;
+}
+.brand::before {
+  color: var(--topbar-2);
+}
+.brand-sub {
+  background: rgba(255, 255, 255, .18);
+  color: rgba(255, 255, 255, .92);
+}
+#tabs .nav-item:not(.active) {
+  color: rgba(255, 255, 255, .94);
+}
+#tabs .nav-item:not(.active):hover {
+  background: rgba(255, 255, 255, .16);
+  color: #fff;
+}
+#tabs .nav-btn {
+  background: rgba(255, 255, 255, .15);
+  color: rgba(255, 255, 255, .95);
+}
+#tabs .nav-btn:hover {
+  background: rgba(255, 255, 255, .28);
+  color: #fff;
+}
+.tab:not(.active) {
+  color: rgba(255, 255, 255, .94);
+}
+.tab.active {
+  color: var(--pcl-sel);
+}
+.tab:not(.active):hover {
+  background: rgba(255, 255, 255, .16);
+  color: #fff;
+}
+.win-btn {
+  color: rgba(255, 255, 255, .92);
+}
+.win-btn:not(.win-btn-close):hover {
+  background: rgba(255, 255, 255, .18);
+  color: #fff;
+}
+.win-btn:not(.win-btn-close):active {
+  background: rgba(255, 255, 255, .28);
+  color: #fff;
+}
+/* 全屏页头（与顶栏同一渐变）恢复白字 */
+.bp-head,
+.bp-title,
+.bp-back,
+.bp-win .bp-min,
+.bp-win .bp-max,
+.bp-x {
+  color: #fff;
+}
+.bp-crumb {
+  color: rgba(255, 255, 255, .72);
+}
+.bp-back:hover,
+.bp-win .bp-min:hover,
+.bp-win .bp-max:hover {
+  background: rgba(255, 255, 255, .16);
+  color: #fff;
+}
+.bp-x:hover {
+  color: #fff;
+}
+/* 亮蓝底上的焦点环：白环 + 暗色外晕（原版） */
+#tabs .nav-item:focus-visible,
+#tabs .nav-btn:focus-visible,
+.bp-back:focus-visible,
+.bp-win button:focus-visible {
+  outline: 2px solid #fff;
+  box-shadow: 0 0 0 4px rgba(0, 0, 0, .35);
+}
+
+.sn-item.on .sn-t,
+.settings-menu-item.active,
+.session-item.selected .session-chat,
+.chat-item.selected .chat-item-title,
+.bp-nav.on .bp-nav-t,
+.bp-act.on,
+.bp-act.on .su-ext-n,
+.bp-row.on .bp-rt {
+  color: var(--sel-text);
+}
+
+.sn-item.on .sn-logo {
+  stroke: var(--sel-text);
+}
+
+.mod-flt--src.on,
+.mod-flt--src.on .mod-flt-n {
+  color: var(--accent-text);
+}
+
+/* 实心强调底 + 白字的组件：暗色下 --accent #3d8bfd 配白字只有 3.33:1，
+   统一改用 --accent-fill #2b6bc9（5.19:1）。这些多为选中态 / 步骤号 / 用户气泡。 */
+.mod-flt-ind,
+.usage-seg-ind,
+.tier-btn.on,
+.ac-group-btn.active,
+.ub-tabs .btn.btn-primary,
+.usage-days .btn.btn-primary,
+.usage-ctrl .btn.btn-primary,
+.up-metric .btn.btn-primary,
+.doctor-triage-filter.is-on,
+.conn-steps li.is-current .conn-step-dot,
+.conn-step-no,
+.ob-step.done .ob-step-dot,
+.mcard-gear:hover,
+.mcard-folder:hover,
+.doctor-turn.is-user .doctor-bubble,
+.auto-btn {
+  background-color: var(--accent-fill);
+  border-color: var(--accent-fill);
+}
+/* 红/绿实心徽章：暗色下 --red/--green 很亮，白字只有 2.9/1.7:1。
+   改用加深的实心底，白字 5.4–6.5:1；状态文字仍用原来的亮色。 */
+.unread-pill,
+.bl-global-toggle.on,
+.tool-dep-warn,
+.tool-card.disabled .tool-checkbox-box,
+.mcard-del:hover:not(:disabled) {
+  background-color: var(--danger-fill);
+  border-color: var(--danger-fill);
+}
+.tool-card.enabled .tool-checkbox-box {
+  background-color: var(--success-fill);
+  border-color: var(--success-fill);
+}
+.bp-add-item.on .bp-add-mark {
+  background-color: var(--accent-fill);
+  border-color: var(--accent-fill);
+}
+/* 淡色语义底上的同色文字：原 13–22% 淡底会把对比度压到 3.4–4.4。
+   这里统一换成语义淡底专用文字色（对各自淡底 ≥4.5）。 */
+.freq-medium,
+.session-meta .session-retry-btn,
+.session-meta .session-retry-btn:hover,
+.mem-card-avatar,
+.mem-card-count,
+.mem-id-avatar,
+.ps-badge,
+.sel-opt.selected,
+.auto-step-no,
+.uc-bar-row.top .uc-rank,
+.set-guide .sg-step,
+.cc-running,
+.seg button.on,
+.seg button.active,
+.sr-badge,
+.sr-tag--opt,
+.su-tag,
+.ob-logo,
+.dp-alert,
+.h2-help:hover,
+.h3-help:hover {
+  color: var(--accent-soft-fg);
+}
+.ps-badge-warn {
+  color: var(--warning-soft-fg);
+}
+/* 重试按钮 hover 原把 accent 淡底从 22% 提到 34%，文字对比会掉到 4.2；
+   保持 22% 底，用描边加深表达 hover。 */
+.session-meta .session-retry-btn:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.status-done {
+  color: var(--success-soft-fg);
+}
+.status-error {
+  color: var(--danger-soft-fg);
+}
+.status-waiting,
+.status-aborted {
+  color: var(--warning-soft-fg);
+}
+.status-noreply {
+  color: var(--muted-soft-fg);
+}
+/* 非淡底的卡片/次级面文字：走 --accent-text */
+.doctor-chip,
+.forge-mode.is-active {
+  color: var(--accent-text);
+}
+/* 档位刻度不是实心底，白字会落在浅色渐变上；恢复正文色 */
+.tier-seg.on {
+  color: var(--text);
+}
+/* 选中筛选计数：原 72% 白在蓝底只有 3.5:1 */
+.mod-flt.on .mod-flt-n {
+  color: #fff;
+}
+
+/* ── 2. 输入控件默认边界 ─────────────────────────────────────────────
+   原始 --line 7% / --line-str 15% 对输入底只有 1.23–1.61:1。
+   --line-control：暗 35% 白 ≈3.22:1，亮 45% 黑 ≈3.31:1。 */
+.field input[type='text'],
+.field input[type='password'],
+.field input[type='number'],
+.field input[type='time'],
+.field select,
+.field textarea,
+input[type='text'],
+input[type='number'],
+input[type='password'],
+input[type='search'],
+input[type='time'],
+input[type='url'],
+input[type='email'],
+textarea,
+select,
+.fi-adapt-input,
+.mig-input,
+.fix-input,
+.fix-card textarea,
+.doctor-cfg-row input[type='text'],
+.doctor-cfg-row input[type='password'] {
+  border-color: var(--line-control);
+}
+
+/* 输入框焦点：1px 边框之外再补 2px 焦点环（键盘用户更容易定位） */
+.field input:focus-visible,
+.field textarea:focus-visible,
+.field select:focus-visible,
+input[type='text']:focus-visible,
+input[type='number']:focus-visible,
+input[type='password']:focus-visible,
+input[type='search']:focus-visible,
+input[type='time']:focus-visible,
+input[type='url']:focus-visible,
+input[type='email']:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* ── 3. 卡片路径 / 列表头 ────────────────────────────────────────────
+   .mcard-dir 原为 11px + opacity .7，有效对比 3.37:1；改为不透明 --fg-dim。 */
+.mcard-dir {
+  color: var(--fg-dim);
+  opacity: 1;
+}
+
+/* 列表头按钮原 20px/11px；抬到 24px 以满足 WCAG 2.5.8 最小目标。
+   注意：视觉仍紧凑，左右 padding 不变。 */
+.list-head-btn {
+  height: 24px;
+  font-size: 11.5px;
+}
+.list-head-btn:hover {
+  color: var(--fg);
+  border-color: var(--line-str);
+}
+.list-head-btn--danger:hover,
+.list-head-btn--danger:active {
+  color: var(--red);
+  border-color: var(--red);
+}
+.list-head-btn--danger:active {
+  background: var(--layer-2);
+}
+
+/* 全屏页快捷操作里的“清理”按钮：同一套危险语义 */
+.bp-act--danger:hover,
+.bp-act--danger:focus-visible {
+  color: var(--red);
+}
+
+/* 群发 / 清空在拉取期间的可见加载态（qaBtnBusy 对无子元素按钮会插 spinner） */
+.list-head-btn.is-loading .btn-spin {
+  display: inline-block;
+}
+.list-head-btn.is-loading,
+.list-head-btn.is-loading:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+.bp-act.is-loading {
+  opacity: .65;
+  cursor: progress;
+}
+.bp-act.is-loading::after {
+  content: '';
+  width: 12px;
+  height: 12px;
+  flex: none;
+  margin-left: 6px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+
+/* ── 4. 表单错误提示 ────────────────────────────────────────────────
+   校验失败时由 qaFieldError 插入；role=alert + aria-describedby。 */
+.qa-field-error {
+  margin-top: 4px;
+  color: var(--red);
+  font-size: var(--fs-200);
+  line-height: 1.5;
+}
+.field input[aria-invalid='true'],
+.field textarea[aria-invalid='true'],
+.field select[aria-invalid='true'],
+input[aria-invalid='true'],
+textarea[aria-invalid='true'],
+select[aria-invalid='true'] {
+  border-color: var(--red);
+}
+
+/* ── 5. 屏幕阅读器专用文本 ──────────────────────────────────────────
+   键盘排序播报等使用；不占视觉空间。 */
+.qa-sr-only {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0 0 0 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+}
+
+/* ── 6. 减少动态效果：所有 stagger 延迟归零 ─────────────────────────
+   01-base 的通配符只压 duration，不压 animation-delay；这里用 !important
+   覆盖 JS 写在 .mcard 上的内联 animationDelay。 */
+@media (prefers-reduced-motion: reduce) {
+  .mk-card,
+  .mcard,
+  .usage-insight-card,
+  .usage-card-panel,
+  .usage-attrib,
+  .settings-pane > *,
+  .set-card,
+  .view.qa-sub-enter .mk-card,
+  .view.qa-cards-enter .mcard {
+    animation-delay: 0ms !important;
+  }
+}
+
+/* ── 7. 启动遮罩焦点 ────────────────────────────────────────────────
+   overlay 自己接收初始焦点；不显示焦点环，避免开机第一帧出现方框。 */
+#loading-overlay {
+  outline: none;
+}
+#loading-overlay:focus-visible {
+  outline: none;
+}

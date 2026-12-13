@@ -19,10 +19,17 @@ let dpPollErrorHint = '';
  */
 let dpRestarting = false;
 let dpObservePending = false;
+/* 2026-12-08：状态条每轮轮询都会重建 innerHTML；记住上一次的值，只给真正变化的
+   那一段加一次淡入，避免整条每几秒闪一下。 */
+let dpStatusPrev = null;
+let dpStatusPrevProblems = null;
 let dpLibraryKey = '';
 let dpPreviewController = null;
 const dpPreviewCache = new Map();
 const dpDirtySections = new Set();
+// 每个分区的编辑版本：保存/切换角色时快照一份，回填时只碰版本没变的分区，
+// 避免在 await 期间用户继续输入的内容被服务端旧快照覆盖。
+const dpSectionVersions = { display: 0, motion: 0, companion: 0 };
 const dpQ = (s) => document.querySelector(s);
 const dpQa = (s, root = document) => [...root.querySelectorAll(s)];
 const dpEsc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -299,11 +306,55 @@ function dpStopSpy() {
   if (dpSpy) { dpSpy.disconnect(); dpSpy = null; }
 }
 
+// 2026-12-04（A2）：显示/隐藏原先有两个入口且行为不一致 —— 页头按钮即时生效，
+//   页内复选框却走"草稿 + 保存"。用户在页内勾上以为生效了，其实还要再点保存；
+//   点页头按钮又和复选框状态对不上，两个入口互相打脸。
+//   现在页内复选框也走即时命令：后端 normalizeSettings(patch, base) 是合并语义，
+//   只传 visible 不会动其它字段；失败时回滚勾选，不让界面留下错误状态。
+async function dpSetVisibleImmediate(want) {
+  const box = dpQ('#dp-visible');
+  const head = dpQ('#dp-toggle-visible');
+  if (dpBusy) { if (box) box.checked = !want; return; }
+  if (!dpData || (head && head.disabled)) {
+    if (box) box.checked = !want;
+    dpHint('桌面伙伴运行时不可用，暂时无法切换显示状态。', true);
+    return;
+  }
+  dpBusy = true;
+  if (head) head.disabled = true;
+  try {
+    await dpRequest('settings', { settings: { visible: want } });
+    await dpRefresh();
+    const b2 = dpQ('#dp-visible');
+    if (b2) b2.checked = !!dpData.settings.visible;
+    dpHint(dpData.settings.visible ? '桌宠已显示。' : '桌宠已隐藏，可随时在此恢复。');
+  } catch (e) {
+    const b2 = dpQ('#dp-visible');
+    if (b2) b2.checked = !want;
+    dpHint(e?.message || String(e), true);
+  } finally {
+    dpBusy = false;
+    const h2 = dpQ('#dp-toggle-visible');
+    if (h2 && h2.isConnected) h2.disabled = false;
+    dpRenderDynamic();
+  }
+}
+
 function dpInputChanged(event) {
   const target = event.target;
+  // 2026-12-04（A2）：显示开关即时生效，不参与草稿保存。
+  //   ⚠️ checkbox 点击会**同时**触发 input 与 change，两者都绑了本函数 ——
+  //   只在 change 上执行，否则会发两次请求、第二次把状态又翻回去。
+  if (target.id === 'dp-visible') {
+    if (event.type === 'change') dpSetVisibleImmediate(!!target.checked);
+    return;
+  }
   if (target.id === 'dp-provider') dpFillAiModelOptions(target.value, '');
   const section = target.closest('[data-dp-section]')?.dataset.dpSection;
-  if (section) dpDirtySections.add(section);
+  if (section) {
+    dpDirtySections.add(section);
+    dpSectionVersions[section] = dpSectionVersion(section) + 1;
+  }
   dpUpdateOutputs();
   dpUpdateDirty();
   if (target.id === 'dp-provider' || target.id === 'dp-ai-model') dpUpdateVisionNote();
@@ -326,6 +377,38 @@ function dpUpdateDirty() {
     const item = dpSelectedAi();
     observe.disabled = dpBusy || dpObservePending || !!dpData?.runtime?.observing || dpDirtySections.has('companion') || !item || item.vision === 'no' || item.configured === false || !dpData?.runtime?.hostAvailable || dpData?.runtime?.active === false;
     observe.title = dpDirtySections.has('companion') ? '请先保存陪伴设置' : '';
+  }
+}
+
+function dpSectionVersion(section) {
+  return Number(dpSectionVersions[section]) || 0;
+}
+
+/** 保存/切换请求发出前拍快照；回填时版本变了就跳过该分区。 */
+function dpCaptureSectionVersions(sections) {
+  const out = {};
+  for (const section of sections || []) out[section] = dpSectionVersion(section);
+  return out;
+}
+
+/**
+ * 保存/切换角色期间禁用该分区的表单控件（input/select/textarea）。
+ * 只记录原本 disabled 的控件，恢复时还原原状，避免把业务上本就禁用的控件
+ * （例如不支持看图的模型下拉）错误地启用。
+ */
+function dpSetSectionsDisabled(sections, disabled) {
+  for (const section of sections || []) {
+    const root = document.querySelector(`[data-dp-section="${section}"]`);
+    if (!root) continue;
+    for (const el of root.querySelectorAll('input, select, textarea')) {
+      if (disabled) {
+        if (el.dataset.dpSaveWasDisabled === undefined) el.dataset.dpSaveWasDisabled = el.disabled ? '1' : '0';
+        el.disabled = true;
+      } else if (el.dataset.dpSaveWasDisabled !== undefined) {
+        el.disabled = el.dataset.dpSaveWasDisabled === '1';
+        delete el.dataset.dpSaveWasDisabled;
+      }
+    }
   }
 }
 
@@ -352,15 +435,19 @@ function dpUpdateVisionNote() {
   target.textContent = !dpData?.aiModels?.length ? '还没有可用的 API 模型，请先到 QQ Agent「设置」页配置。这里直接复用已有配置，无需填写 API Key。' : !item ? '请从已有 API 配置中选择支持图片输入的模型；不支持看图的模型无法用于屏幕陪伴。' : item.vision === 'yes' ? '此模型已标记支持图片输入。调用沿用现有 API 配置，费用按该服务的计费规则产生。' : item.vision === 'no' ? '此模型不支持看图，请选择视觉模型。' : '模型目录尚未确认看图能力。可手动观察验证；若服务不支持图片，错误会直接显示在这里。';
 }
 
-function dpFillForms(sections = ['display', 'motion', 'companion']) {
+function dpFillForms(sections = ['display', 'motion', 'companion'], { preserveVersions = null, skipSections = null } = {}) {
   const settings = dpData?.settings || {};
   const active = dpData?.activeModel;
-  if (sections.includes('display')) {
+  const canFill = (section) => (!skipSections || !skipSections.has(section))
+    && (!preserveVersions
+      || !Object.prototype.hasOwnProperty.call(preserveVersions, section)
+      || preserveVersions[section] === dpSectionVersion(section));
+  if (sections.includes('display') && canFill('display')) {
     for (const [id, value] of Object.entries({ 'dp-scale': settings.scale ?? 1, 'dp-opacity': settings.opacity ?? 1 })) dpQ(`#${id}`).value = value;
     dpQ('#dp-dclick').value = settings.doubleClick === 'dev' ? 'dev' : 'chat';
     for (const [id, value] of Object.entries({ 'dp-visible': settings.visible, 'dp-top': settings.alwaysOnTop, 'dp-through': settings.mouseThrough, 'dp-gaze': settings.gazeTracking, 'dp-lock': settings.positionLocked })) dpQ(`#${id}`).checked = !!value;
   }
-  if (sections.includes('motion')) {
+  if (sections.includes('motion') && canFill('motion')) {
     const motion = settings.motion || {};
     const motions = active?.motions || [];
     dpQ('#dp-idle-interval').value = motion.idleIntervalSeconds ?? 20;
@@ -373,7 +460,7 @@ function dpFillForms(sections = ['display', 'motion', 'companion']) {
     dpQ('#dp-motions').innerHTML = motions.length ? `<div class="dp-table-wrap"><table class="dp-table"><thead><tr><th>动作</th><th>允许随机播放</th><th>随机权重</th><th>预览</th></tr></thead><tbody>${motions.map((m) => `<tr><td>${dpEsc(dpMotionName(m))}<div class="dp-muted">${dpEsc(String(m.group || '默认动作组').replace(/（基础曲线）/g, ''))}</div></td><td><input type="checkbox" class="sw" data-dp-motion-enabled="${dpEsc(m.id)}" aria-label="启用 ${dpEsc(dpMotionName(m))}"${!(motion.disabled || []).includes(m.id) ? ' checked' : ''}></td><td><input type="number" min="0" max="100" step="0.1" value="${dpEsc(motion.weights?.[m.id] ?? 1)}" data-dp-motion-weight="${dpEsc(m.id)}" aria-label="${dpEsc(dpMotionName(m))} 随机权重"></td><td><button class="btn btn-small" data-dp-action="preview-motion" data-dp-id="${dpEsc(m.id)}">播放</button></td></tr>`).join('')}</tbody></table></div>` : '<div class="dp-empty">此角色没有提供独立动作文件。仍可使用基础待机、视线追踪和回复气泡。</div>';
     dpQ('#dp-expressions').innerHTML = active?.expressions?.length ? `<div class="dp-chip-row">${active.expressions.map((e) => `<button class="btn btn-small" data-dp-action="preview-expression" data-dp-id="${dpEsc(e.id)}">${dpEsc(e.name || e.id)}</button>`).join('')}<button class="btn btn-small btn-ghost" data-dp-action="reset-expression">恢复默认表情</button></div>` : '<div class="dp-muted">此角色没有单独的表情文件。</div>';
   }
-  if (sections.includes('companion')) {
+  if (sections.includes('companion') && canFill('companion')) {
     const cfg = settings.companion || {};
     const providerId = cfg.providerId || dpData.defaultAi?.providerId || '';
     const model = cfg.model || dpData.defaultAi?.model || '';
@@ -424,7 +511,7 @@ function dpLoadPreviews() {
         const response = await fetch(url, { headers: { 'x-console-token': CONSOLE_MARKER }, signal: controller.signal, credentials: 'same-origin' });
         if (!response.ok || !/^image\/png(?:;|$)/i.test(response.headers.get('content-type') || '')) throw new Error('角色预览暂不可用');
         const blob = await response.blob();
-        if (blob.size > 512 * 1024 || controller.signal.aborted) throw new Error('角色预览无效');
+        if (blob.size > 512 * 1024 || controller.signal.aborted || record.cancelled) throw new Error('角色预览无效');
         record.objectUrl = URL.createObjectURL(blob);
         return record.objectUrl;
       })().catch(() => {
@@ -442,6 +529,19 @@ function dpLoadPreviews() {
   }
 }
 
+/** 预览 URL 会随重新生成带新版本号；旧版本的对象 URL 立即回收，避免只在离开页面时清理。 */
+function dpPrunePreviewCache(validUrls) {
+  for (const [url, record] of dpPreviewCache) {
+    if (validUrls.has(url)) continue;
+    record.cancelled = true;
+    if (record.objectUrl) {
+      URL.revokeObjectURL(record.objectUrl);
+      record.objectUrl = '';
+    }
+    dpPreviewCache.delete(url);
+  }
+}
+
 function dpRenderLibrary() {
   const library = dpQ('#dp-model-library');
   if (!library || !dpData) return;
@@ -449,6 +549,7 @@ function dpRenderLibrary() {
   const activeId = dpData.activeModel?.id || dpData.settings?.activeModelId;
   const runtime = dpData.runtime || {};
   dpQ('#dp-model-count').textContent = `${models.length} 个`;
+  dpPrunePreviewCache(new Set(models.map((model) => dpModelPreviewUrl(model)).filter(Boolean)));
   // Keep card DOM and keyboard focus stable during routine status polling.
   const key = JSON.stringify([models.map((m) => [m.id, m.name, m.bytes, m.previewUrl, m.previewKind, m.motions?.length, m.expressions?.length]), activeId, runtime.modelLoaded, !!runtime.modelError, runtime.hostAvailable, runtime.active, dpBusy]);
   if (key === dpLibraryKey) return;
@@ -515,6 +616,15 @@ function dpRenderDynamic() {
       : '桌面窗口没连上 —— 需要 QQ Agent 桌面程序；透明桌宠与屏幕观察暂不可用。');
   }
   if (runtime.modelError) dpProblems.push(`角色加载失败：${runtime.modelError}。可重新导入完整角色模型，或换一个角色。`);
+  // 只给真正变化的状态值 / 问题行加一次淡入（轮询重建 innerHTML 时不整条闪）。
+  const prevStatus = dpStatusPrev || {};
+  const changedKeys = new Set(dpFacts
+    .filter((f) => prevStatus[f.k] !== undefined && prevStatus[f.k] !== f.v)
+    .map((f) => f.k));
+  dpStatusPrev = Object.fromEntries(dpFacts.map((f) => [f.k, f.v]));
+  const problemsKey = dpProblems.join(' ');
+  const problemsChanged = dpStatusPrevProblems !== null && dpStatusPrevProblems !== problemsKey;
+  dpStatusPrevProblems = problemsKey;
   // 兼容模式按钮：只有"宿主确实被跳过、且当前还没切到兼容模式"时才出现。
   const dpCompatBtn = (runtime.canEnableCompatMode && !runtime.hostAvailable)
     ? `<button class="btn btn-small" data-dp-action="compat-mode"${dpBusy || dpRestarting ? ' disabled' : ''} style="margin-left:8px">开启兼容模式并重启</button>`
@@ -523,8 +633,8 @@ function dpRenderDynamic() {
   const dpReopenBtn = (runtime.canReopen && !runtime.hostAvailable)
     ? `<button class="btn btn-small" data-dp-action="reopen"${dpBusy || dpRestarting ? ' disabled' : ''} style="margin-left:8px">重新打开桌宠</button>`
     : '';
-  dpQ('#dp-status').innerHTML = dpFacts.map((f) => `<span class="dp-seg${f.ok ? ' is-on' : ''}${f.grow ? ' dp-seg-grow' : ''}"><span class="dot ${f.ok ? 'dot-on' : 'dot-off'}"></span><span class="dp-seg-k">${dpEsc(f.k)}</span><span class="dp-seg-v" title="${dpEsc(f.v)}">${dpEsc(f.v)}</span></span>`).join('')
-    + (dpProblems.length ? `<span class="dp-status-note">⚠️ ${dpEsc(dpProblems.join(' '))}${dpCompatBtn}${dpReopenBtn}</span>` : '');
+  dpQ('#dp-status').innerHTML = dpFacts.map((f) => `<span class="dp-seg${f.ok ? ' is-on' : ''}${f.grow ? ' dp-seg-grow' : ''}"><span class="dot ${f.ok ? 'dot-on' : 'dot-off'}"></span><span class="dp-seg-k">${dpEsc(f.k)}</span><span class="dp-seg-v${changedKeys.has(f.k) ? ' qa-val-fade' : ''}" title="${dpEsc(f.v)}">${dpEsc(f.v)}</span></span>`).join('')
+    + (dpProblems.length ? `<span class="dp-status-note${problemsChanged ? ' qa-val-fade' : ''}">⚠️ ${dpEsc(dpProblems.join(' '))}${dpCompatBtn}${dpReopenBtn}</span>` : '');
   dpQ('#dp-model-note').classList.toggle('warn', !active || !!runtime.modelError);
   dpQ('#dp-model-note').textContent = runtime.modelError ? `角色加载失败：${runtime.modelError}。可重新导入完整角色模型，或使用其他角色。` : active ? `当前角色：${active.name || active.id} · ${runtime.modelLoaded ? settings.visible ? '已加载，桌面显示中' : '已加载，桌宠已隐藏' : runtime.hostAvailable ? '等待窗口加载' : '等待桌面窗口连接'}。导入新角色时，选择完整模型文件夹里的 .model3.json 文件。` : '点击“导入角色模型”，选择完整模型文件夹里的 .model3.json 文件；模型、贴图和动作文件需保留原目录结构。';
   dpRenderLibrary();
@@ -602,16 +712,24 @@ function dpCollect(sections) {
   return settings;
 }
 
-async function dpRefresh({ fill = false, sections } = {}) {
+async function dpRefresh({ fill = false, sections, preserveVersions = null, forceFill = false } = {}) {
   // 2026-11-24 修（P3）：原先只读取 dpLoadSeq，保存触发的 dpRefresh 与 4s 轮询的
   //   state 请求可同时在途，晚返回的旧快照覆盖刚保存的状态。这里递增代次号，
   //   让在途轮询的 seq 立即过期（与 loadDesktopPetPage 的 ++dpLoadSeq 同口径）。
   const seq = ++dpLoadSeq;
+  // 回填保护必须在 await 之前拍快照：请求期间用户继续输入时，版本会变；
+  // 请求发起时已经 dirty 的分区也不能回填（除 discard 这种显式恢复）。
+  const targetSections = sections || ['display', 'motion', 'companion'];
+  const guardVersions = preserveVersions
+    || (fill && !forceFill ? dpCaptureSectionVersions(targetSections) : null);
+  const skipSections = (fill && !forceFill)
+    ? new Set(targetSections.filter((section) => dpDirtySections.has(section)))
+    : null;
   const data = await dpRequest('state');
   if (seq !== dpLoadSeq || state.tab !== 'desktop-pet') return data;
   const first = !dpData;
   dpData = data;
-  if (fill || first) dpFillForms(sections);
+  if (fill || first) dpFillForms(sections, { preserveVersions: guardVersions, skipSections });
   dpRenderDynamic();
   return data;
 }
@@ -692,11 +810,25 @@ function stopDesktopPetPage() {
 }
 
 async function dpSave(sections) {
-  const settings = dpCollect(sections);
-  await dpRequest('settings', { settings });
-  sections.forEach((s) => dpDirtySections.delete(s));
-  await dpRefresh({ fill: true, sections });
-  dpHint('设置已保存，桌宠会立即使用新设置。');
+  // 保存期间禁用该分区控件，并记录版本；请求/刷新返回后只回填版本未变的分区。
+  // 这样用户在 POST 等待（最长 20s）里继续拖滑条/勾选，不会被服务端旧快照覆盖。
+  const versions = dpCaptureSectionVersions(sections);
+  dpSetSectionsDisabled(sections, true);
+  try {
+    const settings = dpCollect(sections);
+    await dpRequest('settings', { settings });
+    for (const section of sections) {
+      if (dpSectionVersion(section) === versions[section]) dpDirtySections.delete(section);
+    }
+    await dpRefresh({ fill: true, sections, preserveVersions: versions });
+    const changedAfter = sections.some((section) => dpSectionVersion(section) !== versions[section]);
+    dpHint(changedAfter
+      ? '设置已保存；保存期间的新改动尚未保存，请再点一次保存。'
+      : '设置已保存，桌宠会立即使用新设置。');
+  } finally {
+    dpSetSectionsDisabled(sections, false);
+    dpUpdateDirty();
+  }
 }
 
 async function dpClick(event) {
@@ -718,12 +850,14 @@ async function dpClick(event) {
   try {
     if (action === 'save') await dpSave(button.dataset.dpSave === 'all' ? ['display', 'motion', 'companion'] : [button.dataset.dpSave]);
     else if (action === 'refresh') { await dpRefresh(); dpHint('状态已更新，未保存的设置已保留。'); }
-    else if (action === 'discard') { await dpRefresh({ fill: true }); dpDirtySections.clear(); dpUpdateDirty(); dpHint('已恢复已保存的设置。'); }
+    else if (action === 'discard') { await dpRefresh({ fill: true, forceFill: true }); dpDirtySections.clear(); dpUpdateDirty(); dpHint('已恢复已保存的设置。'); }
     else if (action === 'import') {
       if (dpDirtySections.has('motion')) throw new Error('导入角色前，请先保存动作设置或撤销改动。');
+      const fillSections = ['display', 'motion'].filter((s) => !dpDirtySections.has(s));
+      const versions = dpCaptureSectionVersions(fillSections);
       const result = await dpRequest('import', {}, { timeoutMs: 180000 });   // 复制模型文件夹，慢
       if (result.canceled || result.cancelled) dpHint('已取消导入。');
-      else { await dpRefresh({ fill: true, sections: ['display', 'motion'].filter((s) => !dpDirtySections.has(s)) }); dpHint('角色模型已导入并应用，请查看桌面窗口。'); }
+      else { await dpRefresh({ fill: true, sections: fillSections, preserveVersions: versions }); dpHint('角色模型已导入并应用，请查看桌面窗口。'); }
     }
     else if (action === 'select') {
       const modelId = button.dataset.dpId;
@@ -731,9 +865,17 @@ async function dpClick(event) {
       if (!selected) throw new Error('此角色已不在列表中，请刷新后重新选择。');
       if (modelId === dpData.activeModel?.id) return;
       if (dpDirtySections.has('motion')) throw new Error('切换角色前，请先保存动作设置或撤销改动。');
-      dpRenderLibrary();
-      await dpRequest('select', { modelId });
-      await dpRefresh({ fill: true, sections: ['motion', ...(!dpDirtySections.has('display') ? ['display'] : [])] });
+      const fillSections = ['motion', ...(!dpDirtySections.has('display') ? ['display'] : [])];
+      const versions = dpCaptureSectionVersions(fillSections);
+      dpSetSectionsDisabled(fillSections, true);
+      try {
+        dpRenderLibrary();
+        await dpRequest('select', { modelId });
+        await dpRefresh({ fill: true, sections: fillSections, preserveVersions: versions });
+      } finally {
+        dpSetSectionsDisabled(fillSections, false);
+        dpUpdateDirty();
+      }
       dpHint(`已选择「${selected.name || selected.id}」，桌面窗口会自动加载。`);
     }
     else if (action === 'reopen') {

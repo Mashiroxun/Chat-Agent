@@ -283,6 +283,7 @@ function reopenSession(seq, { chatKey = '' } = {}) {
     for (const x of state.sessions) {
       if (x.id !== s.id && x.chatKey === chatKey && x.status === 'active') {
         x.status = 'closed';
+        pendingTurns.delete(x.id);
         appendTranscript(x.id, { kind: 'closed', at: Date.now() });
       }
     }
@@ -364,7 +365,7 @@ function startNewSession({ chatKey = '', source = 'qq', title = '', requesterNam
   }
   // 同一会话（chat）里再开新开发会话 = 关掉旧的
   const prev = chatKey ? activeSessionFor(chatKey) : null;
-  if (prev) prev.status = 'closed';
+  if (prev) { prev.status = 'closed'; pendingTurns.delete(prev.id); }
   state.seq += 1;
   const s = {
     id: `dev-${state.seq}`,
@@ -388,6 +389,7 @@ function closeSession(id) {
   if (!s) return { ok: false, error: '会话不存在' };
   s.status = 'closed';
   s.updatedAt = Date.now();
+  pendingTurns.delete(s.id);
   save();
   return { ok: true, id: s.id, seq: s.seq };
 }
@@ -840,6 +842,7 @@ export const providers = {
       for (const x of state.sessions) {
         if (x.id !== s.id && x.chatKey && x.chatKey === s.chatKey && x.status === 'active') {
           x.status = 'closed';
+          pendingTurns.delete(x.id);
           appendTranscript(x.id, { kind: 'closed', at: Date.now() });
         }
       }
@@ -906,6 +909,7 @@ export const providers = {
     if (!s) return { ok: false, error: '会话不存在' };
     if (running === s.id) return { ok: false, error: '正在开发中，等这一轮跑完再删' };
     state.sessions = state.sessions.filter((x) => x.id !== s.id);
+    pendingTurns.delete(s.id);
     save();
     // 2026-11-18 修（P2）：`ctx/<id>.json` 里是整轮对话（含工具输出），原来删除时漏了 ——
     // 用户以为"删了就没了"，实际完整上下文永久留在 plugin-data/dev-orders/ctx/ 下。

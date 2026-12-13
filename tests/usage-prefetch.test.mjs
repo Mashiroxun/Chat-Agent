@@ -18,17 +18,22 @@ import { fileURLToPath } from 'node:url';
 const APP = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const SRC = fs.readFileSync(path.join(APP, 'ui/app/04-archive-usage.js'), 'utf8');
 
-test('用量页会预热近 30 天，并在点击时命中前端缓存', () => {
+test('用量页会预热今日与近 30 天，并在点击时命中前端缓存', () => {
   assert.match(SRC, /function prefetchUsageRange\(range\)/);
   assert.match(SRC, /if \(!range \|\| range === usageRange \|\| usageDataCache\.has\(range\)\) return;/);
   assert.match(SRC, /usageDataCachePut\(range, \{ stats, st, prices: state\.modelPrices \|\| \{\} \}\)/);
+  assert.match(SRC, /prefetchUsageRange\('today'\)/);
   assert.match(SRC, /prefetchUsageRange\('30'\)/);
   assert.match(SRC, /requestIdleCallback/);
 });
 
-test('预热发生在主内容加载成功之后，且只预热 30 天', () => {
-  const loadPlugin = SRC.indexOf('loadPluginUsage(range, { force: true })');
-  const prefetch = SRC.indexOf("prefetchUsageRange('30')");
-  assert.ok(loadPlugin > 0 && prefetch > loadPlugin, '预热应排在 loadPluginUsage 之后（页面先稳住）');
+test('预热时机：今日在强制加载开始时并行，30 天在主内容稳定后空闲', () => {
+  const loadPluginCall = SRC.indexOf('loadPluginUsage(range, { force: hard || !!opts_inPlace })');
+  const prefetchToday = SRC.indexOf("prefetchUsageRange('today')");
+  const prefetch30 = SRC.indexOf("prefetchUsageRange('30')");
+  assert.ok(loadPluginCall > 0 && prefetchToday < loadPluginCall, '今日应在强制加载开始时并行预热');
+  assert.ok(prefetch30 > loadPluginCall, '30 天应排在 loadPluginUsage 调用之后（页面先稳住）');
+  assert.match(SRC, /if \(range !== 'today' && state\.tab === 'usage'\)/);
   assert.match(SRC, /if \(range !== '30' && !usageDataCache\.has\('30'\) && state\.tab === 'usage'\)/);
+  assert.match(SRC, /idle\(\(\) => prefetchUsageRange\('30'\)\)/);
 });

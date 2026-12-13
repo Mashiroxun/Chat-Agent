@@ -202,7 +202,37 @@ function resolveInRoot(root, rel) {
   const abs = path.resolve(root, ...segs);
   const r = path.relative(root, abs);
   if (r.startsWith('..') || path.isAbsolute(r)) return null;
+  // 2026-12-06（审计 P2-6）：词法 containment 挡不住 junction/符号链接。
+  // 对最终路径与所有已存在祖先做 realpath，任一解析到项目外就拒绝。
+  if (!realpathInside(root, abs)) return null;
   return abs;
+}
+
+/** target 的 realpath（含已存在祖先）是否仍在 root 的 realpath 内。 */
+function realpathInside(root, target) {
+  let realRoot;
+  try { realRoot = fs.realpathSync(root); } catch { return false; }
+  const within = (real) => {
+    const r = path.relative(realRoot, real);
+    return r === '' || (!r.startsWith('..') && !path.isAbsolute(r) && !r.startsWith('..\\'));
+  };
+  let p = target;
+  for (let i = 0; i < 64; i++) {
+    let st = null;
+    try { st = fs.lstatSync(p); } catch { /* 不存在：继续向上找祖先 */ }
+    if (st?.isSymbolicLink()) {
+      let real;
+      try { real = fs.realpathSync(p); } catch { return false; }   // 悬空链接也拒绝
+      if (!within(real)) return false;
+    }
+    const up = path.dirname(p);
+    if (up === p) break;
+    p = up;
+  }
+  try {
+    if (fs.existsSync(target) && !within(fs.realpathSync(target))) return false;
+  } catch { return false; }
+  return true;
 }
 
 function fmtBytes(n) {

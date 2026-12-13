@@ -38,6 +38,8 @@ const MIN_TIMEOUT_MS = 5000;
 const MAX_TIMEOUT_MS = 600000;
 const DEFAULT_MAX_IMAGE_MB = 8;
 const MAX_IMAGE_MB_CEIL = 32;
+const MIN_RESPONSE_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const DEFAULT_MAX_RETRIES = 1;
 const RETRY_DELAY_MS = 2500;
 // 图片下载超时。为什么和生成超时分开：生成慢是因为模型在画（25~42 秒正常），
@@ -52,6 +54,33 @@ const DOWNLOAD_ATTEMPTS = 2;
 const DOWNLOAD_RETRY_DELAY_MS = 1200;
 const KEEP_FILES = 20;                  // 本地留档保留最近多少张
 const RESPONSE_FORMATS = ['auto', 'url', 'b64_json'];
+// 单次工具调用的**总预算**，必须明显小于 src/tool-guard.js 的 120s：
+// tool-guard 超时只会让调用方不再等待，**不会取消**已经跑起来的 execute。
+// 旧实现只限制"生成请求"120s、"下载"每张 60s，而下载还是串行的 —— 生成在
+// 119s 返回时，沟通护栏已经超时，后台仍会继续下载并 sendImage，模型那边却
+// 已经收到"工具超时"，重试一次就是第二份图（典型的孤儿消息 + 重复发送）。
+// 现在所有阶段共享同一个绝对 deadline，到点主动收工，把控制权还给护栏。
+const TASK_BUDGET_MS = 90000;
+// 生成/下载结束后仍要给 sender 的队列、限频和上传留时间；超过这个点就
+// 不再发剩余图片，宁可少发一张也不让工具在护栏超时后偷偷发。
+// 90s 工作预算 + 20s 发送尾款（110s 截止），距离 120s 护栏仍有 10s 余量：
+// 4 张图各 0.8~1.8s 的发送间隔 + 上传仍够用。
+const SEND_BUDGET_MS = 110000;
+
+/** 距 deadline 还剩多少毫秒；未设置 deadline 时返回 Infinity（保持旧行为）。 */
+function remainingMs(deadline, now = Date.now()) {
+  const d = Number(deadline);
+  if (!Number.isFinite(d) || d <= 0) return Infinity;
+  return Math.max(0, d - now);
+}
+
+/** 把用户配置的超时压到剩余总预算内；预算耗尽返回 0。 */
+function budgetedTimeout(configured, deadline, now = Date.now()) {
+  const base = Math.max(1, Number(configured) || 1);
+  const left = remainingMs(deadline, now);
+  if (left === Infinity) return base;
+  return Math.max(0, Math.min(base, Math.floor(left)));
+}
 
 /**
  * 构建标记：加载时打进日志。
@@ -60,7 +89,7 @@ const RESPONSE_FORMATS = ['auto', 'url', 'b64_json'];
  * 必须能一眼区分。没有这行标记就只能靠推理（本次为此绕了好几轮）。
  * 看到这行日志 = 新代码已加载；看不到 = 进程还是旧的，重启即可。
  */
-const BUILD_TAG = 'v1.2.0-local-file-send';
+const BUILD_TAG = 'v1.2.1-task-budget';
 
 export function setup(api) {
   cfg = api.config;
@@ -102,8 +131,11 @@ export function setup(api) {
       const size = String(args?.size ?? '').trim() || settings.defaultSize;
 
       try {
+        const taskStartedAt = Date.now();
+        const deadline = taskStartedAt + TASK_BUDGET_MS;
+        const sendDeadline = taskStartedAt + SEND_BUDGET_MS;
         // ── 2) 调接口（瞬时故障自动重试，见 callWithRetry 里的安全性说明）──
-        const { payload, retried } = await callWithRetry(settings, buildBody(settings, prompt, size, count));
+        const { payload, retried } = await callWithRetry(settings, buildBody(settings, prompt, size, count), deadline);
 
         // ── 3) 解析出图片引用（可能是 url，也可能是 base64）─────────────────
         const refs = extractImages(payload);
@@ -116,7 +148,10 @@ export function setup(api) {
         const prepFailed = [];
         for (const [index, ref] of refs.entries()) {
           try {
-            ready.push(await materialize(settings, ref, index));
+            if (remainingMs(deadline) < 500) {
+              throw new Error('本次生成的总时长预算已用尽，剩余图片未下载');
+            }
+            ready.push(await materialize(settings, ref, index, deadline));
           } catch (error) {
             // humanizeError 而不是 describeError：后者会把原始 DOMException
             // 渲染成 `[23] The operation was aborted...` 直接给用户看（真实事故）。
@@ -131,6 +166,12 @@ export function setup(api) {
         let sent = 0;
         const sendFailed = [];
         for (const image of ready) {
+          // 工具护栏 120s 到点后 execute 仍会继续跑；发送前再守一道总预算，
+          // 避免生成/下载拖太久后，图在护栏超时以后才落进群里。
+          if (Date.now() >= sendDeadline) {
+            sendFailed.push('发送时间预算已用尽，剩余图片未发送');
+            break;
+          }
           try {
             // 优先传本地路径：图已落盘，让协议端自己读文件，body 从 MB 级降到百字节级
             //（见 sender.sendImage 的注释）。dataUrl 作为回退，协议端不同机/路径不可读时用。
@@ -147,7 +188,7 @@ export function setup(api) {
             });
           } catch (error) {
             // 发送失败时把本地留档路径给出去，省得白画一张
-            sendFailed.push(`${humanizeError(error)}（图已存本地：${image.filePath}）`);
+            sendFailed.push(`${humanizeError(error)}（图已存本地：${displayFilePath(image.filePath)}）`);
           }
         }
         if (sent) {
@@ -189,9 +230,11 @@ export const providers = {
       const text = String(prompt || '').trim();
       if (!text) return { ok: false, error: '缺少 prompt' };
 
+      const deadline = Date.now() + TASK_BUDGET_MS;
       const { payload } = await callWithRetry(
         settings,
-        buildBody(settings, text, String(size || '').trim() || settings.defaultSize, clamp(Number(count) || 1, 1, MAX_COUNT))
+        buildBody(settings, text, String(size || '').trim() || settings.defaultSize, clamp(Number(count) || 1, 1, MAX_COUNT)),
+        deadline
       );
       const refs = extractImages(payload);
       if (!refs.length) return { ok: false, error: '接口没有返回图片' };
@@ -200,7 +243,7 @@ export const providers = {
       const problems = [];
       for (const [index, ref] of refs.entries()) {
         try {
-          const done = await materialize(settings, ref, index);
+          const done = await materialize(settings, ref, index, deadline);
           images.push({ dataUrl: done.dataUrl, filePath: done.filePath, mime: done.mime, bytes: done.bytes });
         } catch (error) {
           // 逐张抛掉原因就等于把排障线索扔了（原写法只回一句"图片拿到了但无法使用"，
@@ -320,15 +363,22 @@ function buildBody(settings, prompt, size, count) {
  *   · 超时 / 连接中断 → 图**可能已经生成并计费**了，再试就是花双份钱换一张图。
  *     这种情况宁可把失败如实报出去。
  */
-async function callWithRetry(settings, body) {
+async function callWithRetry(settings, body, deadline = 0) {
   let lastError = null;
   const attempts = Math.max(1, settings.maxRetries + 1);
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const timeoutMs = budgetedTimeout(settings.timeoutMs, deadline);
+    if (timeoutMs < 1000) {
+      throw new Error('本次生成的总时长预算已用尽，未再向接口发起请求');
+    }
     try {
-      return { payload: await requestImages(settings, body), retried: attempt > 1 };
+      return { payload: await requestImages(settings, body, timeoutMs), retried: attempt > 1 };
     } catch (error) {
       lastError = error;
       if (error?.retryable !== true || attempt >= attempts) break;
+      // 总预算不够等完退避 + 再跑一次最小请求，就别重试了 —— 否则会撞上
+      // tool-guard 的 120s，把"已超时"的调用留在后台继续发图。
+      if (remainingMs(deadline) < RETRY_DELAY_MS + 1000) break;
       warn(`第 ${attempt} 次请求失败（${describeError(error)}），${RETRY_DELAY_MS}ms 后重试`);
       await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
     }
@@ -336,12 +386,12 @@ async function callWithRetry(settings, body) {
   throw lastError;
 }
 
-async function requestImages(settings, body) {
+async function requestImages(settings, body, timeoutMs = settings.timeoutMs) {
   if (typeof apiFetch !== 'function') {
     throw new Error('联网能力不可用：清单需声明 permissions: ["web_fetch"]');
   }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), settings.timeoutMs);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   let res;
   try {
     res = await apiFetch(settings.endpoint, {
@@ -361,7 +411,7 @@ async function requestImages(settings, body) {
     clearTimeout(timer);
     // 连不上 / 被中断：结果未知，不重试（图可能已经生成并计费）
     if (controller.signal.aborted || isTimeoutLike(error)) {
-      throw new Error(`接口超时（${Math.round(settings.timeoutMs / 1000)} 秒没返回）。`
+      throw new Error(`接口超时（${Math.round(timeoutMs / 1000)} 秒没返回）。`
         + '超时不重试：图可能已经生成并计费了，不想让你花两份钱。等一会再决定要不要重来。');
     }
     throw new Error(`连不上接口：${humanizeError(error)}`);
@@ -372,11 +422,18 @@ async function requestImages(settings, body) {
   // 所以清 timer 的动作放到读完 body 之后。
 
   let text = '';
+  const maxResponseBytes = responseByteLimit(settings, Number(body?.n) || 1);
   try {
-    text = await res.text();
+    const declared = Number(res.headers.get('content-length') || 0);
+    if (declared > 0 && declared > maxResponseBytes) {
+      try { await res.body?.cancel(); } catch { /* 已读完/已中止 */ }
+      throw tooLargeResponse(maxResponseBytes);
+    }
+    text = await readResponseText(res, maxResponseBytes);
   } catch (error) {
+    if (error?.responseTooLarge) throw error;
     if (controller.signal.aborted) {
-      throw new Error(`接口超时（${Math.round(settings.timeoutMs / 1000)} 秒：响应头已返回但响应体没读完）。`
+      throw new Error(`接口超时（${Math.round(timeoutMs / 1000)} 秒：响应头已返回但响应体没读完）。`
         + '超时不重试：图可能已经生成并计费了，等一会再决定要不要重来。');
     }
     throw new Error(`读取接口响应失败：${humanizeError(error)}`);
@@ -394,6 +451,45 @@ async function requestImages(settings, body) {
   const json = safeParse(text);
   if (!json || typeof json !== 'object') throw new Error(`接口返回的不是 JSON：${truncate(text, 200)}`);
   return json;
+}
+
+/** 生成响应的允许字节数：覆盖 b64_json（约 4/3 原始图）+ 4 张图 + JSON 开销。 */
+function responseByteLimit(settings, count = 1) {
+  const n = Math.max(1, Math.min(MAX_COUNT, Math.trunc(Number(count) || 1)));
+  const raw = Math.max(1, Number(settings?.maxImageBytes) || DEFAULT_MAX_IMAGE_MB * 1024 * 1024);
+  const wanted = Math.ceil(raw * n * 1.4) + 2 * 1024 * 1024;
+  return Math.min(MAX_RESPONSE_BYTES, Math.max(MIN_RESPONSE_BYTES, wanted));
+}
+
+function tooLargeResponse(maxBytes) {
+  const error = new Error(`接口响应超过 ${Math.round(maxBytes / 1048576)}MB 上限，已中止读取`);
+  error.responseTooLarge = true;
+  return error;
+}
+
+/** 读取响应文本但不超过 maxBytes；避免 res.text() 被超大响应打爆内存。 */
+async function readResponseText(res, maxBytes) {
+  if (!res?.body || typeof res.body.getReader !== 'function') {
+    const buffer = Buffer.from(await res.arrayBuffer());
+    if (buffer.length > maxBytes) throw tooLargeResponse(maxBytes);
+    return buffer.toString('utf8');
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      total += value.byteLength;
+      if (total > maxBytes) throw tooLargeResponse(maxBytes);
+      chunks.push(Buffer.from(value));
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* 已读完或已中止 */ }
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 /**
@@ -459,9 +555,13 @@ function refFromValue(value) {
 }
 
 // ── 物化：把 ref 变成协议端能直接用的 base64:// 数据，并落地留档 ────────────
-async function materialize(settings, ref, index) {
+async function materialize(settings, ref, index, deadline = 0) {
+  // base64 引用也要挡：解码 + 落盘同样消耗时间，不能让它拖过总预算后再进发送队列。
+  if (remainingMs(deadline) < 500) {
+    throw new Error('本次生成的总时长预算已用尽，图片未处理');
+  }
   const buffer = ref.kind === 'url'
-    ? await downloadImage(ref.value, settings)
+    ? await downloadImage(ref.value, settings, deadline)
     : decodeBase64(ref.value, settings);
 
   if (!buffer.length) throw new Error('图片内容为空');
@@ -493,13 +593,17 @@ async function materialize(settings, ref, index) {
  *   · 响应头都没回  → 多半是路由/被墙，换网络或换图床
  *   · body 只收到一点 → 对方是活的只是慢，调大 downloadTimeoutMs 有意义
  */
-async function downloadImage(url, settings) {
+async function downloadImage(url, settings, deadline = 0) {
   if (typeof apiFetch !== 'function') throw new Error('联网能力不可用');
 
-  const timeoutMs = settings.downloadTimeoutMs;
   let problem = null;
 
   for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt += 1) {
+    const timeoutMs = budgetedTimeout(settings.downloadTimeoutMs, deadline);
+    if (timeoutMs < 1000) {
+      problem = { readable: '本次生成的总时长预算已用尽，图片未下载', retryable: false };
+      break;
+    }
     const startedAt = Date.now();
     const progress = { bytes: 0 };
     try {
@@ -519,6 +623,8 @@ async function downloadImage(url, settings) {
         + ` msg=${String(o.message || error?.message || '').slice(0, 160)}`);
 
       if (!problem.retryable || attempt >= DOWNLOAD_ATTEMPTS) break;
+      // 预算不够等完退避再下载就停，别把重试排到 tool-guard 超时之后。
+      if (remainingMs(deadline) < DOWNLOAD_RETRY_DELAY_MS + 1000) break;
       warn(`${problem.readable}（用了 ${secs}s）→ 重试下载 ${attempt + 1}/${DOWNLOAD_ATTEMPTS}`);
       await new Promise((resolve) => setTimeout(resolve, DOWNLOAD_RETRY_DELAY_MS));
     }
@@ -526,9 +632,10 @@ async function downloadImage(url, settings) {
 
   // 必须让用户和模型都明白：**图已经生成并计费了**，失败只在"下载"这一环。
   // 否则模型的自然反应是"重新生成一张"——那是再花一份钱，而问题根本不在生成。
-  log(`图片下载失败，原始链接（可手动重试下载）：${url}`);
-  throw new Error(`${problem.readable}。图已生成（可能已计费），**不要重新生成**；`
-    + `下载失败不影响图片本身，稍后可用这个链接重取：${url}`);
+  const safeUrl = redactUrl(url);
+  log(`图片下载失败，原始链接（签名参数已隐藏）：${safeUrl}`);
+  throw new Error(`${problem?.readable || '图片下载失败'}。图已生成（可能已计费），**不要重新生成**；`
+    + `下载失败不影响图片本身，稍后可用这个链接重取（签名参数已隐藏）：${safeUrl}`);
 }
 
 /**
@@ -732,6 +839,27 @@ function detectMime(buf) {
   return null;
 }
 
+/** 日志/错误文案中的 URL：去掉 query/hash 与内嵌凭据，避免签名 token 泄露。 */
+function redactUrl(raw) {
+  try {
+    const u = new URL(String(raw || ''));
+    u.username = '';
+    u.password = '';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  } catch {
+    return '[链接已隐藏]';
+  }
+}
+
+/** 本地留档路径只给文件名，避免把安装目录/用户名带进群聊。 */
+function displayFilePath(filePath) {
+  const s = String(filePath || '');
+  if (!s || s === '(未能留档)') return s;
+  try { return s.split(/[\\/]/).pop() || s; } catch { return '[本地文件]'; }
+}
+
 /** 本地留档：发送失败时这张图还能捞回来，也方便人工排查。 */
 function saveLocal(buffer, mime, index) {
   try {
@@ -815,10 +943,12 @@ function safeParse(text) {
 export const internals = {
   resolveEndpoint, buildBody, extractImages, detectMime, decodeBase64, clamp,
   readSettings, isTransientStatus, describeError, materialize, readLimited,
+  readResponseText, responseByteLimit, redactUrl, displayFilePath,
   // 导出 downloadImage 是为了让回归测试能用**受控的短超时**验证分阶段报错与重试逻辑；
   // 走工具层跑一次要 11 秒（5s 下限 × 2 次尝试 + 退避），测试会慢到没人愿意跑。
   // 注意它是直接吃 settings 的，所以调用方可以绕过 readSettings 的钳制 ——
   // 配置钳制本身由 readSettings 的断言单独覆盖，两件事分开测。
   downloadImage, downloadOnce, describeDownloadError, formatBytes,
-  isTimeoutLike, humanizeError
+  isTimeoutLike, humanizeError,
+  remainingMs, budgetedTimeout, TASK_BUDGET_MS, SEND_BUDGET_MS
 };

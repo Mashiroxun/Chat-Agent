@@ -25,6 +25,7 @@ import { DATA_DIR } from './config.js';
 import { withinWindow } from './elapsed.js';
 import { setRemotePrices } from './model-prices.js';
 import { FIXED_PRICE_FEED_URL } from './community.js';
+import { readJsonCapped } from './market.js';
 
 const CACHE_FILE = path.join(DATA_DIR, 'price-feed-cache.json');
 const FETCH_TIMEOUT_MS = 10000;
@@ -45,6 +46,9 @@ const status = {
 };
 
 let timer = null;
+// 2026-12-06：并发刷新代际守卫。启动/定时/手动刷新可能重叠，旧响应不得
+// 覆盖新表；只让最后一次发起的请求 applyPrices / 落盘。
+let refreshGeneration = 0;
 
 /** 校验并规范化一条价格条目；不合格返回 null。 */
 function normEntry(v) {
@@ -151,6 +155,7 @@ function writeDiskCache(url, prices) {
 export async function refreshPriceFeed(_url) {
   // 生产地址固定；测试可通过显式 API 注入本地 fixture，不暴露给 UI/配置。
   const url = testOverrideUrl || FIXED_PRICE_FEED_URL;
+  const generation = ++refreshGeneration;
   status.url = url;
   status.fetchedAt = Date.now();
   if (!url) {
@@ -161,15 +166,21 @@ export async function refreshPriceFeed(_url) {
   try {
     const res = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json().catch(() => { throw new Error('返回的不是合法 JSON'); });
+    const data = await readJsonCapped(res, {
+      maxBytes: 2 * 1024 * 1024,
+      what: '价格表响应'
+    }).catch(() => { throw new Error('返回的不是合法 JSON'); });
     const norm = normalizePriceFeed(data);
     if (!norm) throw new Error('JSON 里没有可用的价格条目');
+    // 期间已有更新的一代请求发起：旧响应只回报状态，不得覆盖新表/新状态。
+    if (generation !== refreshGeneration) return priceFeedStatus();
     applyPrices(norm.prices, 'remote');
     status.ok = true;
     status.error = '';
     status.dropped = norm.dropped;
     writeDiskCache(url, norm.prices);
   } catch (error) {
+    if (generation !== refreshGeneration) return priceFeedStatus();
     status.ok = false;
     status.error = String(error?.cause?.message ?? error?.message ?? error);
     // 失败不清表：继续用远程缓存/内置表，下次重试
@@ -185,7 +196,7 @@ export async function refreshPriceFeed(_url) {
  *    refreshPriceFeed 内部已全 catch，这里是第二道保险 ——
  *    这个模块绝不允许以任何方式影响主程序（未捕获的 rejection 也算）。
  */
-export function initPriceFeed(_url) {
+export function initPriceFeed(_url, { onUpdated } = {}) {
   // 价格表地址固定为官网公开地址；内部测试 override 不由 UI/配置传入。
   const url = testOverrideUrl || FIXED_PRICE_FEED_URL;
   // ⚠️（2026-10-12 r92 修）幂等判定必须**先于**清理：原实现先无条件
@@ -202,7 +213,12 @@ export function initPriceFeed(_url) {
   status.url = url;
   status.enabled = true;
   applyDiskCache(url);            // 先用缓存顶上，拉到新的再覆盖
-  refreshPriceFeed(url).catch(() => {});   // 启动即拉（异步，不阻塞启动）
+  const first = refreshPriceFeed(url).catch(() => {});   // 启动即拉（异步，不阻塞启动）
+  if (typeof onUpdated === 'function') {
+    // 远端价表可能在启动预热用量之后才回来；回调让调用方按新价格重算一份
+    // 统计缓存，避免第一次打开用量页时因价格指纹变化现场重算。
+    first.finally(() => { try { onUpdated(); } catch { /* 回调失败不影响价格表 */ } });
+  }
   timer = setInterval(() => {
     // 2026-11-27：用 withinWindow 而不是裸减法。fetchedAt 落在未来时
     // （时钟回拨/备份恢复）负差值会恒小于间隔，价格表会一直不重拉；
@@ -223,6 +239,7 @@ export function priceFeedStatus() {
 /** 停止价格表定时刷新（app.stop() 调用）。重置 enabled，下次 initPriceFeed 能正常重启。 */
 export function stopPriceFeed() {
   if (timer) { clearInterval(timer); timer = null; }
+  refreshGeneration += 1;   // 让仍在途的旧请求失效
   status.enabled = false;
 }
 

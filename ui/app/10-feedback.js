@@ -3,7 +3,9 @@
 // ── 屏蔽名单 ──
 function openBlocklistModal() {
   const cfg = state.config || {};
-  const allowIds = (cfg.allow?.groups || []).map(String);
+  // 历史脏数据可能是 group:123 / private:123；后端与 /api/groups/:id 都按裸号。
+  const bareBlockId = (v) => String(v ?? '').replace(/^(?:group|private):/, '');
+  const allowIds = (cfg.allow?.groups || []).map(bareBlockId).map(String);
   if (!allowIds.length) {
     modelModalShell({
       head: '屏蔽名单',
@@ -11,16 +13,20 @@ function openBlocklistModal() {
     });
     return;
   }
-  const pending = structuredClone(cfg.blocklist || {});
+  const rawPending = structuredClone(cfg.blocklist || {});
+  const pending = {};
+  for (const [gid, ids] of Object.entries(rawPending)) {
+    pending[bareBlockId(gid)] = Array.isArray(ids) ? ids.map((x) => bareBlockId(x)) : [];
+  }
   // 全局屏蔽名单（所有群+私聊都生效）的工作副本
-  let pendingGlobal = new Set((cfg.globalBlocklist || []).map(String));
+  let pendingGlobal = new Set((cfg.globalBlocklist || []).map((x) => bareBlockId(x)));
   // 回包前用户点过 ⊘ 的号码：云端回包只能以云端为底、这些号码保留本地选择，
   // 否则"以为屏蔽了"但回包把 ⊘ 冲掉，结果根本没保存（R13 P2）。
   const globalTouched = new Set();
   // 云端是全局名单的权威来源；打开弹窗时先刷新一次，失败继续显示本地缓存。
   api('/api/community/blocklist').then((d) => {
     if (!d.ok || !Array.isArray(d.ids)) return;
-    const merged = new Set(d.ids.map(String));
+    const merged = new Set(d.ids.map((x) => bareBlockId(x)));
     for (const id of globalTouched) {
       if (pendingGlobal.has(id)) merged.add(id); else merged.delete(id);
     }
@@ -49,7 +55,7 @@ function openBlocklistModal() {
       </div>
       <div class="muted" style="font-size:12px;flex-shrink:0;margin-top:8px">
         勾选 = 屏蔽：被屏蔽群员的消息不存档、不触发回复、不进提示词背景。<br>
-        <b>全局屏蔽</b>（右键单击成员，或点名字旁的 ⊘）：此人在<b>所有群和私聊</b>里的消息都被丢弃 —— 用于骚扰者/广告号。
+        <b>全局屏蔽</b>（点名字旁的 ⊘）：此人在<b>所有群和私聊</b>里的消息都被丢弃 —— 用于骚扰者/广告号。
       </div>`,
     foot: `<span class="muted" id="bl-status" style="flex:1;text-align:left;font-size:12px"></span>
            <button class="btn" id="bl-cancel">取消</button>
@@ -223,6 +229,30 @@ function fbLoadDraft() {
   } catch { return { nickname: '', text: '', images: [] }; }
 }
 
+/** 2026-12-04（第二批 C6）：是否存在可见的未提交草稿。 */
+function fbHasDraft(draft) {
+  return !!(draft && (draft.text.trim() || draft.nickname.trim() || draft.images.length));
+}
+
+/** 2026-12-04（第二批 C6）：清空草稿并同步清掉表单（供"清空重填"按钮调用）。 */
+function fbClearDraft(overlay) {
+  try { localStorage.removeItem(FB_DRAFT_KEY); } catch { /* 隐私模式下 localStorage 不可用 */ }
+  if (!overlay) return;
+  const nick = overlay.querySelector('#fb-nickname');
+  const text = overlay.querySelector('#fb-text');
+  if (nick) nick.value = '';
+  if (text) text.value = '';
+  const st = overlay.__fbState;
+  if (st && Array.isArray(st.images)) st.images.length = 0;
+  // 同步图片缩略图与计数，否则正文清了、图还在界面上，用户以为没清干净
+  const imgs = overlay.querySelector('#fb-imgs');
+  if (imgs) imgs.innerHTML = '';
+  const cnt = overlay.querySelector('#fb-img-count');
+  if (cnt) cnt.textContent = '0';
+  const note = overlay.querySelector('#fb-draft-note');
+  if (note) note.hidden = true;
+}
+
 /** 图片压缩：最大边 1200px、JPEG 0.75 —— 够看清，又不会把 localStorage 塞爆。 */
 function fbCompressImage(file) {
   return new Promise((resolve, reject) => {
@@ -254,6 +284,12 @@ function openFeedbackModal() {
     closeOnBackdrop: false,   // 编辑型：点外部不关闭，防误触丢内容
     body: `
       <div id="fb-form">
+        <!-- 2026-12-04（第二批 C6）：草稿自动回填要"看得见"。原实现静默回填上次
+             内容，用户以为「取消」就没了，下次打开两步就能把旧意见重复公开发布。
+             这里明确提示并提供一键清空。 -->
+        <div id="fb-draft-note" class="forge-error" ${fbHasDraft(draft) ? '' : 'hidden'} style="flex-shrink:0">
+          ℹ️ 已恢复上次未提交的内容。<button type="button" class="btn btn-small" id="fb-draft-clear" style="margin-left:8px">清空重填</button>
+        </div>
         <div class="hint" style="flex-shrink:0">
           昵称和意见会上传到作者的服务器（kondius.cn/qq-agent/comments 公开展示）。
           内容实时保存在本机，误点弹窗外面也不会丢。
@@ -295,6 +331,12 @@ function openFeedbackModal() {
   const $q = (sel) => overlay.querySelector(sel);
   const formEl = $q('#fb-form'), confirmEl = $q('#fb-confirm');
   const nextBtn = $q('#fb-next'), backBtn = $q('#fb-back'), submitBtn = $q('#fb-submit');
+
+  // 2026-12-04（第二批 C6）：暴露 state2 供 fbClearDraft 清空图片列表；
+  // 清空按钮直接从 localStorage 移除草稿并复位表单，用户重新填写后再提交。
+  overlay.__fbState = state2;
+  const draftClear = $q('#fb-draft-clear');
+  if (draftClear) draftClear.addEventListener('click', () => fbClearDraft(overlay));
 
   // ── 草稿实时保存（300ms 防抖）──
   let saveTimer = null;
@@ -506,11 +548,22 @@ async function runUpdateCheck({ manual = false } = {}) {
     renderUpdateDot();
     // 自动检查弹浮窗；本次启动内被用户关过就不再弹（手动点「检查更新」除外）
     if (updateAvailable && (!updateToastDismissed || manual)) {
-      showUploadToast(
-        `发现新版本 v${data.latest}（当前 v${data.current}）`,
-        data.url,
-        { onClose: () => { updateToastDismissed = true; } }
-      );
+      // 2026-12-06（P3）：每小时自动检查时，同一版本的浮窗可能还开着。
+      // showUploadToast 会先 remove 旧 toast 再重建（且不调用旧 onClose），
+      // 表现就是浮窗每小时闪一下。同版本已存在时直接复用，不重建。
+      const latest = String(data.latest ?? '');
+      const alreadyShown = !!latest && Array.from(document.querySelectorAll('.upload-toast'))
+        .some((el) => el.dataset.updateVersion === latest);
+      if (!alreadyShown) {
+        const toast = showUploadToast(
+          `发现新版本 v${data.latest}（当前 v${data.current}）`,
+          data.url,
+          { onClose: () => { updateToastDismissed = true; } }
+        );
+        if (toast && latest) {
+          try { toast.dataset.updateVersion = latest; } catch { /* ignore */ }
+        }
+      }
     }
     return data;
   } catch { return null; }
@@ -583,6 +636,9 @@ function openQuoteConfirmModal() {
     showNoticeModal('金句上传', '勾选的消息里必须包含至少一条机器人发送的消息 —— 金句墙收的是机器人的发言。');
     return;
   }
+  // 2026-12-06（P2）：图片也是上传内容（取到 dataUrl 时是原图），确认页必须说明。
+  const mediaCount = picked.reduce((n, m) => n + (Array.isArray(m.media)
+    ? m.media.filter((x) => x && (x.url || x.file)).length : 0), 0);
 
   const key = state.currentChatKey || '';
   const chatName = formatChatTitle(key, chatNameOf(key));
@@ -593,12 +649,16 @@ function openQuoteConfirmModal() {
     body: `
       <div class="hint">将上传 ${picked.length} 条消息（含机器人 ${botCount} 条），
         来自「${esc(chatName)}」，公开展示在 kondius.cn/qq-agent/holyshits。</div>
+      ${mediaCount ? `<div class="hint" style="color:var(--orange)">⚠️ 同时会公开上传这 ${mediaCount} 张消息图片（取到本地缓存时是原图），不只是文字。</div>` : ''}
       <div class="field"><label>昵称（收录人）</label>
         <input type="text" id="q-nickname" maxlength="32" placeholder="怎么称呼你" value="${esc(lastNickname)}" /></div>
       <div style="max-height:320px;overflow-y:auto;border:none;border-radius:10px;padding:10px;font-size:12.5px;box-shadow:var(--press-sm)">
-        ${picked.map((m) => `<div style="margin-bottom:8px">
-          <span class="muted">${esc(m.self ? '🤖 ' : '')}${esc(m.senderName || '?')}：</span>${esc(clipChars(m.text, 200))}
-        </div>`).join('')}
+        ${picked.map((m) => {
+          const nMedia = Array.isArray(m.media) ? m.media.filter((x) => x && (x.url || x.file)).length : 0;
+          return `<div style="margin-bottom:8px">
+          <span class="muted">${esc(m.self ? '🤖 ' : '')}${esc(m.senderName || '?')}：</span>${esc(clipChars(m.text, 200))}${nMedia ? `<span class="muted">（含 ${nMedia} 张图）</span>` : ''}
+        </div>`;
+        }).join('')}
       </div>
       <div id="q-hint" class="muted" style="font-size:12px"></div>`,
     foot: `<button class="btn" id="q-cancel">取消</button>
@@ -784,16 +844,43 @@ $('#session-clear-btn')?.addEventListener('click', async () => {
 // 会话列表「群发」：选若干群/私聊（或全选），发一条同样的消息。
 // 走已存在的 /api/chats/:kind_:id/test-send 逐个发送（它会把消息记进存档，
 // 与手动测试消息同一口径）；逐个发、逐个报结果，失败不中断后续目标。
+let broadcastOpening = false;   // 拉列表期间防连点（异步窗口里弹窗还不存在）
 $('#session-broadcast-btn')?.addEventListener('click', async () => {
+  // 2026-12-09 晚：这个入口先 await 两个接口才建弹窗，连点会在弹窗出现前
+  // 再进一次回调，最后叠出两个遮罩。拉取期间用标志位挡住，建好后由 #bc-targets 兜底。
+  if (broadcastOpening || document.querySelector('#bc-targets')) return;
+  broadcastOpening = true;
+  // 2026-12-10 交互修复：拉取群/好友最长 10s，期间必须给可见加载态。
+  // 两个入口（列表头「群发」+ 全屏页快捷操作）都置忙，避免用户以为按钮坏了。
+  const broadcastBtn = $('#session-broadcast-btn');
+  const broadcastBtnAlt = document.querySelector('[data-cc-act="broadcast"]');
+  const setBroadcastBusy = (on) => {
+    try { qaBtnBusy(broadcastBtn, on); } catch { /* ignore */ }
+    try { qaBtnBusy(broadcastBtnAlt, on); } catch { /* ignore */ }
+  };
+  setBroadcastBusy(true);
+  // 拉取期间用户可能已经关掉「会话选择」页；回来时不能把弹窗凭空盖在主界面上。
+  const pageAlive = () => {
+    const bp = document.getElementById('bigpage');
+    return !!bp && !bp.hidden;
+  };
   let groups = [], friends = [];
   try {
-    const [g, f] = await Promise.all([api('/api/onebot/groups'), api('/api/onebot/friends')]);
+    const [g, f] = await Promise.all([
+      api('/api/onebot/groups', { timeoutMs: 10000 }),
+      api('/api/onebot/friends', { timeoutMs: 10000 })
+    ]);
     groups = g.groups || [];
     friends = f.friends || [];
   } catch (e) {
-    qaAlert(`拉取群/好友列表失败：${e.message}（OneBot 未连接？）`);
+    broadcastOpening = false;
+    setBroadcastBusy(false);
+    if (pageAlive()) qaAlert(`拉取群/好友列表失败：${e.message}（OneBot 未连接？）`);
     return;
   }
+  broadcastOpening = false;
+  setBroadcastBusy(false);
+  if (!pageAlive()) return;
   if (!groups.length && !friends.length) { qaAlert('没拉到任何群和好友列表'); return; }
 
   const overlay = document.createElement('div');
@@ -804,51 +891,101 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
   overlay.setAttribute('role', 'dialog');
   overlay.setAttribute('aria-modal', 'true');
   overlay.setAttribute('aria-labelledby', 'bc-title');
-  const item = (kind, id, name) => `
-    <label class="pick-item">
-      <input type="checkbox" value="${kind}:${esc(String(id))}" />
-      <span>${esc(name)}</span>
-      <span class="muted">${esc(String(id))}</span>
-    </label>`;
+  // 2026-12-09 晚：目标行改成和「添加会话 / 白名单选择」同款卡片（头像 + 名称 +
+  // 群号/QQ），不再是纯文字 pick-item；真正的勾选值仍在隐藏 checkbox 上。
+  const item = (kind, id, name) => {
+    const sid = String(id);
+    const key = `${kind}:${sid}`;
+    const nameStr = String(name || sid);
+    const isGroup = kind === 'group';
+    let avUrl = '';
+    try {
+      // 预览模式没有 /api/avatar 后端；私聊头像别去请求，免得 404 触发全局错误提示。
+      const isPreview = (typeof state !== 'undefined' && state && state.preview);
+      if (typeof qqAvatarUrl === 'function' && !(!isGroup && isPreview)) avUrl = qqAvatarUrl(key, 100);
+    } catch { /* 头像只是装饰 */ }
+    const fb = (typeof firstGrapheme === 'function') ? firstGrapheme(nameStr, '?') : nameStr.slice(0, 1);
+    const av = avUrl
+      ? `<span class="bp-av"><img class="av-img" src="${esc(avUrl)}" alt="" loading="lazy" referrerpolicy="no-referrer" /><span class="av-fb" hidden>${esc(fb)}</span></span>`
+      : `<span class="bp-av"><span class="av-l">${esc(fb)}</span></span>`;
+    return `
+      <label class="bp-row bp-add-item pick-card">
+        <input type="checkbox" class="pick-ck" value="${esc(key)}" />
+        ${av}
+        <span class="bp-rl">
+          <span class="bp-rt">${esc(nameStr)}</span>
+          <span class="bp-ri">${isGroup ? '群号 ' : 'QQ '}${esc(sid)}</span>
+        </span>
+        <span class="bp-add-mark" aria-hidden="true">✓</span>
+      </label>`;
+  };
+  // 2026-12-09 晚：和「添加会话」统一 —— 不再把群聊 / 私聊混在一张长列表里，
+  // 用两个按钮切当前目标类型；两份列表都留在 DOM 里，切 tab 即时显示，
+  // 勾选跨类型保留（确认阶段仍按全部已勾选目标发送）。
+  const startKind = groups.length ? 'group' : 'private';
   overlay.innerHTML = `
     <div class="modal" style="width:560px">
       <div class="modal-head" id="bc-title">群发消息（勾选目标后发送）</div>
-      <div style="display:flex;gap:8px;margin-bottom:8px" id="bc-bulk">
-        <button class="btn btn-small" id="bc-all-groups">全选群（${groups.length}）</button>
-        <button class="btn btn-small" id="bc-all-friends">全选私聊（${friends.length}）</button>
-        <button class="btn btn-small" id="bc-none">全不选</button>
+      <div class="seg seg--full" id="bc-kind" role="group" aria-label="目标类型" style="margin-bottom:8px">
+        <button type="button" data-bc-kind="group" class="${startKind === 'group' ? 'on' : ''}" aria-pressed="${startKind === 'group'}"${groups.length ? '' : ' disabled'}>群聊（${groups.length}）</button>
+        <button type="button" data-bc-kind="private" class="${startKind === 'private' ? 'on' : ''}" aria-pressed="${startKind === 'private'}"${friends.length ? '' : ' disabled'}>私聊（${friends.length}）</button>
       </div>
-      <div class="modal-list" id="bc-targets">
-        ${groups.length ? `<div class="muted" style="padding:4px 8px">群聊</div>` : ''}
-        ${groups.map((g2) => item('group', g2.id, g2.name)).join('')}
-        ${friends.length ? `<div class="muted" style="padding:4px 8px;margin-top:6px">私聊（好友）</div>` : ''}
-        ${friends.map((f2) => item('private', f2.id, f2.name)).join('')}
+      <div class="pick-tools" id="bc-bulk">
+        <button class="btn btn-small" id="bc-all">全选本类</button>
+        <button class="btn btn-small" id="bc-none">全不选</button>
+        <span class="muted" id="bc-picked" style="margin-left:auto;align-self:center;font-size:12px">已选 0 个</span>
+      </div>
+      <div class="modal-list bp-add-pick-list pick-card-list" id="bc-targets">
+        <div class="bc-pane" data-pane="group"${startKind === 'group' ? '' : ' hidden'}>
+          ${groups.length ? groups.map((g2) => item('group', g2.id, g2.name)).join('') : '<div class="muted" style="padding:8px">没有群列表</div>'}
+        </div>
+        <div class="bc-pane" data-pane="private"${startKind === 'private' ? '' : ' hidden'}>
+          ${friends.length ? friends.map((f2) => item('private', f2.id, f2.name)).join('') : '<div class="muted" style="padding:8px">没有好友列表</div>'}
+        </div>
       </div>
       <!-- 发送结果：逐条列出，可滚动 + 可选中复制（2026-11-16 审查修复）。
            此前只显示"完成：N 成功 / M 失败"并在 1.6 秒后自动移除弹窗 ——
            用户知道"有失败"却看不到是哪个群、为什么，想截图/复制时窗口已经没了。 -->
       <div id="bc-results" hidden
            style="max-height:220px;overflow:auto;user-select:text;-webkit-user-select:text;font-size:12.5px;line-height:1.7;margin-top:8px;white-space:pre-wrap"></div>
-      <div class="field" style="margin-top:10px" id="bc-text-field"><label>消息内容</label>
-        <textarea id="bc-text" rows="3" placeholder="要发送的内容（所有勾选目标收到同一条）" style="width:100%"></textarea></div>
+      <div class="field" style="margin-top:10px" id="bc-text-field"><label for="bc-text">消息内容（必填）</label>
+        <textarea id="bc-text" required aria-required="true" aria-describedby="bc-hint" rows="3" placeholder="要发送的内容（所有勾选目标收到同一条）" style="width:100%"></textarea></div>
+      <!-- 2026-12-04（P0-1）：不可逆批量外发的确认视图。默认隐藏，点「发送」先出这一层，
+           列出真实目标数与消息全文，用户核对后才能真发。 -->
+      <div id="bc-confirm" hidden style="margin-top:10px;padding:10px 12px;border:1px solid var(--warn-line, var(--orange));border-radius:8px;background:var(--warn-bg, transparent)">
+        <div style="font-weight:600;margin-bottom:6px">⚠️ 即将向 <span id="bc-confirm-count">0</span> 个目标发送同一条消息</div>
+        <div id="bc-confirm-targets" class="muted" style="font-size:12px;line-height:1.6;margin-bottom:6px"></div>
+        <div class="muted" style="font-size:12px;margin-bottom:4px">消息全文：</div>
+        <div id="bc-confirm-text" style="white-space:pre-wrap;user-select:text;-webkit-user-select:text;font-size:12.5px;line-height:1.6;max-height:120px;overflow:auto"></div>
+      </div>
       <div id="bc-hint" class="muted" style="font-size:12px;margin-top:4px" role="status" aria-live="polite"></div>
       <div class="modal-foot">
         <button class="btn" id="bc-cancel">取消</button>
+        <button class="btn" id="bc-back" hidden>返回修改</button>
         <button class="btn btn-primary" id="bc-send">发送</button>
+        <!-- 发送中的中止通道：与「取消」分开，取消在发送期禁用，此钮专门中止后续循环 -->
+        <button class="btn btn-danger" id="bc-stop" hidden>停止发送</button>
       </div>
     </div>`;
   // 记住打开它的那颗按钮，关闭时把焦点还回去（键盘用户关闭后不迷失）
   const prevFocus = document.activeElement;
   document.body.appendChild(overlay);
+  // 卡片头像加载失败时显示首字，和添加会话 / 白名单选择一致。
+  if (typeof bindArchiveAvatarFallback === 'function') {
+    try { bindArchiveAvatarFallback(overlay.querySelector('#bc-targets')); } catch { /* 装饰失败不影响勾选 */ }
+  }
   // 手搓遮罩必须显式登记焦点陷阱（自动登记虽然也覆盖 .modal-overlay，
   // 但显式登记让"这个弹窗要管焦点"这件事在代码里说得清楚）
   registerFocusTrap(overlay);
   overlay.setAttribute('tabindex', '-1');
   try { overlay.focus({ preventScroll: true }); } catch { /* ignore */ }
 
-  let sending = false;   // 发送中：禁止遮罩点击 / Esc / 取消键关闭
+  let sending = false;      // 发送中：禁止遮罩点击 / Esc / 取消键关闭
+  let stopSend = false;     // 2026-12-04（P0-1）：用户点「停止发送」后置真，循环在下一个目标前跳出
+  let sendAbort = null;     // 2026-12-06：当前逐目标请求的 AbortController（停止时真正中止）
+  let confirmStage = false; // 确认阶段：已核对范围、尚未真发
   const closeBroadcast = () => {
-    if (sending) return;   // 发送期间任何关闭路径都不生效（见下方注释）
+    if (sending) return;   // 发送期间任何关闭路径都不生效（停止按钮除外）
     document.removeEventListener('keydown', onEsc, true);
     unregisterFocusTrap(overlay);
     overlay.remove();
@@ -856,53 +993,200 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
       try { prevFocus.focus({ preventScroll: true }); } catch { /* ignore */ }
     }
   };
-  const onEsc = (e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeBroadcast(); } };
+  const onEsc = (e) => {
+    if (e.key !== 'Escape') return;
+    e.preventDefault(); e.stopPropagation();
+    // 2026-12-04：确认阶段 Esc 先退回编辑，不直接丢掉用户填的内容
+    if (confirmStage) { exitConfirm(); return; }
+    closeBroadcast();
+  };
   // Esc 挂 document 捕获阶段：焦点一旦因故跑出弹窗也还能关
   document.addEventListener('keydown', onEsc, true);
 
-  overlay.querySelector('#bc-cancel').addEventListener('click', () => closeBroadcast());
-  // 发送中点遮罩**不再**关窗 —— 旧代码点掉之后循环还在继续操作已移除的节点
-  overlay.addEventListener('click', (e) => { if (e.target === overlay) closeBroadcast(); });
   const boxes = () => [...overlay.querySelectorAll('input[type=checkbox]')];
-  const setChecked = (pred, on) => boxes().forEach((b) => { if (pred(b.value)) b.checked = on; });
-  overlay.querySelector('#bc-all-groups').addEventListener('click', () => setChecked((v) => v.startsWith('group:'), true));
-  overlay.querySelector('#bc-all-friends').addEventListener('click', () => setChecked((v) => v.startsWith('private:'), true));
-  overlay.querySelector('#bc-none').addEventListener('click', () => setChecked(() => true, false));
-  overlay.querySelector('#bc-send').addEventListener('click', async (ev) => {
-    const picked = boxes().filter((b) => b.checked).map((b) => b.value);
-    const text = overlay.querySelector('#bc-text').value.trim();
+  const bcKindGroup = overlay.querySelector('#bc-kind');
+  const bcKindBtns = [...bcKindGroup.querySelectorAll('button[data-bc-kind]')];
+  const bcPanes = [...overlay.querySelectorAll('.bc-pane')];
+  const bcPicked = overlay.querySelector('#bc-picked');
+  const bcTargets = overlay.querySelector('#bc-targets');
+  const bcScroll = { group: 0, private: 0 };   // 各 tab 各自记住滚动位置
+  const activePane = () => overlay.querySelector('.bc-pane:not([hidden])');
+  const activeBoxes = () => [...(activePane()?.querySelectorAll('input[type=checkbox]') || [])];
+  const syncPicked = () => {
+    overlay.querySelectorAll('.pick-card').forEach((row) => {
+      const ck = row.querySelector('.pick-ck');
+      row.classList.toggle('on', !!(ck && ck.checked));
+    });
+    if (bcPicked) bcPicked.textContent = '已选 ' + boxes().filter((b) => b.checked).length + ' 个';
+  };
+  const setBcKind = (next) => {
+    const cur = activePane()?.dataset.pane;
+    if (cur && bcTargets) bcScroll[cur] = bcTargets.scrollTop;
+    bcKindBtns.forEach((b) => {
+      const on = b.dataset.bcKind === next;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+    bcPanes.forEach((p) => { p.hidden = p.dataset.pane !== next; });
+    // 两个 tab 共用外层滚动容器：不恢复各自位置的话，群聊滚到一半切私聊，
+    // 私聊会从中间开始，前几行被藏掉。
+    if (bcTargets) bcTargets.scrollTop = bcScroll[next] || 0;
+  };
+  bcKindGroup.addEventListener('click', (e) => {
+    const b = e.target.closest && e.target.closest('button[data-bc-kind]');
+    if (!b || b.disabled) return;
+    setBcKind(b.dataset.bcKind);
+  });
+  overlay.querySelector('#bc-targets').addEventListener('change', syncPicked);
+  syncPicked();
+  const rowName = (b) => {
+    const row = b.closest('.pick-card, .pick-item');
+    const el = row?.querySelector('.bp-rt') || row?.querySelector('span');
+    return el ? el.textContent.trim() : b.value;
+  };
+  const selectedNames = () => boxes().filter((b) => b.checked).map((b) => ({
+    key: b.value,
+    name: rowName(b)
+  }));
+
+  // ── 2026-12-04（P0-1）：确认阶段 ↔ 编辑阶段 ──────────────────────────────
+  const confirmBox = overlay.querySelector('#bc-confirm');
+  const backBtn = overlay.querySelector('#bc-back');
+  const sendBtn = overlay.querySelector('#bc-send');
+  const cancelBtn = overlay.querySelector('#bc-cancel');
+  const stopBtn = overlay.querySelector('#bc-stop');
+  const nameOf = (key) => {
+    const b = boxes().find((x) => x.value === key);
+    return b ? rowName(b) : key;
+  };
+  const enterConfirm = (picked, text) => {
+    confirmStage = true;
+    overlay.querySelector('#bc-confirm-count').textContent = String(picked.length);
+    const shown = picked.slice(0, 8).map((k) => nameOf(k));
+    const more = picked.length > shown.length ? ` …… 另 ${picked.length - shown.length} 个目标` : '';
+    overlay.querySelector('#bc-confirm-targets').textContent = shown.join('、') + more;
+    overlay.querySelector('#bc-confirm-text').textContent = text;
+    confirmBox.hidden = false;
+    backBtn.hidden = false;
+    sendBtn.textContent = `确认发给 ${picked.length} 个目标`;
+    // 确认阶段隐藏/锁定勾选与正文，避免核对内容与真实发送内容不一致
+    overlay.querySelector('#bc-bulk').classList.add('hidden');
+    overlay.querySelector('#bc-kind').classList.add('hidden');
+    const listBox = overlay.querySelector('#bc-targets');
+    if (listBox) listBox.classList.add('hidden');
+    const textField = overlay.querySelector('#bc-text-field');
+    if (textField) textField.classList.add('hidden');
+    try { backBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
+  };
+  const exitConfirm = () => {
+    confirmStage = false;
+    confirmBox.hidden = true;
+    backBtn.hidden = true;
+    sendBtn.textContent = '发送';
+    overlay.querySelector('#bc-bulk').classList.remove('hidden');
+    overlay.querySelector('#bc-kind').classList.remove('hidden');
+    const listBox = overlay.querySelector('#bc-targets');
+    if (listBox) listBox.classList.remove('hidden');
+    const textField = overlay.querySelector('#bc-text-field');
+    if (textField) textField.classList.remove('hidden');
+    try { sendBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
+  };
+  backBtn.addEventListener('click', exitConfirm);
+  cancelBtn.addEventListener('click', () => closeBroadcast());
+  // 发送中点遮罩**不再**关窗 —— 旧代码点掉之后循环还在继续操作已移除的节点
+  overlay.addEventListener('click', (e) => { if (e.target === overlay && !confirmStage) closeBroadcast(); });
+  // 「全选本类」只作用于当前 tab；「全不选」清掉群 + 私聊两份列表的勾选。
+  overlay.querySelector('#bc-all').addEventListener('click', () => {
+    activeBoxes().forEach((b) => { b.checked = true; });
+    syncPicked();
+  });
+  overlay.querySelector('#bc-none').addEventListener('click', () => {
+    boxes().forEach((b) => { b.checked = false; });
+    syncPicked();
+  });
+
+  // 「停止发送」：不在已发出的请求中途预占结果，只在循环下一个目标前生效
+  stopBtn.addEventListener('click', () => {
+    stopSend = true;
+    stopBtn.disabled = true;
+    stopBtn.textContent = '正在停止…';
+    try { sendAbort?.abort(new Error('用户停止发送')); } catch { /* ignore */ }
     const hint = overlay.querySelector('#bc-hint');
-    if (!picked.length) { hint.textContent = '先勾选至少一个目标'; return; }
-    if (!text) { hint.textContent = '消息内容不能为空'; return; }
-    const sendBtn = ev?.currentTarget || overlay.querySelector('#bc-send');
-    const cancelBtn = overlay.querySelector('#bc-cancel');
+    if (hint) hint.textContent = '正在中止当前请求…（已发出的无法撤回）';
+  });
+
+  sendBtn.addEventListener('click', async (ev) => {
+    const hint = overlay.querySelector('#bc-hint');
+    const textEl = overlay.querySelector('#bc-text');
+    // 阶段一：点「发送」只做校验 + 进入确认，不真发
+    if (!confirmStage) {
+      const picked = boxes().filter((b) => b.checked).map((b) => b.value);
+      const text = textEl.value.trim();
+      if (!picked.length) { hint.textContent = '先勾选至少一个目标'; return; }
+      if (!text) {
+        hint.textContent = '消息内容不能为空，请先输入要发送的内容';
+        textEl.setAttribute('aria-invalid', 'true');
+        textEl.addEventListener('input', () => { textEl.removeAttribute('aria-invalid'); hint.textContent = ''; }, { once: true });
+        try { textEl.focus({ preventScroll: false }); } catch { /* ignore */ }
+        return;
+      }
+      enterConfirm(picked, text);
+      hint.textContent = '已核对范围？确认后才会真正发送。';
+      return;
+    }
+    // 阶段二：确认后真发
+    const picked = selectedNames().map((x) => x.key);
+    const text = overlay.querySelector('#bc-text').value.trim();
     if (sending) return;
     sending = true;
-    sendBtn.disabled = true;
-    sendBtn.setAttribute('aria-busy', 'true');
+    stopSend = false;
+    confirmStage = false;
+    // 2026-12-12（P2-8）：原来写的是 disabled + aria-busy + 把文案换成「发送中…」，
+    // 按钮自适应宽，按钮上的「确认发给 N 个目标」会整段跳一下。改走 01-base.css 的
+    // 加载态契约（原文案 + spinner）—— 发送期间用户还能盯着目标数核对。
+    // 收尾时按钮被 .hidden（见下方），弹窗关闭走 overlay.remove()，节点直接销毁，
+    // 所以不需要（也没有地方）复位。
+    qaBtnBusy(sendBtn, true);
     if (cancelBtn) cancelBtn.disabled = true;
+    confirmBox.hidden = true;
+    backBtn.hidden = true;
+    // 亮出唯一的停止通道
+    stopBtn.hidden = false;
+    stopBtn.disabled = false;
+    try { stopBtn.focus({ preventScroll: true }); } catch { /* ignore */ }
     // 2026-11-29（SILENT-5 S4）：循环里两处 `if (!overlay.isConnected) return`
     //   会跳过函数末尾的 sending=false —— sending 永久为真，closeBroadcast 的
     //   `if (sending) return` 让 Esc/遮罩/关闭键全废。用 try/finally 兜住复位。
     try {
     const results = [];
+    const ac = new AbortController();
+    sendAbort = ac;
     for (const key of picked) {
-      // ⚠️ 每轮开头判活：弹窗若已从文档移除（页面重渲染 / 别的路径关掉了它），
-      //    立刻停止 —— 不要对着已经消失的节点继续发请求。
+      // 每轮开头判活 + 判停止：两者都在「下一个目标开始前」生效
       if (!overlay.isConnected) return;
+      if (stopSend || ac.signal.aborted) { hint.textContent = `已停止：${results.length}/${picked.length} 已处理（已发出的无法撤回）`; break; }
       const [kind, id] = key.split(':');
       try {
-        await api(`/api/chats/${kind}_${id}/test-send`, { method: 'POST', body: JSON.stringify({ text }) });
+        // 同时保留"用户停止"与 30 秒超时；api() 只会在没有 signal 时自己
+        // 装 timeout Signal，所以这里合并两个信号。
+        const reqSignal = (typeof AbortSignal.any === 'function')
+          ? AbortSignal.any([ac.signal, AbortSignal.timeout(30000)])
+          : ac.signal;
+        await api(`/api/chats/${kind}_${id}/test-send`, {
+          method: 'POST', body: JSON.stringify({ text }), signal: reqSignal
+        });
         results.push({ key, ok: true, msg: '' });
       } catch (e) {
         results.push({ key, ok: false, msg: String(e && e.message ? e.message : e) });
+        if (ac.signal.aborted) break;
       }
       if (!overlay.isConnected) return;
       hint.textContent = `发送中… ${results.length}/${picked.length}`;
     }
     const okCount = results.filter((r) => r.ok).length;
     const failCount = results.length - okCount;
-    hint.textContent = `完成：${okCount} 成功 / ${failCount} 失败`;
+    const stopNote = (stopSend || ac.signal.aborted) ? '（已手动停止）' : '';
+    hint.textContent = `完成：${okCount} 成功 / ${failCount} 失败${stopNote}`;
     // 结果逐条列出（含失败原因），**不自动关闭** —— 用户要能慢慢看 / 截图 / 复制。
     const resultsBox = overlay.querySelector('#bc-results');
     if (resultsBox) {
@@ -921,6 +1205,7 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
     if (textField) textField.classList.add('hidden');
     // 收尾：发送按钮换成「关闭」，改由用户决定什么时候关
     sendBtn.classList.add('hidden');
+    stopBtn.hidden = true;   // 发送已结束，停止通道不再需要
     if (cancelBtn) {
       cancelBtn.disabled = false;
       cancelBtn.textContent = '关闭';
@@ -931,6 +1216,7 @@ $('#session-broadcast-btn')?.addEventListener('click', async () => {
     }
     } finally {
       sending = false;
+      sendAbort = null;
     }
   });
 });

@@ -57,7 +57,8 @@ test('自动保存：saved:false 不再闪“✓ 已保存”', () => {
   const src = read('ui/app/07-settings-events.js');
   assert.match(src, /if \(data && data\.saved === false\)/);
   assert.match(src, /改动未写入磁盘，正在重试/);
-  assert.match(src, /scheduleSave\(3000\)/);
+  assert.match(src, /scheduleSave\(saveRetryDelay\)/, '失败后按退避重试');
+  assert.match(src, /saveRetryDelay = Math\.min\(60000, saveRetryDelay \* 2\)/, '退避要封顶');
 });
 
 test('配置路由：atomicWriteText 失败也回 saved:false', () => {

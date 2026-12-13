@@ -65,7 +65,9 @@ function builtinLooseSend(text) {
   if (!t) return null;
   if (t.length > 120) return null;
   if (t.split(/\r?\n/).filter((x) => x.trim()).length > 2) return null;
-  if (/【|】|```|^\s*[-*]\s|^\s*\d+[.、]/.test(t)) return null;
+  // 2026-12-12：加 m 标志 —— 这里允许最多 2 行正文，旧写法只查首行，
+  // 第二行的列表标记（如"1. xxx"）会漏拦，被当成"机器人自己发的候选回复"误吞。
+  if (/【|】|```|^\s*[-*]\s|^\s*\d+[.、]/m.test(t)) return null;
   if (/可以回|可以这样|或者|备选|→|->|我打算|我准备|应该|需要|判断|分析|用户|这句|这段话/.test(t)) return null;
   if (/不接|不回|潜水|安静|跳过|略过|无关|没叫我|没人叫|不插嘴|不说话|不用回/.test(t)) return null;
   if (/^我(在|要|需|应该|想先|先)/.test(t)) return null;

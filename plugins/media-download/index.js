@@ -27,9 +27,60 @@ import {
 import {
   resolveAwemeId, looksLikeDouyinShare, downloadAndSend as downloadDouyin, briefFailure as dyFailure
 } from './douyin.js';
+import { withinWindow } from '../../src/elapsed.js';
 
 let config = () => ({});
 let log = () => {};
+
+// ── 同一链接的短期认领表 ────────────────────────────────────────────────
+// 只靠 bili/douyin 内部的 inFlight 只能挡**同时**下载，挡不住下面两种顺序重复：
+//   · 群友 A 发的链接被机器人转发后，群友 B 引用 A/机器人的消息再说一句；
+//   · 同一条消息/同一链接在几分钟内被重复粘贴、或协议端重放（核心 5 分钟去重
+//     之外，媒体转发是异步的，去重窗口过后仍可能再跑一次）。
+// 第二个请求会重新下载一遍，随后被 sender.sendMedia 的去重拒绝，表现为
+// 「媒体明明已经发过，群里却又出现一条下载失败提示」。这里在**解析出平台 id
+// 之后、开始下载之前**按 会话+平台+id 认领；失败立即释放，成功保留 10 分钟。
+// 注意：只跳过重复，不影响首次发送；跨群不共享键，A 群转发过的视频在 B 群
+// 仍然可以正常转发。
+const RECENT_TTL_MS = 10 * 60 * 1000;
+const RECENT_MAX = 400;
+const recentMedia = new Map();
+
+function recentKey(chatKey, platform, id) {
+  const chat = String(chatKey || '');
+  const p = String(platform || '');
+  const item = String(id || '');
+  if (!chat || !p || !item) return '';
+  return `${chat}|${p}|${item}`;
+}
+
+function pruneRecent(now = Date.now()) {
+  for (const [key, rec] of recentMedia) {
+    if (!withinWindow(rec?.at, RECENT_TTL_MS, now)) recentMedia.delete(key);
+  }
+  while (recentMedia.size > RECENT_MAX) {
+    const oldest = recentMedia.keys().next().value;
+    if (oldest === undefined) break;
+    recentMedia.delete(oldest);
+  }
+}
+
+/** 认领一条待处理的媒体。返回 { ok, key }：ok=false 表示 10 分钟内已认领/已成功。 */
+function beginRecent(chatKey, platform, id, now = Date.now()) {
+  const key = recentKey(chatKey, platform, id);
+  if (!key) return { ok: true, key: '' };
+  pruneRecent(now);
+  if (recentMedia.has(key)) return { ok: false, key };
+  recentMedia.set(key, { at: now, state: 'pending' });
+  return { ok: true, key };
+}
+
+/** 下载/发送结束后结算：成功保留认领，失败释放让下一次还能重试。 */
+function finishRecent(key, ok, now = Date.now()) {
+  if (!key) return;
+  if (ok) recentMedia.set(key, { at: now, state: 'done' });
+  else recentMedia.delete(key);
+}
 
 export function setup(api) {
   config = api.config;
@@ -76,16 +127,32 @@ export const providers = {
     // 不认领：让同一个能力下的其它提供者（其它平台的插件）拿到这次机会
     if (!platform) return { ok: false, skip: true };
 
+    // 缺上下文时不建键（recentKey 返回空串 = 不启用重复过滤），
+    // 避免把不相干的调用都塞进同一个 ":" 桶里误伤。
+    const chatKey = kind && chatId ? `${kind}:${chatId}` : '';
+    let claim = { ok: true, key: '' };
     try {
       if (platform === 'bilibili') {
         const bvid = await resolveBvid({ url: link }, { onebot });
+        claim = beginRecent(chatKey, platform, bvid);
+        if (!claim.ok) {
+          log(`${chatKey} 同一 B站视频 ${bvid} 10 分钟内已处理，跳过重复转发`);
+          return { ok: false, skip: true };
+        }
         const r = await downloadBilibili(bvid, { onebot, sender, kind, chatId, params: settings() });
+        finishRecent(claim.key, true);
         return {
           ok: true, platform, kind: 'video', title: r.title, durationSec: r.dur, filePath: r.filePath
         };
       }
       const awemeId = await resolveAwemeId({ url: link }, { onebot });
+      claim = beginRecent(chatKey, platform, awemeId);
+      if (!claim.ok) {
+        log(`${chatKey} 同一抖音内容 ${awemeId} 10 分钟内已处理，跳过重复转发`);
+        return { ok: false, skip: true };
+      }
       const r = await downloadDouyin(awemeId, { onebot, sender, kind, chatId, params: settings() });
+      finishRecent(claim.key, true);
       return {
         ok: true,
         platform,
@@ -96,6 +163,9 @@ export const providers = {
         filePath: r.filePath ?? null
       };
     } catch (error) {
+      // 下载/发送失败必须释放认领：群友稍后重发同一链接时应该能重试，
+      // 不能因为一次网络抖动把这条视频锁死 10 分钟。
+      finishRecent(claim.key, false);
       const message = String(error?.message ?? error);
       log(`${platform} 下载失败: ${message}`);
       return { ok: false, platform, error: message, friendly: briefFailure(platform, error) };
@@ -105,4 +175,8 @@ export const providers = {
 
 export function available() { return { ok: true }; }
 
-export const internals = { detectPlatform, settings, briefFailure };
+export const internals = {
+  detectPlatform, settings, briefFailure,
+  recentKey, beginRecent, finishRecent, RECENT_TTL_MS, RECENT_MAX,
+  __resetRecent: () => recentMedia.clear()
+};

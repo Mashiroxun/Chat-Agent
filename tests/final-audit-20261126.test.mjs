@@ -115,11 +115,13 @@ test('fix.rollback：未落地的工单拒绝回滚；同一快照只允许回�
   fs.mkdirSync(fixes, { recursive: true });
 
   // ① 状态 proposed、快照里有 isNew 路径 —— 从未写过盘，回滚必须拒绝
-  const neverApplied = path.join(tmp, 'never-applied.txt');
+  const dataSafe = path.join(tmp, 'plugin-data', 'tests');
+  fs.mkdirSync(dataSafe, { recursive: true });
+  const neverApplied = path.join(dataSafe, 'never-applied.txt');
   fs.writeFileSync(neverApplied, 'keep me');
   fs.writeFileSync(path.join(fixes, 'f-never.json'), JSON.stringify({
     id: 'f-never', status: 'proposed', createdAt: Date.now(), proposal: { changes: [] },
-    snapshot: { files: [{ scope: 'data', path: 'never-applied.txt', isNew: true }], at: Date.now() }
+    snapshot: { files: [{ scope: 'data', path: 'plugin-data/tests/never-applied.txt', isNew: true }], at: Date.now() }
   }));
   const r1 = await m.providers['fix.rollback']({ fixId: 'f-never' });
   assert.equal(r1.ok, false, '未落地的工单不该允许回滚');
@@ -127,11 +129,11 @@ test('fix.rollback：未落地的工单拒绝回滚；同一快照只允许回�
   assert.ok(fs.existsSync(neverApplied), '拒绝回滚时不能删掉任何文件');
 
   // ② 已落地 → 第一次回滚成功；回滚后文件被重新创建 → 第二次必须拒绝且不删文件
-  const target = path.join(tmp, 'made.txt');
+  const target = path.join(dataSafe, 'made.txt');
   fs.writeFileSync(target, 'new');
   fs.writeFileSync(path.join(fixes, 'f-done.json'), JSON.stringify({
     id: 'f-done', status: 'committed', createdAt: Date.now(), proposal: { changes: [] },
-    snapshot: { files: [{ scope: 'data', path: 'made.txt', isNew: true }], at: Date.now() }
+    snapshot: { files: [{ scope: 'data', path: 'plugin-data/tests/made.txt', isNew: true }], at: Date.now() }
   }));
   const r2 = await m.providers['fix.rollback']({ fixId: 'f-done' });
   assert.equal(r2.ok, true, '已落地的工单必须能回滚');
@@ -146,9 +148,9 @@ test('fix.rollback：未落地的工单拒绝回滚；同一快照只允许回�
   // ③ 部分落地（commit 中途失败）必须仍能回滚 —— 守卫不能写成"只认 committed"
   fs.writeFileSync(path.join(fixes, 'f-partial.json'), JSON.stringify({
     id: 'f-partial', status: 'verified', createdAt: Date.now(), proposal: { changes: [] },
-    snapshot: { files: [{ scope: 'data', path: 'made2.txt', isNew: true }], at: Date.now(), partial: true }
+    snapshot: { files: [{ scope: 'data', path: 'plugin-data/tests/made2.txt', isNew: true }], at: Date.now(), partial: true }
   }));
-  fs.writeFileSync(path.join(tmp, 'made2.txt'), 'half');
+  fs.writeFileSync(path.join(dataSafe, 'made2.txt'), 'half');
   const r4 = await m.providers['fix.rollback']({ fixId: 'f-partial' });
   assert.equal(r4.ok, true, 'partial 快照必须允许回滚');
 });
@@ -362,8 +364,8 @@ test('桌宠 IPC：qqa-chat:send 只放行经过选择流程的文件路径', ()
   const src = read('electron/desktop-pet.js');
   assert.ok(src.includes('const pickedChatFiles = new Map();'), '必须有"已选文件"登记表');
   const send = slice(src, "handleChat('qqa-chat:send'", "handleChat('qqa-chat:pick-files'");
-  assert.ok(send.includes('isPickedFile(f.path)'), 'send 必须逐个校验来源');
-  assert.ok(send.includes('这个文件没有经过选择流程'), '来源不明时必须明确报错');
+  assert.ok(send.includes('partitionPickedFiles(incoming, isPickedFile)'), 'send 必须逐个校验来源');
+  assert.ok(send.includes('这些文件的选择已过期'), '来源不明/过期时必须明确报错');
   // 两个合法来源都要登记
   const pick = slice(src, "handleChat('qqa-chat:pick-files'", "handleChat('qqa-chat:path-for'");
   assert.ok(pick.includes('rememberPickedFile(p)'), 'pick-files 必须登记');

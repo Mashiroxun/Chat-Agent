@@ -1,0 +1,164 @@
+/* 2026-12-06：点击/按下反馈补齐。
+ *
+ * 这些控件原来只有 hover、没有 :active —— 鼠标按下时界面完全没反应，
+ * 尤其是表情/市场/设置里的小按钮，点完不确定“到底有没有点中”。
+ *
+ * 规则只补按下态，不改 hover / 布局；原有颜色、边框、阴影过渡保留。
+ * 01-base.css 的 prefers-reduced-motion 会把过渡压到 1ms，下面不再重复处理。
+ */
+
+/* 兜底：即使以后新增了没写 :active 的按钮，按下也至少有一次淡出反馈。
+   用 :where() 把特异性降为 0，下面所有具体规则（缩放/下沉/变淡）都会覆盖它。 */
+:where(
+  button:active:not(:disabled):not([aria-disabled='true']),
+  [role='button']:active,
+  [role='tab']:active,
+  a[href]:active,
+  [onclick]:active,
+  .clickable:active
+) {
+  opacity: .9;
+}
+
+/* JS 兜底（ui/press-feedback.js）：给任何 cursor:pointer 的自绘 div/span/label
+   在按下的这一下加 .qa-pressed。它只作用于精确的点击目标，不覆盖整块祖先。
+   2026-12-09 审查修复：原先写的是 `transition: opacity .08s ... !important` ——
+   transition 是**简写**属性，会把被命中元素自身的 transition 整条替换掉。
+   .session-item / .chat-item / .bp-row 这些行在下面 125 行有
+   `transition: background-color .1s, opacity .1s`，按下时被 .qa-pressed 命中，
+   background-color 的过渡直接消失 → 背景色硬切（而下面 127 行正好给它们设了
+   :active 背景），观感就是"按下闪一下"。
+   改为只覆盖 opacity 这一条属性、不用简写，其它属性的过渡保持原样。
+   ⚠️ 2026-12-12 复核：**这个修复没生效**。`transition-property` 和 `transition`
+   简写一样是**整条替换**属性列表（CSS 没有"追加"写法），写成
+   `transition-property: opacity !important` 仍然把被命中元素的
+   background-color / transform / color 过渡一并清掉 —— 上面注释描述的
+   "按下闪一下"原样存在：.session-item 的 :active 背景硬切（它自己的
+   background-color 180ms 过渡被顶掉）、.btn 的 70ms 按压缩放退化成瞬切。
+   既然要的是"不碰别的属性"，那就不该碰 transition：只留 opacity: .9，让元素
+   自己的 transition 决定要不要淡入淡出。
+     · 自带 opacity 过渡的（.bp-row / .bp-nav / .pick-item / .sel-opt 等，下面
+       122 行的 :where() 规则）→ 照旧 100ms 淡入淡出；
+     · 没有的（.session-item / .chat-item，03-workspace.css:732 只过渡
+       background-color / color）→ 瞬时 10% 压暗。10% 的瞬时变化足够当按下反馈，
+       比"为了淡入而牺牲掉背景/位移过渡"划算。 */
+.qa-pressed {
+  opacity: .9 !important;
+}
+
+/* 小圆片 / 图标钮 / 窗控：按下缩一点。 */
+.filter-chip:active,
+.rs-chip:active,
+.idbar-refresh:active,
+.bp-back:active,
+.bp-min:active,
+.bp-max:active,
+.bp-x:active,
+.sr-x:active,
+.doctor-sub:active {
+  transform: scale(.94);
+}
+
+/* 这些类的基础规则把 transition 覆盖成不含 transform；补一条只针对
+   transform/opacity 的过渡，不改它们原有的颜色/阴影动画节奏。 */
+.filter-chip,
+.rs-chip,
+.idbar-refresh,
+.bp-back,
+.bp-min,
+.bp-max,
+.bp-x,
+.sr-x,
+.doctor-sub {
+  transition-property: transform, opacity, color, border-color, background-color, box-shadow;
+  transition-duration: var(--dur-hover), var(--dur-leave), var(--dur-leave), var(--dur-leave), var(--dur-leave), var(--dur-leave);
+  transition-timing-function: var(--ease-out-quart), var(--ease-in-out), var(--ease-in-out), var(--ease-in-out), var(--ease-in-out), var(--ease-in-out);
+}
+
+/* 更新报告：版本折叠行 / 关闭按钮；人设卡整卡点击。 */
+.sr-vh { transition: opacity .12s var(--ease-in-out); }
+.sr-vh:active { opacity: .65; }
+.mcard-big:active { transform: scale(.99); }
+
+/* 市场刷新 / 安装 / 管理：按下轻微下沉 + 缩小。 */
+.mk-refresh,
+.mk-btn {
+  transition-property: color, border-color, background-color, transform;
+  transition-duration: .12s, .12s, .12s, .1s;
+  transition-timing-function: var(--ease-in-out), var(--ease-in-out), var(--ease-in-out), var(--ease-out-quart);
+}
+.mk-refresh:active {
+  transform: translateY(1px) scale(.98);
+}
+.mk-btn:active:not(:disabled) {
+  transform: translateY(1px) scale(.98);
+}
+
+/* 下拉触发条：按下下沉，和 .btn / .nav-btn 的“压下去”手感一致。 */
+.sel-head {
+  transition-property: border-color, box-shadow, transform;
+  transition-duration: var(--dur-leave), var(--dur-leave), var(--dur-slow);
+  transition-timing-function: var(--ease-in-out), var(--ease-in-out), var(--ease-out-quart);
+}
+.sel-head:hover {
+  transition-property: border-color, box-shadow, transform;
+  transition-duration: var(--dur-hover), var(--dur-hover), var(--dur-hover);
+  transition-timing-function: var(--ease-in-out), var(--ease-in-out), var(--ease-out-quart);
+}
+.sel-head:active {
+  transform: translateY(1px);
+}
+
+/* 帮助问号：按下缩圈。 */
+.h2-help,
+.h3-help {
+  transition-property: color, border-color, background-color, transform;
+  transition-duration: .15s, .15s, .15s, .1s;
+  transition-timing-function: var(--ease-in-out), var(--ease-in-out), var(--ease-in-out), var(--ease-out-quart);
+}
+.h2-help:active,
+.h3-help:active {
+  transform: scale(.86);
+}
+
+/* 文字型按钮：按下变淡，不缩放（避免文字抖动）。 */
+.uh-link:active,
+.uic-drill:active,
+.set-hint-x:active {
+  opacity: .6;
+}
+
+/* 自绘行 / 下拉项 / 选择行：背景按下反馈（全局 JS 兜底之外再加一道 CSS）。 */
+:where(
+  .session-item,
+  .chat-item,
+  .bp-row,
+  .bp-nav,
+  .bp-add-item,
+  .pick-item,
+  .mm-model,
+  .sel-opt
+) {
+  transition: background-color .1s var(--ease-in-out), opacity .1s var(--ease-in-out);
+}
+.session-item:active,
+.chat-item:active,
+.bp-row:active,
+.bp-nav:active,
+.bp-add-item:active,
+.pick-item:active,
+.mm-model:active,
+.sel-opt:active {
+  background: var(--active);
+}
+.tool-category-toggle {
+  transition: opacity .1s var(--ease-in-out);
+}
+.tool-category-toggle:active {
+  opacity: .7;
+}
+
+/* 用量条形行：按下加深背景；.contrast / 占位行不是可点行，排除。 */
+.uc-bar-row:not(.contrast):not(.uc-ph):active {
+  background: var(--active);
+}

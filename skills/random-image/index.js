@@ -6,6 +6,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { runSetuRequest } from './setu.js';
+import { NSFW_TRIGGER_RE } from './config.js';
 
 let getConfig = () => ({
   maxCount: 3,
@@ -28,7 +29,7 @@ function normalizedConfig() {
     api,
     booru: { ...booru, enabled: source !== 'local' && booru.enabled !== false },
     send: { ...(raw.send || {}), count: maxCount, maxImageBytes, nsfwAllowed: !safeMode, sfwAllowed: true },
-    nsfwFilter: { ...(raw.nsfwFilter || {}), enabled: safeMode },
+    nsfwFilter: { ...(raw.nsfwFilter || {}) },
     chatFilter: raw.chatFilter
   };
 }
@@ -119,12 +120,15 @@ export function setup(api) {
 export const providers = {
   'image.random': async ({ count, tags, chatKey } = {}) => {
     const cfg = normalizedConfig();
-    const wanted = cfg.send.nsfwAllowed ? 'nsfw' : 'sfw';
+    const keyword = String(tags || '').trim();
+    // 默认发 SFW；只有用户明确要色图（且全局允许 NSFW）时才走 NSFW。
+    // 随机池没有“本次 category = nsfw”的显式信号，不能因为 safeMode 关闭就默认发色图。
+    const wanted = cfg.send.nsfwAllowed && NSFW_TRIGGER_RE.test(keyword) ? 'nsfw' : 'sfw';
     const result = await runSetuRequest({
       cfg: { ...cfg, send: { ...cfg.send, count: Math.min(cfg.send.count, Math.max(1, Math.trunc(Number(count) || cfg.send.count))) } },
       // 2026-11-18 修（P2）：这里原来写死空串，导致会话级黑白名单 / NSFW 白名单在
       // 工具路径下全部失效（空 chatKey 被当成"私聊、无 id"，白名单语义默认放行）。
-      chatKey: String(chatKey || ''), requested: wanted, keyword: String(tags || '').trim()
+      chatKey: String(chatKey || ''), requested: wanted, keyword
     });
     if (result?.outcome !== 'ok') return { ok: false, images: [], error: result?.message || result?.outcome || 'image unavailable' };
     // 2026-11-28 修（审查 P3）：`url` 字段装的是**本地绝对路径**（image.file）——

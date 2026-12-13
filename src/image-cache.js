@@ -370,6 +370,50 @@ export function cacheStats() {
   return { count: Object.keys(idx).length, bytes };
 }
 
+/**
+ * 清空图片缓存（只删 data/image-cache 下的缓存图片，不动聊天记录/记忆/表情库）。
+ * 2026-12-05：缓存总量上限 2GB，但本机实测已到 1.07GB；给设置页一个显式清理入口。
+ * 返回释放的张数与字节数；索引文件本身保留，清空后写回 {}。
+ */
+export function clearImageCache() {
+  let removed = 0;
+  let bytes = 0;
+  const isCacheImage = /\.(?:jpe?g|png|gif|webp|bmp|avif)$/i;
+  try {
+    const idx = loadIndex();
+    for (const [k, v] of Object.entries(idx)) {
+      try {
+        const p = path.join(dir(), String(v?.file || ''));
+        const st = fs.statSync(p);
+        bytes += st.size;
+        fs.unlinkSync(p);
+        removed += 1;
+      } catch { /* 文件已经不在了：只清索引 */ }
+      delete idx[k];
+    }
+    // 索引没登记到的孤儿图片也一起清掉（旧版本/写索引失败留下的）。
+    try {
+      for (const f of fs.readdirSync(dir())) {
+        if (!isCacheImage.test(f)) continue;   // index.json / *.tmp / *.corrupt-* 都不碰
+        try {
+          const p = path.join(dir(), f);
+          const st = fs.statSync(p);
+          if (!st.isFile()) continue;
+          fs.unlinkSync(p);
+          bytes += st.size;
+          removed += 1;
+        } catch { /* 并发删掉/占用：跳过 */ }
+      }
+    } catch { /* 目录不存在：没有缓存 */ }
+    dirty = true;
+    saveIndex();
+    logger.info('image-cache', `手动清空图片缓存：${removed} 张 / ${(bytes / 1048576).toFixed(1)}MB`);
+  } catch (error) {
+    logger.warn('image-cache', `清空图片缓存失败：${error?.message ?? error}`);
+  }
+  return { removed, bytes };
+}
+
 /** 测试用：清空索引与文件（不影响其它数据）。 */
 export function __resetForTest() {
   try { fs.rmSync(dir(), { recursive: true, force: true }); } catch { /* ignore */ }

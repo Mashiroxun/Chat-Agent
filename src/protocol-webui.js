@@ -34,6 +34,18 @@
 //   未同意协议时，除 CONSENT_ALLOWLIST 外的接口返回 403 + {consentRequired:true}
 //   必须改密码时，除 MUST_CHANGE_ALLOWLIST 外的接口返回 403 + {mustChangePassword:true}
 
+// 多开（QQ_AGENT_PROFILE）时 WebUI 端口必须跟着 offset 走，否则 #2 会登录到
+// #1 的协议端，并在「一键接入」里把 #1 正在用的号卸掉（见 profile.js webuiPort）。
+import { webuiPort } from './profile.js';
+
+/**
+ * 协议端 WebUI 的默认地址。抽成函数（而不是常量）是为了让单测能改 env 后重新求值，
+ * 也避免模块求值顺序影响 offset —— 它只在 createWebuiClient 被调用时算一次。
+ */
+export function defaultWebuiBaseUrl() {
+  return `http://127.0.0.1:${webuiPort()}`;
+}
+
 /** 登录失败的分类：调用方据此决定"重试 / 等 / 让用户填密码 / 让用户去控制台"。 */
 export const LOGIN_KIND = {
   OK: 'ok',
@@ -52,11 +64,11 @@ function joinUrl(base, path) {
 
 /**
  * @param {object} deps
- * @param {string} [deps.baseUrl]      默认 http://127.0.0.1:5099
+ * @param {string} [deps.baseUrl]      默认取 defaultWebuiBaseUrl()（主实例 5099，多开按 profile 偏移）
  * @param {Function} [deps.fetchImpl]  注入 fetch（单测用）
  * @param {number} [deps.timeoutMs]
  */
-export function createWebuiClient({ baseUrl = 'http://127.0.0.1:5099', fetchImpl = null, timeoutMs = 8000 } = {}) {
+export function createWebuiClient({ baseUrl = defaultWebuiBaseUrl(), fetchImpl = null, timeoutMs = 8000 } = {}) {
   const doFetch = fetchImpl || globalThis.fetch;
 
   async function request(path, { method = 'GET', token = '', body = null, timeout = timeoutMs } = {}) {

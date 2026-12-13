@@ -245,7 +245,8 @@
     }
     .wrow:hover { background: rgba(127, 127, 127, 0.16); }
     /* 2026-11-16 审查修复：可点击的菜单项给指针光标与键盘焦点环（尺寸/透明度行保持默认） */
-    .wrow[role='menuitem'] { cursor: pointer; }
+    .wrow[role='menuitem'] { cursor: pointer; transition: background-color 100ms ease, transform 80ms ease; }
+    .wrow[role='menuitem']:active { background: rgba(127, 127, 127, .24); transform: translateX(1px); }
     .wrow[role='menuitem']:focus-visible { outline: 2px solid var(--accent, #3d8bfd); outline-offset: -2px; }
     .wrow .wtick {
       flex: none;

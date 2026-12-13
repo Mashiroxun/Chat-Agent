@@ -79,6 +79,7 @@ let dataRootDir = null;
 let appRoot = null;
 let saveTimer = null;
 let periodicTimer = null;
+let startupTimer = null;
 
 const store = {
   lastRunAt: 0,
@@ -871,7 +872,29 @@ export function setup(api) {
     }
   });
 
-  if (cfg().startupCheck) {
+  scheduleStartupCheck();
+  startPeriodicCheck();
+
+  log(`已启动（只读体检；数据目录 ${dataRoot}）`);
+}
+
+// 2026-12-06（审计 P2）：harness 重扫时 manager.register 会先调旧实例的
+// deactivate（清掉下面两个 timer），而 setup 只在首次执行。doctor 原来没有
+// activate，导致任何 /api/skills/reload 之后周期体检永久停止；启动 3 秒内
+// 被重扫时连启动体检也会消失。把 timer 启停拆成可重复调用的小函数。
+function scheduleStartupCheck() {
+  if (!cfg().startupCheck) {
+    if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
+    return;
+  }
+  if (startupTimer) return;
+  if (store.lastRunAt) return;   // 已经跑过启动体检，重扫不重复扫
+  // 2026-12-05：启动体检原先同步跑在 setup() 里，而 setup() 位于启动关键路径
+  // （registerHarness → UI 出现之前）。会话多时一次要同步读/解析数百个会话文件，
+  // 窗口得等它跑完。现在延后 3 秒，先让界面出来；结果照旧写 last-report.json，
+  // 自检页打开时能直接看到。deactivate() 会清掉这个定时器，避免退出后还跑。
+  startupTimer = setTimeout(() => {
+    startupTimer = null;
     try {
       const r = runDiagnosis();
       log(`启动体检完成：${r.verdict}（严重 ${r.counts.critical} / 警告 ${r.counts.warning} / 提示 ${r.counts.info}）`);
@@ -879,20 +902,30 @@ export function setup(api) {
     } catch (e) {
       log('启动体检失败：', e?.message || e);
     }
-  }
+  }, 3000);
+  startupTimer.unref?.();
+}
 
+function startPeriodicCheck() {
   const perMin = Number(cfg().periodicCheckMin) || 0;
-  if (perMin > 0) {
-    periodicTimer = setInterval(() => {
-      try { runDiagnosis(); } catch (e) { log('定时巡检失败：', e?.message || e); }
-    }, perMin * 60 * 1000);
-    try { periodicTimer.unref?.(); } catch { /* ignore */ }
+  if (perMin <= 0) {
+    if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
+    return;
   }
+  if (periodicTimer) return;
+  periodicTimer = setInterval(() => {
+    try { runDiagnosis(); } catch (e) { log('定时巡检失败：', e?.message || e); }
+  }, perMin * 60 * 1000);
+  try { periodicTimer.unref?.(); } catch { /* ignore */ }
+}
 
-  log(`已启动（只读体检；数据目录 ${dataRoot}）`);
+export function activate() {
+  scheduleStartupCheck();
+  startPeriodicCheck();
 }
 
 export function deactivate() {
+  if (startupTimer) { clearTimeout(startupTimer); startupTimer = null; }
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   if (periodicTimer) { clearInterval(periodicTimer); periodicTimer = null; }
   flushNow();

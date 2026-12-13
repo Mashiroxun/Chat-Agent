@@ -363,7 +363,8 @@ test('R12-8 首页 STAGE_CHANGELOG：令牌条目只出现一次、日期已推�
   const changelog = new Function(`return ${m[1]};`)();
   assert.ok(changelog[0].date >= '2026-11-29', '本轮收尾必须把日期推到 11-29，让已关闭报告的用户重新看到');
   const tokenItem = '修复 清除 HTTP 令牌后请求仍带着旧令牌：现在清空就是真的清空，不再偷偷回落到另一个令牌';
-  assert.equal(changelog[0].items.filter((s) => s === tokenItem).length, 1, '重复条目必须删掉且保留原条目');
+  const all = changelog.flatMap((c) => c.items);
+  assert.equal(all.filter((s) => s === tokenItem).length, 1, '重复条目必须删掉且保留原条目');
 });
 
 // ── 9. 用量缓存 key：真实改价后必须换 key ───────────────────────────────

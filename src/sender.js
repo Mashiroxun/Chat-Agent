@@ -9,11 +9,17 @@ import { sleep, randInt, createSendChain, formatClockTime } from './util.js';
 import { mdToPlain, splitForQQ, unwrapStrayBrackets, humanizeChatText } from './md-to-plain.js';
 import { logger } from './logger.js';
 import { noteSendRejected } from './ban-state-client.js';
-import { withinWindow, expiredSince } from './elapsed.js';
+import { withinWindow } from './elapsed.js';
 
 // 限频回退值统一取自 DEFAULT_CONFIG，杜绝"代码默认 80 / 回退值 8 / UI 回退 8"三处打架。
 const DEFAULT_MAX_PER_MINUTE = DEFAULT_CONFIG.send.maxPerMinute;
 const DEFAULT_MAX_PER_HOUR = DEFAULT_CONFIG.send.maxPerHour;
+// 每会话表的空闲淘汰上限：这些表按 chatKey 只增不减，长期运行/群多时是慢性泄漏。
+// 只在超过上限时清扫，正常聊天路径零额外遍历。
+const SEND_CHAIN_MAX = 2000;
+const SEND_CHAIN_IDLE_MS = 30 * 60 * 1000;
+const RATE_TABLE_MAX = 2000;
+const RECENT_SENT_MAX = 500;
 
 /**
  * 发送结果是否“不确定”：响应超时/连接被掐断时，协议端可能已经收完并发出去了。
@@ -25,7 +31,10 @@ const DEFAULT_MAX_PER_HOUR = DEFAULT_CONFIG.send.maxPerHour;
  * 直接被去重拒绝，表现成"图丢了"。
  */
 function isAmbiguousSendError(error) {
-  return /超时|timeout|timed out|ECONNRESET|socket hang up|EPIPE/i
+  // 2026-12-06：OneBot 层对 HTTP 200 + 非 JSON / 缺 status 已按失败抛出。
+  // 这种响应同样可能发生在"动作已执行、只是响应体坏了"之后，必须与超时同口径
+  // 占住去重窗口、不再走 base64/dataUrl 回退，否则一次发送会在群里出现两份。
+  return /超时|timeout|timed out|ECONNRESET|socket hang up|EPIPE|响应不是合法 JSON|响应缺少 status\/retcode/i
     .test(String(error?.message ?? error));
 }
 
@@ -101,15 +110,61 @@ export class SendQueue {
     // 文本处理策略注入（0.4.9.2）：键名对齐 0.5 组件表，缺省回落到原实现。
     this.plainTextFor = components['core.text.plain'] ?? mdToPlain;
     this.splitTextFor = components['core.text.split'] ?? splitForQQ;
-    this.chains = new Map();      // chatKey -> enqueue fn
+    this.chains = new Map();      // chatKey -> { enqueue, active, lastUsed }（有上限，见 #trimChains）
     this.minuteTimes = new Map(); // chatKey -> [ts]
     this.hourTimes = new Map();   // chatKey -> [ts]
-    this.recentSent = new Map();  // "chatKey::text" -> ts（发送去重窗口）
+    this.recentSent = new Map();  // "chatKey::text" -> { at, until }（发送去重窗口）
   }
 
   #chain(chatKey) {
-    if (!this.chains.has(chatKey)) this.chains.set(chatKey, createSendChain());
-    return this.chains.get(chatKey);
+    let slot = this.chains.get(chatKey);
+    const now = Date.now();
+    if (!slot) {
+      slot = { enqueue: createSendChain(), active: 0, lastUsed: now };
+      this.chains.set(chatKey, slot);
+      this.#trimChains(now);
+    } else {
+      slot.lastUsed = now;
+    }
+    const enqueue = slot.enqueue;
+    return (task) => {
+      slot.active += 1;
+      const p = enqueue(task);
+      const done = () => {
+        slot.active -= 1;
+        slot.lastUsed = Date.now();
+        this.#trimChains();
+      };
+      // 用 then(, ) 而不是 finally：忽略 finally 返回的 rejected promise 会让
+      // 发送失败变成未处理 rejection。
+      p.then(done, done);
+      return p;
+    };
+  }
+
+  /** 超过上限时清掉长时间空闲且没有排队任务的会话链（不碰在途会话）。 */
+  #trimChains(now = Date.now()) {
+    if (this.chains.size <= SEND_CHAIN_MAX) return;
+    for (const [key, slot] of this.chains) {
+      if (this.chains.size <= SEND_CHAIN_MAX) break;
+      if (!slot || slot.active > 0) continue;
+      if (!withinWindow(slot.lastUsed || 0, SEND_CHAIN_IDLE_MS, now)) this.chains.delete(key);
+    }
+  }
+
+  /** 限流表按会话累积；超上限时清掉两个窗口内都没有记录的会话键。 */
+  #trimRateTables(now = Date.now()) {
+    if (this.minuteTimes.size + this.hourTimes.size <= RATE_TABLE_MAX) return;
+    const keys = new Set([...this.minuteTimes.keys(), ...this.hourTimes.keys()]);
+    for (const key of keys) {
+      if (this.minuteTimes.size + this.hourTimes.size <= RATE_TABLE_MAX) break;
+      const minute = this.minuteTimes.get(key) || [];
+      const hour = this.hourTimes.get(key) || [];
+      const minuteLive = minute.some((t) => withinWindow(t, 60000, now));
+      const hourLive = hour.some((t) => withinWindow(t, 3600000, now));
+      if (!minuteLive) this.minuteTimes.delete(key);
+      if (!hourLive) this.hourTimes.delete(key);
+    }
   }
 
   #checkRate(chatKey) {
@@ -131,6 +186,7 @@ export class SendQueue {
     hour.push(now);
     this.minuteTimes.set(chatKey, minute);
     this.hourTimes.set(chatKey, hour);
+    this.#trimRateTables(now);
     return now;   // 供 #refundRate 在发送失败时精确回滚
   }
 
@@ -147,6 +203,33 @@ export class SendQueue {
     };
     dropOne(this.minuteTimes.get(chatKey) || []);
     dropOne(this.hourTimes.get(chatKey) || []);
+  }
+
+  /**
+   * 2026-12-04（P3）：所有出站动作统一"失败退配额"。
+   * 文本路径早已在失败时 #refundRate，但图片/表情/媒体/段/拍一拍/表情回应/转发
+   * 只扣不退 —— 一次图片发送失败就永久吃掉一分钟/一小时配额，后续正常文字
+   * 反而被限流。这里包一层：成功保留，任何抛出都回滚本次配额。
+   */
+  async #rateSend(chatKey, fn) {
+    const ts = this.#checkRate(chatKey);
+    try {
+      return await fn();
+    } catch (error) {
+      this.#refundRate(chatKey, ts);
+      throw error;
+    }
+  }
+
+  /**
+   * 回退发送（file→base64、get_image→直链、base64→dataUrl）也要区分“结果不确定”：
+   * 超时/连接中断可能其实已送达。命中就占住去重窗口并原样抛出，绝不再走下一层，
+   * 否则同一次调用的回退链会把一张图/一个表情发两遍。
+   */
+  #rethrowIfAmbiguous(error, chatKey, dedupeKey) {
+    if (!isAmbiguousSendError(error)) return;
+    this.#markSent(chatKey, dedupeKey);
+    throw error;
   }
 
   /**
@@ -176,20 +259,39 @@ export class SendQueue {
   #isDuplicate(chatKey, text, windowMs = null) {
     const win = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : this.#dedupeWindow();
     if (!win) return false;
-    const last = this.recentSent.get(`${chatKey}::${String(text)}`);
-    return Boolean(last && withinWindow(last, win));
+    const entry = this.recentSent.get(`${chatKey}::${String(text)}`);
+    if (!entry) return false;
+    // 兼容旧格式（时间戳数字）：进程内热重载不会保留 Map，但防御一下。
+    const at = typeof entry === 'number' ? entry : Number(entry.at);
+    return Number.isFinite(at) && withinWindow(at, win);
   }
 
   /** 发送成功后记账（去重指纹）。 */
-  #markSent(chatKey, text) {
-    const win = this.#dedupeWindow();
+  #markSent(chatKey, text, winMs = null) {
+    // 2026-12-05：调用方显式给了窗口（提醒重试的 120 秒）就用它的 —— 全局 dedupeWindowMs=0
+    //   的含义是"普通聊天不去重"，不该把调用方自己要求的防重发保护也一并关掉。
+    const win = Number.isFinite(winMs) && winMs > 0 ? winMs : this.#dedupeWindow();
     if (!win) return;
     const now = Date.now();
-    this.recentSent.set(`${chatKey}::${String(text)}`, now);
+    // 每条记自己的过期时刻：清理时不能拿“本次调用”的短窗口去删提醒的 120 秒键，
+    // 否则 30 秒后的普通发送会提前把提醒的防重发保护清掉（群里重复刷提醒）。
+    this.recentSent.set(`${chatKey}::${String(text)}`, { at: now, until: now + win });
     // 顺手清理过期条目，避免 Map 无限增长
-    if (this.recentSent.size > 500) {
-      for (const [k, t] of this.recentSent) {
-        if (expiredSince(t, win, now)) this.recentSent.delete(k);   // 2026-11-27：时钟回拨安全
+    if (this.recentSent.size > RECENT_SENT_MAX) {
+      for (const [k, entry] of this.recentSent) {
+        const at = typeof entry === 'number' ? entry : Number(entry?.at);
+        const ownWin = typeof entry === 'number'
+          ? win
+          : Math.max(1, Number(entry?.until) - at);
+        // withinWindow 把未来时间戳判为过期（时钟回拨安全）；这里用条目自己的窗口。
+        if (!Number.isFinite(at) || !withinWindow(at, ownWin, now)) this.recentSent.delete(k);
+      }
+      // 2026-12-06：高流量下 500 条可能都还在各自窗口内（例如多群同时刷屏），
+      // 只清过期项会让 Map 继续增长。仍超上限就按插入序丢最旧，保证有界。
+      while (this.recentSent.size > RECENT_SENT_MAX) {
+        const oldest = this.recentSent.keys().next().value;
+        if (oldest === undefined) break;
+        this.recentSent.delete(oldest);
       }
     }
   }
@@ -314,6 +416,9 @@ export class SendQueue {
     // 而不是固定挂在 i===0。原实现里若第 0 片被去重跳过，整批的 @ 与 reply
     // 就一起消失（后续片 i!==0 不带），机器人回复变成"自说自话"。
     let atReplyPending = Boolean(options.atUserId || options.replyToMessageId != null);
+    // 2026-12-05：结果"不确定"的分片序号 —— 超时/连接中断时消息可能其实已送达
+    //（见下方 catch），调用方（提醒调度）要知道这一点才能决定如何补发。
+    const uncertainParts = new Set();
     for (let i = 0; i < parts.length; i++) {
       const { text, dedupeKey } = parts[i];
       const isLast = i === parts.length - 1;
@@ -360,8 +465,10 @@ export class SendQueue {
           //   后记去重窗口，上层重试会再发一遍 → 群里两条一样的话。
           //   对"结果不确定"的失败先占住去重窗口；确定性失败（被拒/未连接）不占，
           //   避免把真正没发出去的补救也挡掉。
-          if (dedupeOn && /超时|timeout|timed out|ECONNRESET|socket hang up|EPIPE/i.test(String(error?.message ?? error))) {
-            this.#markSent(chatKey, dedupeKey);
+          const ambiguous = isAmbiguousSendError(error);
+          if (dedupeOn && ambiguous) {
+            this.#markSent(chatKey, dedupeKey, dedupeWindowMs);
+            uncertainParts.add(i);
             console.warn(`[sender] 发送结果不确定（${String(error?.message ?? error).slice(0, 80)}），已记入去重窗口防止重试重复发送`);
           }
           throw error;
@@ -370,7 +477,7 @@ export class SendQueue {
         if (attachAtReply) atReplyPending = false;
         // 只有 OneBot 成功返回后才记入去重窗口；关了去重的也不记账
         //（否则这一条会把后续同文的正常发送一起挡掉）
-        if (dedupeOn) this.#markSent(chatKey, dedupeKey);
+        if (dedupeOn) this.#markSent(chatKey, dedupeKey, dedupeWindowMs);
         const ts = Date.now();
         this.store.appendSelf(chatKey, { text, ts, mid: data?.message_id ?? null });
         this.onSent?.({ chatKey, text, messageId: data?.message_id ?? null });
@@ -388,7 +495,7 @@ export class SendQueue {
       // 原先 failed 里只有 error，没有任何定位信息。
       // raw：保留原始错误对象（带 retcode 等结构化字段），F4 禁言签名识别要用 ——
       // 聚合成字符串后 retcode 就丢了，只能靠 message 兜底匹配。
-      else failed.push({ index: i, text: parts[i].text, error: String(r.reason?.message ?? r.reason), raw: r.reason ?? null });
+      else failed.push({ index: i, text: parts[i].text, error: String(r.reason?.message ?? r.reason), raw: r.reason ?? null, ...(uncertainParts.has(i) ? { uncertain: true } : {}) });
     }
     // 部分成功也要让调用方知道：原先只在"全败"时抛错，部分成功会静默丢消息
     if (failed.length > 0) {
@@ -418,6 +525,7 @@ export class SendQueue {
         // 全败且是禁言签名：给调用方（tools.js）一个结构化信号，
         // 让它把错误作为**终态**返回给模型 —— 停止重试风暴。
         if (banHit) { e.muteRejection = true; e.chatKey = chatKey; }
+        if (uncertainParts.size) e.uncertain = true;   // 2026-12-05：至少一片"结果不确定"
         throw e;
       }
       console.warn(`[sender] 部分发送失败（${failed.length}/${parts.length}）：${detail}`);
@@ -443,7 +551,7 @@ export class SendQueue {
       if (this.#isDuplicate(chatKey, `__sticker__${dedupeKey}`)) {
         throw new Error('这张表情刚刚发过，已跳过（避免重复刷屏）');
       }
-      this.#checkRate(chatKey);
+      return this.#rateSend(chatKey, async () => {
       await sleep(randInt(600, 1500)); // 发表情前真人式的短暂停顿
       // ── 发送回退链（修"表情包经常发送失败"）────────────────────────────
       // 表情库里的 url 有三种形态，稳定性天差地别：
@@ -487,29 +595,44 @@ export class SendQueue {
                 data = await sendVia(`base64://${buf.toString('base64')}`);
               }
             }
-          } catch { /* 落到下面的报错 */ }
+          } catch (error) {
+            // 回退的 base64 请求超时也可能已经送达，不能再落回 firstError 让上层重试。
+            this.#rethrowIfAmbiguous(error, chatKey, `__sticker__${dedupeKey}`);
+            /* 确定性失败：落到下面的 firstError */
+          }
           if (!data) throw firstError;
         } else {
           // 回退 1：get_image 拿协议端本地缓存（仅对"消息里的图片"有效；收藏列表条目
           // 多半无效，但留着无害）。注意 fileKey 用的是 md5/resId/id，不是消息缓存文件 id，
           // 所以收藏表情走这条基本必败 —— 真正能救的是回退 2 的直链下载，而直链过期时
           // 也救不回来，所以确保 send 前的 ensureSendable 已把直链转成本地 file:///。
+          let cached = '';
           try {
             const fileKey = sticker.md5 || sticker.resId || sticker.id || '';
             const ret = await this.onebot.call('get_image', { file: fileKey });
-            const cached = ret?.file || ret?.filename || '';
-            if (cached) {
-              this.log?.(`[sender] 表情直链发送失败（${firstError?.message ?? firstError}），改用协议端缓存重试`);
-              data = await sendVia(cached);
-            }
+            cached = ret?.file || ret?.filename || '';
           } catch { /* 继续走回退 2 */ }
+          if (cached) {
+            this.log?.(`[sender] 表情直链发送失败（${firstError?.message ?? firstError}），改用协议端缓存重试`);
+            try {
+              data = await sendVia(cached);
+            } catch (error) {
+              // 只把“发送”的超时算不确定；get_image 查询失败本身没有送达语义。
+              this.#rethrowIfAmbiguous(error, chatKey, `__sticker__${dedupeKey}`);
+            }
+          }
           // 回退 2：下载直链转 base64 内联（此刻直链可能恰好还有效）。上限 15MB。
           if (!data) {
             const { safeFetchBinary } = await import('./safe-fetch.js');
             const { buffer } = await safeFetchBinary(primary, 15 * 1024 * 1024);
             if (!buffer?.length) throw firstError;
             this.log?.(`[sender] 表情直链发送失败，已下载 ${Math.round(buffer.length / 1024)}KB 转 base64 发送`);
-            data = await sendVia(`base64://${buffer.toString('base64')}`);
+            try {
+              data = await sendVia(`base64://${buffer.toString('base64')}`);
+            } catch (error) {
+              this.#rethrowIfAmbiguous(error, chatKey, `__sticker__${dedupeKey}`);
+              throw error;
+            }
           }
         }
       }
@@ -518,6 +641,7 @@ export class SendQueue {
       this.store.appendSelf(chatKey, { text: `[表情包:${sticker.desc || sticker.localNote || sticker.id}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: `[表情包]`, messageId: data?.message_id ?? null, sticker: sticker.id });
       return { message_id: data?.message_id ?? null };
+      });
     });
   }
 
@@ -560,7 +684,7 @@ export class SendQueue {
       if (this.#isDuplicate(chatKey, `__img__${dedupeKey}`)) {
         throw new Error('这张图刚刚发过，已跳过（避免重复刷屏）');
       }
-      this.#checkRate(chatKey);
+      return this.#rateSend(chatKey, async () => {
       await sleep(randInt(500, 1300));   // 发图前真人式的短暂停顿
 
       let data;
@@ -595,25 +719,40 @@ export class SendQueue {
                 caption: options.caption ?? ''
               });
             }
-          } catch { /* 读不到就走下面的 dataUrl 回退 */ }
+          } catch (error) {
+            // base64 回退本身也可能超时（消息其实已送达）：命中即占去重窗口并上抛，
+            // 不能再落到 dataUrl 回退，否则同一次调用会发两张。
+            this.#rethrowIfAmbiguous(error, chatKey, `__img__${dedupeKey}`);
+            /* 确定性失败：落到下面的 dataUrl/原始错误 */
+          }
           if (!data && dataUrl) {
             this.log?.(`本地路径发送失败（${error?.message ?? error}），回退 base64 重试一次`);
-            data = await this.onebot.sendImage(kind, id, dataUrl, {
-              replyToMessageId: options.replyToMessageId ?? null,
-              atUserId: options.atUserId ?? null,
-              caption: options.caption ?? ''
-            });
+            try {
+              data = await this.onebot.sendImage(kind, id, dataUrl, {
+                replyToMessageId: options.replyToMessageId ?? null,
+                atUserId: options.atUserId ?? null,
+                caption: options.caption ?? ''
+              });
+            } catch (fallbackError) {
+              this.#rethrowIfAmbiguous(fallbackError, chatKey, `__img__${dedupeKey}`);
+              throw fallbackError;
+            }
           }
           if (!data) throw error;
         } else {
           // 无本地文件：只有 dataUrl 备份可用，回退一次
           if (!dataUrl) throw error;
           this.log?.(`本地路径发送失败（${error?.message ?? error}），回退 base64 重试一次`);
-          data = await this.onebot.sendImage(kind, id, dataUrl, {
-            replyToMessageId: options.replyToMessageId ?? null,
-            atUserId: options.atUserId ?? null,
-            caption: options.caption ?? ''
-          });
+          try {
+            data = await this.onebot.sendImage(kind, id, dataUrl, {
+              replyToMessageId: options.replyToMessageId ?? null,
+              atUserId: options.atUserId ?? null,
+              caption: options.caption ?? ''
+            });
+          } catch (fallbackError) {
+            this.#rethrowIfAmbiguous(fallbackError, chatKey, `__img__${dedupeKey}`);
+            throw fallbackError;
+          }
         }
       }
       this.#markSent(chatKey, `__img__${dedupeKey}`);   // 发图同样：成功后才记账
@@ -622,6 +761,7 @@ export class SendQueue {
       this.store.appendSelf(chatKey, { text: `[图片${note}]`, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: `[图片${note}]`, messageId: data?.message_id ?? null, kind: 'image' });
       return { message_id: data?.message_id ?? null };
+      });
     });
   }
 
@@ -655,7 +795,7 @@ export class SendQueue {
       if (this.#isDuplicate(chatKey, `__media__${dedupeKey}`)) {
         throw new Error('这份媒体刚刚发过，已跳过（避免重复刷屏）');
       }
-      this.#checkRate(chatKey);
+      return this.#rateSend(chatKey, async () => {
       await sleep(randInt(800, 1800));   // 视频/多图体积大，停顿比文字长一点
       let data;
       try {
@@ -684,6 +824,7 @@ export class SendQueue {
       this.store.appendSelf(chatKey, { text: label, ts, mid: data?.message_id ?? null });
       this.onSent?.({ chatKey, text: label, messageId: data?.message_id ?? null, kind: 'media' });
       return { message_id: data?.message_id ?? null };
+      });
     });
   }
 
@@ -710,13 +851,14 @@ export class SendQueue {
     const chain = this.#chain(chatKey);
     return chain(async () => {
       this.#ensureAllowed(chatKey);   // 白名单硬闸（与其它出站路径同闸）
-      this.#checkRate(chatKey);
-      await sleep(randInt(300, 900));
-      const data = await this.onebot.sendSegments(kind, id, segs);
-      const ts = Date.now();
-      this.store.appendSelf(chatKey, { text: label, ts, mid: data?.message_id ?? null });
-      this.onSent?.({ chatKey, text: label, messageId: data?.message_id ?? null, kind: 'segments' });
-      return data;
+      return this.#rateSend(chatKey, async () => {
+        await sleep(randInt(300, 900));
+        const data = await this.onebot.sendSegments(kind, id, segs);
+        const ts = Date.now();
+        this.store.appendSelf(chatKey, { text: label, ts, mid: data?.message_id ?? null });
+        this.onSent?.({ chatKey, text: label, messageId: data?.message_id ?? null, kind: 'segments' });
+        return data;
+      });
     });
   }
 
@@ -726,19 +868,20 @@ export class SendQueue {
     return chain(async () => {
       this.#ensureAllowed(chatKey);   // 白名单硬闸
       // 拍一拍同样占发送配额 —— 曾经不调 #checkRate，模型连发 poke
-      // 可以绕过 maxPerMinute/maxPerHour 刷屏
-      this.#checkRate(chatKey);
-      await sleep(randInt(300, 900));
-      const data = await this.onebot.sendPoke(kind, id, targetUserId);
-      const ts = Date.now();
-      const target = kind === 'group' && targetUserId != null ? ` ${targetUserId}` : '对方';
-      // 2026-11-26：自己的拍一拍记录必须用第一人称。旧文案「你拍了拍X」在
-      // 【过去状态】里会渲染成「我：[拍一拍] 你拍了拍 X」—— 视角自相矛盾，
-      // 模型会以为是别人拍的/自己没拍成，进而重复拍。与收到的
-      // 「[拍一拍] X 拍了拍 我」保持同一视角。
-      this.store.appendSelf(chatKey, { text: `[拍一拍] 我拍了拍${target}`, ts, mid: data?.message_id ?? null });
-      this.onSent?.({ chatKey, text: `[拍一拍]${target}`, messageId: null });
-      return data;
+      // 可以绕过 maxPerMinute/maxPerHour 刷屏；失败时由 #rateSend 退回。
+      return this.#rateSend(chatKey, async () => {
+        await sleep(randInt(300, 900));
+        const data = await this.onebot.sendPoke(kind, id, targetUserId);
+        const ts = Date.now();
+        const target = kind === 'group' && targetUserId != null ? ` ${targetUserId}` : '对方';
+        // 2026-11-26：自己的拍一拍记录必须用第一人称。旧文案「你拍了拍X」在
+        // 【过去状态】里会渲染成「我：[拍一拍] 你拍了拍 X」—— 视角自相矛盾，
+        // 模型会以为是别人拍的/自己没拍成，进而重复拍。与收到的
+        // 「[拍一拍] X 拍了拍 我」保持同一视角。
+        this.store.appendSelf(chatKey, { text: `[拍一拍] 我拍了拍${target}`, ts, mid: data?.message_id ?? null });
+        this.onSent?.({ chatKey, text: `[拍一拍]${target}`, messageId: null });
+        return data;
+      });
     });
   }
 
@@ -756,18 +899,19 @@ export class SendQueue {
     const chain = this.#chain(chatKey);
     return chain(async () => {
       this.#ensureAllowed(chatKey);
-      this.#checkRate(chatKey);
-      await sleep(randInt(120, 400));
-      const data = await this.onebot.setMsgEmojiLike(messageId, emojiId, set);
-      const ts = Date.now();
-      const action = set ? '点了表情' : '取消了表情';
-      // 2026-11-26 修（P3）：这是机器人**自己**做的动作，appendSelf 后下一轮
-      // 会渲染成「我：[表情回应] 你给 …」—— 第一/二人称冲突，模型会把自身行为
-      // 误读成他人行为。与 :672 的 poke（「我拍了拍」）以及 prompt.js 的
-      // `m.self ? '我' : …` 统一口径。
-      this.store.appendSelf(chatKey, { text: `[表情回应] 我给 #${messageId} ${action} ${emojiId}`, ts, mid: null });
-      this.onSent?.({ chatKey, text: `[表情回应] #${messageId}`, messageId: null });
-      return data;
+      return this.#rateSend(chatKey, async () => {
+        await sleep(randInt(120, 400));
+        const data = await this.onebot.setMsgEmojiLike(messageId, emojiId, set);
+        const ts = Date.now();
+        const action = set ? '点了表情' : '取消了表情';
+        // 2026-11-26 修（P3）：这是机器人**自己**做的动作，appendSelf 后下一轮
+        // 会渲染成「我：[表情回应] 你给 …」—— 第一/二人称冲突，模型会把自身行为
+        // 误读成他人行为。与 :672 的 poke（「我拍了拍」）以及 prompt.js 的
+        // `m.self ? '我' : …` 统一口径。
+        this.store.appendSelf(chatKey, { text: `[表情回应] 我给 #${messageId} ${action} ${emojiId}`, ts, mid: null });
+        this.onSent?.({ chatKey, text: `[表情回应] #${messageId}`, messageId: null });
+        return data;
+      });
     });
   }
 
@@ -823,18 +967,19 @@ export class SendQueue {
     const chain = this.#chain(chatKey);
     return chain(async () => {
       this.#ensureAllowed(chatKey);
-      this.#checkRate(chatKey);
-      await sleep(randInt(300, 900));
-      const data = await this.onebot.sendForwardMsg(kind, id, nodes, opts);
-      const ts = Date.now();
-      const n = Array.isArray(nodes) ? nodes.length : 0;
-      this.store.appendSelf(chatKey, {
-        text: `[合并转发] ${opts.summary || `${n} 条聊天记录`}`,
-        ts,
-        mid: data?.message_id ?? null
+      return this.#rateSend(chatKey, async () => {
+        await sleep(randInt(300, 900));
+        const data = await this.onebot.sendForwardMsg(kind, id, nodes, opts);
+        const ts = Date.now();
+        const n = Array.isArray(nodes) ? nodes.length : 0;
+        this.store.appendSelf(chatKey, {
+          text: `[合并转发] ${opts.summary || `${n} 条聊天记录`}`,
+          ts,
+          mid: data?.message_id ?? null
+        });
+        this.onSent?.({ chatKey, text: `[合并转发] ${n} 条`, messageId: data?.message_id ?? null });
+        return data;
       });
-      this.onSent?.({ chatKey, text: `[合并转发] ${n} 条`, messageId: data?.message_id ?? null });
-      return data;
     });
   }
 }

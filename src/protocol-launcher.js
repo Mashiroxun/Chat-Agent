@@ -54,11 +54,11 @@ function safeReaddir(dir) {
 /** 发行包入口的候选名：2.x 是 index.mjs，早期/精简包可能只有 index.js。 */
 const ENTRY_NAMES = ['index.mjs', 'index.js'];
 
-/** 在一层目录里找入口文件，找不到返回 null。 */
+/** 在一层目录里找入口文件，找不到返回 null。0 字节文件按“不可用”处理。 */
 function entryIn(dir) {
   for (const name of ENTRY_NAMES) {
     const p = path.join(dir, name);
-    if (fs.existsSync(p)) return { dir, indexFile: p, entryName: name };
+    if (isNonEmptyFile(p)) return { dir, indexFile: p, entryName: name };
   }
   return null;
 }
@@ -98,11 +98,12 @@ export function probeLaunchDir(dir) {
     }
   }
   if (!hit) {
-    return { ok: false, reason: `这个目录里没有 ${ENTRY_NAMES.join(' / ')}（不是 SnowLuma 目录？）` };
+    return { ok: false, reason: `这个目录里没有可用的 ${ENTRY_NAMES.join(' / ')}（不存在，或是 0 字节/下载不完整的空文件）` };
   }
 
   const nodeExe = path.join(hit.dir, 'node.exe');
-  const hasOwnNode = fs.existsSync(nodeExe);
+  // 0 字节的 node.exe 是商店占位符 / 半截下载的常见形态：存在 ≠ 能用。
+  const hasOwnNode = isNonEmptyFile(nodeExe);
   return {
     ok: true,
     dir: hit.dir,
@@ -136,6 +137,49 @@ export function resolveNodeRuntime(probe, { isElectron = Boolean(process.version
   return null;
 }
 
+/**
+ * Windows 应用执行别名（App Execution Alias）里的 node.exe 是 0 字节占位符，
+ * 运行它只会弹出 Microsoft Store 的 Node.js 页面 —— 不是真的 node。
+ * 用户会把这理解成「无限弹 node 环境弹窗」。探测系统 node 时必须跳过。
+ */
+export function isWindowsStoreAlias(p) {
+  return /[\\/]Microsoft[\\/]WindowsApps[\\/]/i.test(String(p || ''));
+}
+
+/**
+ * 候选文件是否是「真实可执行文件」：存在、是文件、且**不是 0 字节占位符**。
+ * 2026-12-06：0 字节 node.exe 不只出现在 WindowsApps —— 损坏的安装 / 半截下载
+ * 也会留下 0 字节文件；只看路径会在这些机器上继续启动失败、反复弹报错。
+ */
+export function isNonEmptyFile(p) {
+  try {
+    const st = fs.statSync(p);
+    return st.isFile() && st.size > 0;
+  } catch { return false; }
+}
+
+/**
+ * 从 `where node` / `which node` 的输出里挑一个**真实可执行文件**。
+ * 纯函数（存在性/类型判定可注入），方便单测；见 tests/protocol-node-env-20261204.test.mjs。
+ */
+export function pickSystemNodePath(output, {
+  exists = fs.existsSync,
+  isFile = isNonEmptyFile,
+  isStub = isWindowsStoreAlias
+} = {}) {
+  for (const raw of String(output || '').split(/\r?\n/)) {
+    const p = raw.trim().replace(/^"(.*)"$/, '$1').trim();
+    if (!p) continue;
+    if (isStub(p)) continue;
+    try {
+      if (!exists(p)) continue;
+      if (!isFile(p)) continue;
+    } catch { continue; }
+    return p;
+  }
+  return '';
+}
+
 /** 系统 PATH 里有没有 node（Windows 用 where，其它平台用 which）。同步、带超时。 */
 function findSystemNode() {
   try {
@@ -146,8 +190,7 @@ function findSystemNode() {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore']
     });
-    const first = String(out || '').split(/\r?\n/).map((s) => s.trim()).filter(Boolean)[0];
-    if (first && fs.existsSync(first)) return first;
+    return pickSystemNodePath(out);
   } catch { /* 没装 / 不可用 */ }
   return '';
 }
@@ -447,6 +490,16 @@ export function createProtocolLauncher({
           stopping = false;
           return { ok: false, error: `停止失败：进程仍在运行（taskkill 退出码 ${code}，可能权限不足或受保护）` };
         }
+        // 2026-12-11 修（DB-3）：taskkill 是外部命令，不会设置 Node 子进程的 .killed，
+        // 进程已复核确认死亡（alive=false）却要等 3 秒兜底定时器才清 child —— 这 3 秒里
+        // status() 仍报 running:true + 死 pid，launch() 据此误判 alreadyRunning，用户
+        // 点"启动"没反应。这里在确认死亡后立即清引用 + 发一次 status；pid 守卫确保只清
+        // 本轮停掉的那个，不会误清随后新启动的 child。3 秒定时器保留作兜底。
+        if (child && child.pid === pid) {
+          child = null;
+          stopping = false;
+          emit('protocol-status', status());
+        }
       } else {
         try { child.kill('SIGTERM'); } catch { /* ignore */ }
       }
@@ -467,6 +520,7 @@ export function createProtocolLauncher({
         if (!stillAlive && child && child.pid === stoppedPid) {
           child = null;
           stopping = false;
+          emit('protocol-status', status());
         }
       }, 3000).unref?.();
     }

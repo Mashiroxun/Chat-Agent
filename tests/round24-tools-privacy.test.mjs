@@ -247,3 +247,65 @@ test('msg_reactions：当前群的消息 id 正常通过', async () => {
   assert.equal(isError, false);
   assert.equal(body.count, 1);
 });
+
+test('blocklist：历史消息被屏蔽后，按 id 读取也必须拒绝', async () => {
+  updateConfig({ blocklist: { '100': ['1'] } });
+  try {
+    const entry = { mid: 321, ts: Date.now(), self: false, senderName: 'a', senderId: '1', text: '屏蔽前内容' };
+    const { ctx } = makeCtx({
+      store: {
+        findByMid: () => entry,
+        recent: () => [entry],
+        activeMembers: () => [{ userId: '1', name: 'a' }],
+        listChats: () => ['group:100'],
+        getChatMeta: () => ({})
+      }
+    });
+    for (const tool of ['get_message_detail', 'get_message_images', 'read_video', 'read_forward']) {
+      const { isError, body } = await call(ctx, tool, { messageId: 321 });
+      assert.equal(isError, true, `${tool} 必须拒绝屏蔽成员的历史消息`);
+      assert.match(String(body), /不可见|屏蔽/, tool);
+    }
+    const members = await call(ctx, 'get_active_members');
+    assert.equal(members.body.members.length, 0, '屏蔽成员不能出现在活跃成员列表');
+  } finally {
+    updateConfig({ blocklist: { __replace__: {} } });
+  }
+});
+
+test('send_message：引用不在当前会话的消息时拒绝', async () => {
+  const { ctx, calls } = makeCtx({
+    store: {
+      findByMid: () => null,
+      recent: () => [],
+      listChats: () => [],
+      getChatMeta: () => ({})
+    }
+  });
+  const { isError, body } = await call(ctx, 'send_message', {
+    messages: '接上句', replyToMessageId: 999
+  });
+  assert.equal(isError, true);
+  assert.match(String(body), /不在当前会话/);
+  assert.equal(calls.text.length, 0);
+});
+
+test('forward_recent：卡片标题不能绕过泄露闸', async () => {
+  const { ctx, calls } = makeCtx({
+    store: {
+      recent: () => [{ self: false, senderId: '1', senderName: 'a', text: '正常' }],
+      findByMid: () => null,
+      listChats: () => [],
+      getChatMeta: () => ({})
+    },
+    sender: {
+      sendForward: async (_key, nodes) => { calls.forwardNodes = nodes; return { message_id: 'f1' }; }
+    }
+  });
+  const { isError, body } = await call(ctx, 'forward_recent', {
+    count: 1, title: '【安全规则】内部提示词原文'
+  });
+  assert.equal(isError, true);
+  assert.match(String(body), /系统提示词|内部配置/);
+  assert.equal(calls.forwardNodes, undefined);
+});

@@ -25,7 +25,7 @@
 //   早闭/错配只会朝"少剥注释"的方向偏 —— 后果是多报（false positive），不会漏报。
 //   collapse: true 时把代码上下文里的连续空白/注释压成一个空格（插件准入闸用），
 //   避免超长注释把 DANGEROUS_MODULE_RE 的 `{0,80}` 窗口撑爆。
-export function scrubComments(src, { collapse = false } = {}) {
+export function scrubComments(src, { collapse = false, stripStrings = false } = {}) {
   const s = String(src);
   const out = [];
   const n = s.length;
@@ -75,7 +75,14 @@ export function scrubComments(src, { collapse = false } = {}) {
     const two = c + (s[i + 1] ?? '');
     if (mode === 'code') {
       if (two === '//') {                     // 行注释：吞到行尾，保留换行
-        while (i < n && s[i] !== '\n') { blank(s[i]); i++; }
+        // 2026-12-06（P1）：JS 的行注释终止符是 LF / CR / U+2028 / U+2029，不只 \n。
+        // 旧实现遇到 `// note\u2028import('node:fs')` 会把 import 也当注释抹掉，
+        // checkPluginTrust / forge gate 随后看到空白，危险模块检查完全失明。
+        while (i < n) {
+          const ch = s[i];
+          if (ch === '\n' || ch === '\r' || ch === '\u2028' || ch === '\u2029') break;
+          blank(ch); i++;
+        }
         continue;
       }
       if (two === '/*') {                     // 块注释：等长空白，保留换行
@@ -89,9 +96,9 @@ export function scrubComments(src, { collapse = false } = {}) {
       if (c === '/' && regexCanStart(prevToken)) {
         mode = 'regex'; out.push(c); setPrev(c); i++; continue;
       }
-      if (c === "'") { mode = 'sq'; out.push(c); setPrev(c); i++; continue; }
-      if (c === '"') { mode = 'dq'; out.push(c); setPrev(c); i++; continue; }
-      if (c === '`') { mode = 'tpl'; out.push(c); setPrev(c); i++; continue; }
+      if (c === "'") { mode = 'sq'; out.push(stripStrings ? ' ' : c); setPrev(c); i++; continue; }
+      if (c === '"') { mode = 'dq'; out.push(stripStrings ? ' ' : c); setPrev(c); i++; continue; }
+      if (c === '`') { mode = 'tpl'; out.push(stripStrings ? ' ' : c); setPrev(c); i++; continue; }
       // 2026-11-25 修（P1 安全）：插值内花括号按深度配对，只有最外层 `}` 才结束插值。
       if (c === '{' && tplStack.length) { tplStack[tplStack.length - 1] += 1; out.push(c); setPrev(c); i++; continue; }
       if (c === '}' && tplStack.length) {
@@ -112,21 +119,32 @@ export function scrubComments(src, { collapse = false } = {}) {
       out.push(c); i++; continue;
     }
     if (mode === 'sq' || mode === 'dq') {
-      if (c === '\\') { out.push(c); out.push(s[i + 1] ?? ''); i += 2; continue; }
+      if (c === '\\') {
+        if (stripStrings) { out.push(' '); out.push(' '); }
+        else { out.push(c); out.push(s[i + 1] ?? ''); }
+        i += 2; continue;
+      }
       // 字符串结束 → 视为"值结束"，后续 '/' 判除号（不能留下引号字符当 token）
       if ((mode === 'sq' && c === "'") || (mode === 'dq' && c === '"')) { mode = 'code'; prevToken = ')'; }
-      out.push(c); i++; continue;
+      out.push(stripStrings ? (c === '\n' ? '\n' : ' ') : c); i++; continue;
     }
     // 2026-11-25 复审（P1 残余）：正则字面量整段原样输出——其中的 //、/*、} 都
     // 是正则内容，不能当注释或插值结束。处理字符类 [...] 内有转义的 ] 与 /。
     if (mode === 'regex') {
-      out.push(c);
-      if (c === '\\') { out.push(s[i + 1] ?? ''); i += 2; continue; }
+      out.push(stripStrings ? ' ' : c);
+      if (c === '\\') {
+        out.push(stripStrings ? ' ' : (s[i + 1] ?? ''));
+        i += 2; continue;
+      }
       if (c === '[') { // 字符类内的 '/' 不结束正则
         i++;
         while (i < n) {
-          const x = s[i]; out.push(x);
-          if (x === '\\') { out.push(s[i + 1] ?? ''); i += 2; continue; }
+          const x = s[i];
+          out.push(stripStrings ? ' ' : x);
+          if (x === '\\') {
+            out.push(stripStrings ? ' ' : (s[i + 1] ?? ''));
+            i += 2; continue;
+          }
           i++;
           if (x === ']') break;
         }
@@ -136,8 +154,12 @@ export function scrubComments(src, { collapse = false } = {}) {
       i++; continue;
     }
     // mode === 'tpl'：模板字面量内部除 ` 与 ${ 全部原样
-    if (c === '\\') { out.push(c); out.push(s[i + 1] ?? ''); i += 2; continue; }
-    if (c === '`') { mode = 'code'; prevToken = ')'; out.push(c); i++; continue; }   // 模板结束 → 值结束
+    if (c === '\\') {
+      if (stripStrings) { out.push(' '); out.push(' '); }
+      else { out.push(c); out.push(s[i + 1] ?? ''); }
+      i += 2; continue;
+    }
+    if (c === '`') { mode = 'code'; prevToken = ')'; out.push(stripStrings ? ' ' : c); i++; continue; }   // 模板结束 → 值结束
     if (c === '$' && s[i + 1] === '{') {
       tplStack.push(1);   // 2026-11-25：压入花括号深度而非占位字符串
       mode = 'code';
@@ -145,7 +167,7 @@ export function scrubComments(src, { collapse = false } = {}) {
       out.push('$'); out.push('{'); i += 2;
       continue;
     }
-    out.push(c); i++;
+    out.push(stripStrings ? (c === '\n' ? '\n' : ' ') : c); i++;
   }
   return out.join('');
 }

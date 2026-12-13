@@ -131,3 +131,20 @@ test('P1-12：真正跑起来时消息保留、返回收集到的回复', async 
   assert.deepEqual(removed, [], '跑起来了就不能撤回');
   assert.deepEqual(res.items, [{ kind: 'text', text: 'ok' }]);
 });
+
+test('P1-14：这一轮跑了但模型失败 → 必须返回 warning，不能报成功空回复', async () => {
+  const { orch, removed } = makeOrch();
+  orch.wake = async (ck) => {
+    const cap = orch.captureRuns.get(ck);
+    cap.ran = true;
+    cap.sessionId = 'sess_err';
+  };
+  orch.sessions.get = () => ({ id: 'sess_err', status: 'error', error: 'upstream 500' });
+
+  const res = await orch.injectOwnerMessage('group:6005', { text: '在吗' });
+
+  assert.equal(res.ok, true, '消息已入库，不能当没发过');
+  assert.match(res.warning, /upstream 500/, '必须把模型失败原因带回去给界面');
+  assert.deepEqual(removed, [], '消息保留，避免重发产生重复');
+});
+

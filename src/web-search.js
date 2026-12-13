@@ -8,6 +8,7 @@
 import { getConfig } from './config.js';
 import { safeFetch, validateFetchUrl } from './safe-fetch.js';
 import { safeSlice } from './util.js';
+import { readJsonCapped, readTextCapped } from './market.js';
 
 /**
  * 搜索端点安全校验。
@@ -66,30 +67,15 @@ export function queryKeywords(query) {
 
 // 2026-11-28 加（审查 P3）：POST provider 的响应体原来裸 res.json() —— 只有
 // 超时没有体积防线（safe-fetch 的限量只覆盖 Bing GET 与图搜）。端点异常返回
-// 超大 body 时无内存护栏。读流限量（默认 8MB）后手动 JSON.parse。
-async function readJsonCapped(res, { maxBytes = 8 * 1024 * 1024 } = {}) {
-  const reader = res.body?.getReader?.();
-  if (!reader) {
-    const text = await res.text();
-    return JSON.parse(text);
+// 超大 body 时无内存护栏。2026-12-06：统一走 market.js 的流式 readJsonCapped/
+// readTextCapped，错误分支也限量读取。
+async function errorBodySnippet(res, maxBytes = 64 * 1024) {
+  try {
+    const text = await readTextCapped(res, { maxBytes, what: '搜索错误响应' });
+    return text.slice(0, 300);
+  } catch {
+    return '(错误响应过大或读取失败)';
   }
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.length;
-    if (total > maxBytes) {
-      try { await reader.cancel(); } catch { /* ignore */ }
-      throw new Error(`搜索响应超过体积上限（${Math.round(maxBytes / 1048576)}MB），已中止`);
-    }
-    chunks.push(value);
-  }
-  const totalLen = chunks.reduce((n, c) => n + c.length, 0);
-  const merged = new Uint8Array(totalLen);
-  let offset = 0;
-  for (const c of chunks) { merged.set(c, offset); offset += c.length; }
-  return JSON.parse(new TextDecoder().decode(merged));
 }
 
 function decodeHtml(s) {
@@ -239,10 +225,10 @@ export async function deepSeekSearch(query) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 60000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`DeepSeek 搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`DeepSeek 搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('DeepSeek 搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('DeepSeek 搜索返回了无法解析的 JSON'); });
   const outputText = String(data?.output_text ?? '').trim();
   if (!outputText) {
     // 兼容不同字段位置
@@ -287,10 +273,10 @@ export async function zhipuSearch(query) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 20000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`智谱搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`智谱搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('智谱搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('智谱搜索返回了无法解析的 JSON'); });
   const arr = Array.isArray(data?.search_result) ? data.search_result : [];
   const results = arr
     .filter((r) => r?.link || r?.url)
@@ -324,10 +310,10 @@ export async function bochaSearch(query) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 20000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`博查搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`博查搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('博查搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('博查搜索返回了无法解析的 JSON'); });
   if (data?.code && Number(data.code) !== 200) {
     throw new Error(`博查搜索 API 错误（code ${data.code}）：${data.message || data.msg || '未知'}`);
   }
@@ -368,10 +354,10 @@ export async function baiduSearch(query) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 20000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`百度搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`百度搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('百度搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('百度搜索返回了无法解析的 JSON'); });
   if (data?.error_code && Number(data.error_code) !== 0) {
     throw new Error(`百度搜索 API 错误（code ${data.error_code}）：${data.error_msg || data.message || '未知'}`);
   }
@@ -406,10 +392,10 @@ export async function metasoSearch(query) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 20000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`秘塔搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`秘塔搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('秘塔搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('秘塔搜索返回了无法解析的 JSON'); });
   const arr = Array.isArray(data?.results) ? data.results
     : Array.isArray(data?.data) ? data.data
     : Array.isArray(data?.sources) ? data.sources
@@ -484,10 +470,10 @@ export async function customSearch(query, providerId = null) {
     signal: AbortSignal.timeout(Math.max(10000, Number(cfg.timeoutMs) || 20000))
   });
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`自定义搜索 HTTP ${res.status}：${text.slice(0, 300)}`);
+    const text = await errorBodySnippet(res);
+    throw new Error(`自定义搜索 HTTP ${res.status}：${text}`);
   }
-  const data = await readJsonCapped(res).catch(() => { throw new Error('自定义搜索返回了无法解析的 JSON'); });
+  const data = await readJsonCapped(res, { maxBytes: 8 * 1024 * 1024, what: '搜索响应' }).catch(() => { throw new Error('自定义搜索返回了无法解析的 JSON'); });
 
   // 兜住各家字段名
   const arr = Array.isArray(data?.results) ? data.results

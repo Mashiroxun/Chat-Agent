@@ -54,6 +54,44 @@ export function attachReasoning(entry, msg, fallback = '') {
   return entry;
 }
 
+/** 工具循环被时间墙打断时，补给"没执行的那些调用"的结果正文。 */
+export const TOOL_ABORT_NOTE = '（未执行：本段时间已用尽，这次调用没有生效。若仍需要，请重新发起。）';
+
+/**
+ * 工具循环被时间墙打断时，给"从 from 起（含）还没执行"的 tool_call 各补一条说明性结果。
+ *
+ * 为什么需要（2026-12-05，适配续段）：循环里 `if (signal.aborted) break` 之后，
+ * messages 末尾是一条带 N 个 tool_calls 的 assistant 条目，却只有前 K 条有 tool 结果。
+ * /api/forge/adapt 在"有进展"时会带着**同一份 messages** 续一段，严格的上游对这种
+ * 序列直接 400（每个 tool_call_id 都必须有一条 tool 消息回应）—— 本该"接着改"的
+ * 那一单变成整单失败，而草稿其实已经改了一半。补上结果后序列保持合法，模型也
+ * 知道哪几处没有落地、需要重新发起。群聊 orchestrator 中止时同样补占位结果，同一口径。
+ *
+ * 只在"中止后还会把这份 messages 再发出去"的循环里需要（目前只有适配续段）；
+ * 中止即结束的循环（起草 / 升级）不必调。
+ *
+ * @param {Array<object>} messages  对话历史（就地追加）
+ * @param {Array<object>} calls     本轮响应里的全部 tool_calls
+ * @param {number} from             第一条**未执行**的 tool_call 下标
+ * @param {string} [note]           占位结果的正文
+ * @returns {number} 补了几条
+ */
+export function padUnexecutedToolCalls(messages, calls, from, note = TOOL_ABORT_NOTE) {
+  const list = Array.isArray(calls) ? calls : [];
+  const start = Number.isInteger(from) && from >= 0 ? from : list.length;
+  let padded = 0;
+  for (const call of list.slice(start)) {
+    messages.push({
+      role: 'tool',
+      tool_call_id: call?.id,
+      name: String(call?.function?.name || ''),
+      content: note
+    });
+    padded += 1;
+  }
+  return padded;
+}
+
 /** 会话存档里单条思考原文的上限（字符）。太长会把 sessions/*.json 撑爆。 */
 export const MAX_SESSION_REASONING = 20000;
 

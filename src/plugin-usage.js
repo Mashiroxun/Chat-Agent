@@ -69,23 +69,108 @@ export function resolveSince(range, now = Date.now()) {
  *
  * @returns {{ tools: Map<string,{calls:number,resultChars:number,errors:number}>, sessions:number, calls:number, promptTokens:number, cachedTokens:number }}
  */
-export function collectToolUsage({ since = 0, maxFiles = 5000 } = {}) {
+/**
+ * 会话文件名 → base36 起始时间；解析不出来返回 0。
+ * @param {string} f
+ * @returns {number}
+ */
+function sessionTsOf(f) {
+  const n = parseInt(String(f).split('-')[0], 36);
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * 选出本次统计要读的会话文件：先按文件名时间粗筛（7 天/今天不必 parse 全部历史），
+ * 再按最新优先取 maxFiles 个。跨零点会话留 2 天余量；名字解析不出的保留。
+ */
+function sessionFilesForUsage(since, maxFiles) {
   const dir = path.join(DATA_DIR, 'sessions');
   let files = [];
   try { files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { files = []; }
+  if (since) {
+    const minTs = since - 2 * 86400000;
+    files = files.filter((f) => {
+      const ts = sessionTsOf(f);
+      if (!ts || ts >= minTs) return true;
+      // 文件名是开始时间；跨很多天的长会话开始很早，但文件 mtime 是最后写入
+      // （≈结束时间）。mtime 落在窗口附近时也保留，避免漏掉长会话。
+      try { return fs.statSync(path.join(dir, f)).mtimeMs >= since - 86400000; } catch { return false; }
+    });
+  }
+  files.sort((a, b) => sessionTsOf(b) - sessionTsOf(a));
+  return files.slice(0, Math.max(0, Number(maxFiles) || 5000));
+}
+
+/**
+ * 一次会话的「真实累计」用量（2026-12-06）。
+ *
+ * 为什么必须把 retriedUsage 加进来：手动/自动重试会把本轮 usage 归档到
+ * retriedUsage、把 usage 归零（见 sessions.js #resetSessionForRetry）。
+ * 旧版插件用量只读 s.usage，于是"失败 4 次 + 重试成功 1 次"只算 1 次，
+ * 与主用量页 / 账本（两者都已按 retriedUsage 结算）对不上。
+ */
+function sessionUsageTotals(s) {
+  const cur = s?.usage || {};
+  const old = s?.retriedUsage || {};
+  return {
+    calls: (Number(cur.calls) || 0) + (Number(old.calls) || 0),
+    promptTokens: (Number(cur.promptTokens) || 0) + (Number(old.promptTokens) || 0),
+    cachedTokens: (Number(cur.cachedTokens) || 0) + (Number(old.cachedTokens) || 0),
+  };
+}
+
+/**
+ * 把一次会话的工具调用并入 tools 表；返回本次计入的调用次数。
+ *
+ * 口径与 usage-ledger.toolCountsOf / sessions.toolCallCount 对齐：
+ *   · 有 toolCallCounts（累计值）→ 以它为准，messages 只补 resultChars/errors；
+ *   · 没有累计值（老会话）→ 退回逐条 message.toolCall 计数。
+ * 旧版只扫 messages：手动重试会清空 messages，失败那半段的工具调用永久丢失。
+ */
+function accumulateToolUsage(s, tools) {
+  const cumulative = (s?.toolCallCounts && typeof s.toolCallCounts === 'object' && !Array.isArray(s.toolCallCounts))
+    ? s.toolCallCounts : null;
+  const hasCumulative = !!cumulative && Object.keys(cumulative).length > 0;
+  let calls = 0;
+  if (hasCumulative) {
+    for (const [raw, n] of Object.entries(cumulative)) {
+      const name = String(raw || '').trim();
+      const count = Number(n) || 0;
+      if (!name || count <= 0) continue;
+      const g = tools.get(name) || { calls: 0, resultChars: 0, errors: 0 };
+      g.calls += count;
+      tools.set(name, g);
+      calls += count;
+    }
+  }
+  for (const m of (s?.messages || [])) {
+    const tc = m && m.toolCall;
+    if (!tc || !tc.name) continue;
+    const key = String(tc.name);
+    const g = tools.get(key) || { calls: 0, resultChars: 0, errors: 0 };
+    // 累计表里已有的工具不能再数一次；老会话 / 累计表缺这个工具时才补计。
+    if (!hasCumulative || !(key in cumulative)) {
+      g.calls += 1;
+      calls += 1;
+    }
+    const result = tc.result;
+    const text = typeof result === 'string' ? result : JSON.stringify(result ?? '');
+    g.resultChars += String(text || '').length;
+    // errors 两种来源：工具本身报错（isError），以及"部分成功"（failed>0）。
+    // 后者以前不计 —— 发送被 QQ 拒（result=241）时控制台仍显示 0 错误（体检 F8）。
+    if (tc.isError || Number(tc.failed) > 0) g.errors += 1;
+    tools.set(key, g);
+  }
+  return calls;
+}
+
+export function collectToolUsage({ since = 0, maxFiles = 5000 } = {}) {
+  const dir = path.join(DATA_DIR, 'sessions');
+  const files = sessionFilesForUsage(since, maxFiles);
   const tools = new Map();
   let sessions = 0, calls = 0, llmCalls = 0, promptTokens = 0, cachedTokens = 0, newTextChars = 0;
 
-  // 2026-11-28 修（P2）：会话文件名以 base36 时间戳开头。旧实现先 slice 再按时间
-  //   过滤，readdir 顺序约等于“最旧优先” → 文件数超过 maxFiles 时统计到的是最早
-  //   那批会话，"今天/7 天"几乎为空却仍返回 ok。先按时间戳倒序，再取最新的 N 个。
-  const sessionTs = (f) => {
-    const n = parseInt(String(f).split('-')[0], 36);
-    return Number.isFinite(n) ? n : 0;
-  };
-  files.sort((a, b) => sessionTs(b) - sessionTs(a));
-
-  for (const f of files.slice(0, maxFiles)) {
+  for (const f of files) {
     let s;
     try { s = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { continue; }
     const started = Number(s.startedAt) || 0;
@@ -93,28 +178,49 @@ export function collectToolUsage({ since = 0, maxFiles = 5000 } = {}) {
     // 窗口过滤用结束时间（跨零点会话算在结束那天，与账本同口径）
     if (since && ended < since) continue;
     sessions++;
-    llmCalls += Number(s.usage?.calls) || 0;
-    promptTokens += Number(s.usage?.promptTokens) || 0;
-    cachedTokens += Number(s.usage?.cachedTokens) || 0;
+    const totals = sessionUsageTotals(s);
+    llmCalls += totals.calls;
+    promptTokens += totals.promptTokens;
+    cachedTokens += totals.cachedTokens;
     // 本轮「新进来的那几句话」——群友发的新消息（triggerText）。
     // 注意：它只是每轮输入里最小的一块（几十字符），真正吃 token 的是它进入
     // 对话历史后被一轮轮重发。两者分开统计，页面才不会让人误判"少说话就省钱"。
     newTextChars += String(s.triggerText || '').length;
-    for (const m of (s.messages || [])) {
-      const tc = m && m.toolCall;
-      if (!tc || !tc.name) continue;
-      calls++;
-      const key = String(tc.name);
-      const g = tools.get(key) || { calls: 0, resultChars: 0, errors: 0 };
-      g.calls++;
-      const result = tc.result;
-      const text = typeof result === 'string' ? result : JSON.stringify(result ?? '');
-      g.resultChars += String(text || '').length;
-      // errors 两种来源：工具本身报错（isError），以及"部分成功"（failed>0）。
-      // 后者以前不计 —— 发送被 QQ 拒（result=241）时控制台仍显示 0 错误（体检 F8）。
-      if (tc.isError || Number(tc.failed) > 0) g.errors++;
-      tools.set(key, g);
+    calls += accumulateToolUsage(s, tools);
+  }
+  return { tools, sessions, calls, llmCalls, promptTokens, cachedTokens, newTextChars };
+}
+
+/**
+ * 异步版本：每 25 个文件让出一次事件循环，避免会话多时插件用量接口把主线程
+ * 按住几秒。路由 / 用户操作路径用这个。
+ * @param {{since?:number,maxFiles?:number}} [opts]
+ * @returns {Promise<{tools:Map,sessions:number,calls:number,llmCalls:number,promptTokens:number,cachedTokens:number,newTextChars:number}>}
+ */
+export async function collectToolUsageAsync({ since = 0, maxFiles = 5000 } = {}) {
+  const dir = path.join(DATA_DIR, 'sessions');
+  const files = sessionFilesForUsage(since, maxFiles);
+  const tools = new Map();
+  let sessions = 0, calls = 0, llmCalls = 0, promptTokens = 0, cachedTokens = 0, newTextChars = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    let s = null;
+    try { s = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); } catch { /* 坏文件跳过，仍要按批次让步 */ }
+    if (!s) {
+      if ((i + 1) % 25 === 0) await new Promise((r) => setImmediate(r));
+      continue;
     }
+    const started = Number(s.startedAt) || 0;
+    const ended = Number(s.endedAt) || started;
+    if (since && ended < since) continue;
+    sessions++;
+    const totals = sessionUsageTotals(s);
+    llmCalls += totals.calls;
+    promptTokens += totals.promptTokens;
+    cachedTokens += totals.cachedTokens;
+    newTextChars += String(s.triggerText || '').length;
+    calls += accumulateToolUsage(s, tools);
+    if ((i + 1) % 25 === 0) await new Promise((r) => setImmediate(r));
   }
   return { tools, sessions, calls, llmCalls, promptTokens, cachedTokens, newTextChars };
 }
@@ -175,10 +281,10 @@ export function computeFootprints(context = {}) {
  *
  * @param {{range?:string, context?:object}} opts
  */
-export function buildPluginUsage({ range = '7', context = {} } = {}) {
+export async function buildPluginUsage({ range = '7', context = {} } = {}) {
   const now = Date.now();
   const since = resolveSince(range, now);
-  const usage = collectToolUsage({ since });
+  const usage = await collectToolUsageAsync({ since });
   const { bySkill } = computeFootprints(context);
 
   // 插件元信息（名称/版本/开关）——只列已注册的；(`(core)` 单独一行)

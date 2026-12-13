@@ -199,6 +199,7 @@ export function fixRoutes(deps, shared) {
           if (!parsed?.ok) return json(res, 200, { ok: false, available: true, error: `提案解析失败：${parsed?.error}`, raw: String(text).slice(0, 2000) });
 
           const made = createProvs[0].fn({
+            fixId: p.fixId,
             question: body.question, answer: body.answer, target: body.target,
             proposal: parsed.proposal, model: modelName
           });

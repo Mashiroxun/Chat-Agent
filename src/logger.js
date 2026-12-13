@@ -60,6 +60,9 @@ function todayFile() {
 // 取舍：宁可多打几个 `***`（脱敏过头只是少几条排查线索），也绝不放过一次真实泄漏。
 // 因此匹配规则刻意宽松 —— 值只要 ≥8 个字符就吃掉，不试图判断"这看起来像不像真 key"。
 const REDACT_RULES = [
+  // 2026-12-06（P2）：URL authority 里的 user:pass@host。前面的 key=value 规则
+  // 认不出 http://user:pass@proxy 这种形态；这里先把 userinfo 整体替换。
+  [/\b([a-z][a-z0-9+.-]*:\/\/)([^\s\/?#@]+)@/gi, '$1***@'],
   // 常见厂商密钥前缀（OpenAI sk-、GitHub gh[pousr]_、AWS AKIA/ASIA、Slack xox）
   [/\bsk-[A-Za-z0-9_-]{16,}/g, 'sk-***'],
   [/\bgh[pousr]_[A-Za-z0-9]{20,}/g, 'gh***_***'],
@@ -68,9 +71,10 @@ const REDACT_RULES = [
   // `Bearer <token>` 形态（Authorization 头最常见的写法）
   [/\b(bearer)\s+[A-Za-z0-9._~+/-]{12,}=*/gi, '$1 ***'],
   // key / token / password / cookie 等键名后跟的值（JSON、URL query、日志文本三种形态都覆盖）
-  [/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|authorization|token|secret|client[_-]?secret|password|passwd|pwd|cookie|sessdata|psk|credential)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]{8,})/gi, '$1***'],
+  // 2026-12-06：值不再要求 ≥8 字符 —— 短密码同样必须脱敏。
+  [/((?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|authorization|token|secret|client[_-]?secret|password|passwd|pwd|cookie|sessdata|psk|credential)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]{1,})/gi, '$1***'],
   // URL query 里的敏感参数（?access_token=… / &key=… / &sign=…）
-  [/([?&](?:access_token|refresh_token|id_token|api[_-]?key|apikey|key|token|secret|password|passwd|signature|sig|sign|credential)=)([^&\s"'#]{6,})/gi, '$1***'],
+  [/([?&](?:access_token|refresh_token|id_token|api[_-]?key|apikey|key|token|secret|password|passwd|signature|sig|sign|credential)=)([^&\s"'#]{1,})/gi, '$1***'],
   // 2026-11-27 BUGHUNT-T1 BUG-2：个人标识类（用户红线：日志不得带 QQ 号/昵称/手机号/邮箱/用户目录）。
   // 用稳定假 ID 而非纯删除，保留"同一 ID 跨日志可关联"的排障能力。
   [/\b1[3-9]\d{9}\b/g, '[手机号]'],
@@ -107,7 +111,13 @@ class Logger {
   }
 
   setLevel(level) {
-    if (LEVELS[level] != null) this.level = LEVELS[level];
+    // 2026-12-12 修（D4A-1，P2）：普通对象 LEVELS['constructor'] / '__proto__' /
+    // 'toString' 会命中原型链、值非 null —— 旧写法把 this.level 赋成函数/对象，
+    // 落盘判据 `lv >= this.level` 恒 false，磁盘日志被静默全关，而 getLevel() 兜底
+    // 回 'info'、接口仍报 ok:true。只认自有键，且值必须是数字。
+    if (Object.hasOwn(LEVELS, level) && Number.isInteger(LEVELS[level])) {
+      this.level = LEVELS[level];
+    }
   }
 
   getLevel() {

@@ -43,6 +43,9 @@ function showUploadToast(title, url, { onClose } = {}) {
   }
   document.body.appendChild(el);
   el.querySelector('.ut-close').addEventListener('click', () => { el.remove(); onClose?.(); });
+  // 2026-12-06：调用方（更新检查）要用返回的节点打 data-update-version；
+  // 旧实现没有 return，导致“同版本已显示”判断永远匹配不到，toast 仍每小时重建。
+  return el;
 }
 
 /**
@@ -311,7 +314,9 @@ function openSecurityModal() {
  * 群区本来就隐藏，focusGid 留着无害（用户在弹窗里关掉统一开关后立即生效）。
  */
 function openActiveConfigModal(opts) {
-  const focusGid = opts && opts.focusGid ? String(opts.focusGid) : '';
+  // 历史白名单可能残留 group:123；后端 storeConfigForChat 按裸群号查表。
+  const bareGid = (v) => String(v ?? '').replace(/^(?:group|private):/, '');
+  const focusGid = opts && opts.focusGid ? bareGid(opts.focusGid) : '';
   const clampNum = (v, fb) => { const n = Number(v); return Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : fb; };
   const c = state.config || {};
   const st = c.store || {};
@@ -330,7 +335,9 @@ function openActiveConfigModal(opts) {
     valleyPos: clampNum(ps.valley?.sliderPos, 100) // 低谷（活跃）档位点
   };
   // 分群两张图：拷贝时剔除 __ 开头的内部键（旧版 __preview 草稿残留一并清掉，不再随图往返）
-  const stripInternal = (m) => Object.fromEntries(Object.entries(m || {}).filter(([k]) => !String(k).startsWith('__')));
+  const stripInternal = (m) => Object.fromEntries(Object.entries(m || {})
+    .filter(([k]) => !String(k).startsWith('__'))
+    .map(([k, v]) => [bareGid(k), v]));
   const dGroupPos = stripInternal(st.groupSliderPos);
   const dGroupPeak = stripInternal(st.groupPeakPos);
   // r35：支持从「会话设置」带群进来（分群模式下滑条/群按钮直接聚焦该群）
@@ -455,7 +462,7 @@ function openActiveConfigModal(opts) {
   });
   mo.observe(document.body, { childList: true });
 
-  const allowGroupIds = () => (c.allow?.groups || []).map(String);
+  const allowGroupIds = () => (c.allow?.groups || []).map((x) => bareGid(x)).map(String);
   const extraGroupIds = () => [...Object.keys(dGroupPos), ...Object.keys(dGroupPeak)]
     .filter((id) => !id.startsWith('__') && !allowGroupIds().includes(id));
 
@@ -607,6 +614,9 @@ function openActiveConfigModal(opts) {
     };
     try {
       const r = await api('/api/config', { method: 'POST', body: JSON.stringify({ store: { peakSchedule: { custom: cu } } }) });
+      // 主弹窗的 storePatch 还会展开打开时的 ps；这里同步 custom，否则已有
+      // 自定义预设会被旧快照覆盖（用户刚保存的新方案静默消失）。
+      ps.custom = cu;
       if (r?.config) state.config = r.config;
       // 当前弹窗不会重建；把刚保存的方案同步进现有原生 select。
       // 自绘下拉会在下一次展开时对比 options 快照并刷新菜单，避免用户必须关闭重开。
@@ -713,13 +723,16 @@ function openActiveConfigModal(opts) {
     // 分群两张图整体替换（__ 开头内部键已在装填时剔除，不会写回配置）
     storePatch.groupSliderPos = { __replace__: dGroupPos };
     storePatch.groupPeakPos = { __replace__: dGroupPeak };
+    const durRaw = String(g('ac-cmdmute-duration')).trim();
+    const durNum = durRaw === '' ? NaN : Number(durRaw);
+    const durMin = Number.isFinite(durNum) ? Math.max(0, durNum) : Number(c.commandMute?.durationMin ?? 30);
     const patch = {
       store: storePatch,
       commandMute: {
         ...(c.commandMute || {}),
         enabled: chkv('ac-cmdmute-enabled', c.commandMute?.enabled !== false),
         command: String(g('ac-cmdmute-command')).trim() || '/安静',
-        durationMin: Math.max(0, Number(g('ac-cmdmute-duration')) || 0)
+        durationMin: durMin
       }
     };
     try {
@@ -795,43 +808,94 @@ async function modulePayloadFromFile(file) {
  * @param {FileList|File[]} files
  * @param {(text:string)=>void} [onProgress]
  */
+/**
+ * 导入进度提示条（2026-12-04 C5）。
+ *
+ * 原来 importModuleFiles 定义了 say() 阶段文案（"正在读取 1/N"），但三个调用方
+ * 都没传 onProgress —— 用户导入一个大包时界面完全静止，只能干等。
+ * 这里给一个常驻的右下角提示条：调用方没提供 onProgress 时兜底使用，结束时移除。
+ */
+function showImportProgress(text) {
+  let el = document.getElementById('qa-import-progress');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'qa-import-progress';
+    el.setAttribute('role', 'status');
+    el.setAttribute('aria-live', 'polite');
+    el.style.cssText = 'position:fixed;right:18px;bottom:18px;z-index:9999;max-width:340px;padding:10px 14px;'
+      + 'border-radius:10px;background:var(--bg-elev,#1f2126);border:1px solid var(--line,#3a3d44);'
+      + 'color:var(--fg,#e9eaec);font-size:12.5px;line-height:1.5;box-shadow:0 6px 20px rgba(0,0,0,.28)';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  return el;
+}
+
+function hideImportProgress() {
+  document.getElementById('qa-import-progress')?.remove();
+}
+
 async function importModuleFiles(kind, files, onProgress) {
   const list = Array.from(files || []);
   if (!list.length) return null;
-  const say = (t) => { if (typeof onProgress === 'function') onProgress(t); };
+  // 导入前的 id 快照：后端 allocateDir 是"永不覆盖"策略（同名会装成 x_1），
+  // 靠它才能在结果里说清"这次是重复安装、没有覆盖原版"（C5）。
+  const before = new Set((state.skills || []).map((s) => s.id));
+  const say = (t) => {
+    if (typeof onProgress === 'function') { onProgress(t); return; }
+    showImportProgress(t);
+  };
   const installed = [];
   const errors = [];
-  for (let i = 0; i < list.length; i++) {
-    const file = list[i];
-    say(`正在读取 ${i + 1}/${list.length}：${file.name || ''}…`);
-    try {
-      const payload = await modulePayloadFromFile(file);
-      const r = await api('/api/skills/import', {
-        method: 'POST',
-        body: JSON.stringify({ kind, ...payload })
-      });
-      if (r?.skills) state.skills = r.skills;
-      if (r?.summary) state.skillsSummary = r.summary;
-      for (const it of r?.installed || []) installed.push(it);
-      for (const e of r?.errors || []) errors.push(e);
-    } catch (e) {
-      errors.push({ source: file.name || '(未命名)', error: String(e?.message ?? e) });
+  try {
+    for (let i = 0; i < list.length; i++) {
+      const file = list[i];
+      say(`正在读取 ${i + 1}/${list.length}：${file.name || ''}…`);
+      try {
+        const payload = await modulePayloadFromFile(file);
+        const r = await api('/api/skills/import', {
+          method: 'POST',
+          body: JSON.stringify({ kind, ...payload })
+        });
+        if (r?.skills) state.skills = r.skills;
+        if (r?.summary) state.skillsSummary = r.summary;
+        for (const it of r?.installed || []) installed.push(it);
+        for (const e of r?.errors || []) errors.push(e);
+      } catch (e) {
+        errors.push({ source: file.name || '(未命名)', error: String(e?.message ?? e) });
+      }
     }
+    // 装完立刻重扫两个页签：包里可能是 plugin.json 而被归到另一页
+    if (installed.length) {
+      say('正在刷新列表…');
+      await loadModulePage('skill', { rescan: true }).catch(() => {});
+      await loadModulePage('plugin', { rescan: true }).catch(() => {});
+    }
+  } finally {
+    if (typeof onProgress !== 'function') hideImportProgress();
   }
-  // 装完立刻重扫两个页签：包里可能是 plugin.json 而被归到另一页
-  if (installed.length) {
-    say('正在刷新列表…');
-    await loadModulePage('skill', { rescan: true }).catch(() => {});
-    await loadModulePage('plugin', { rescan: true }).catch(() => {});
-  }
-  return { installed, errors };
+  return { installed, errors, before };
 }
 
-/** 导入结果的汇总文案（用于提示框）。 */
-function describeImportResult({ installed, errors }) {
+/** 导入结果的汇总文案（用于提示框）。
+ *  2026-12-04（C5）：后端导入是"永不覆盖"策略（同名会装成 x_1），所以这里要把
+ *  "这是重复安装、原版没被覆盖"说明白，否则用户会以为覆盖失败或凭空多出一条。
+ */
+function describeImportResult({ installed, errors, before }) {
   const lines = [];
+  const seen = before instanceof Set ? before : null;
+  const dupOf = (id) => {
+    if (!seen) return '';
+    const m = /^(.*)_(\d+)$/.exec(String(id || ''));
+    return m && seen.has(m[1]) ? m[1] : '';
+  };
   for (const it of installed || []) {
+    const dup = dupOf(it.id);
     lines.push(`${it.kind === 'plugin' ? '插件' : '技能'}「${it.id}」已装好（${it.files} 个文件）`);
+    if (dup) {
+      lines.push(`　⚠️ 同名的「${dup}」已经装过了：本次没有覆盖它，而是并存装成了「${it.id}」。`
+        + '如果不想留两份，请删掉多余的那条。');
+    }
   }
   for (const e of errors || []) lines.push(`${e.source}：${e.error}`);
   return lines.join('\n');
@@ -874,26 +938,35 @@ async function pickWithDesktopBridge(kind, bridge) {
   if (!picked?.ok) return null;                       // 用户取消
   const installed = [];
   const errors = [];
-  for (const p of picked.paths || []) {
-    const name = String(p).split(/[\\/]/).pop() || p;
-    try {
-      const r = await api('/api/skills/import', {
-        method: 'POST',
-        body: JSON.stringify({ kind, paths: [p] })
-      });
-      if (r?.skills) state.skills = r.skills;
-      if (r?.summary) state.skillsSummary = r.summary;
-      for (const it of r?.installed || []) installed.push(it);
-      for (const e of r?.errors || []) errors.push(e);
-    } catch (e) {
-      errors.push({ source: name, error: String(e?.message ?? e) });
+  const before = new Set((state.skills || []).map((s) => s.id));   // C5：重复安装判定
+  const paths = picked.paths || [];
+  try {
+    for (let i = 0; i < paths.length; i++) {
+      const p = paths[i];
+      const name = String(p).split(/[\\/]/).pop() || p;
+      // 2026-12-04（C5）：原生对话框这条路同样要进度 —— 原来界面上什么都不显示
+      showImportProgress(`正在导入 ${i + 1}/${paths.length}：${name}…`);
+      try {
+        const r = await api('/api/skills/import', {
+          method: 'POST',
+          body: JSON.stringify({ kind, paths: [p] })
+        });
+        if (r?.skills) state.skills = r.skills;
+        if (r?.summary) state.skillsSummary = r.summary;
+        for (const it of r?.installed || []) installed.push(it);
+        for (const e of r?.errors || []) errors.push(e);
+      } catch (e) {
+        errors.push({ source: name, error: String(e?.message ?? e) });
+      }
     }
+  } finally {
+    hideImportProgress();
   }
   if (installed.length) {
     await loadModulePage('skill', { rescan: true }).catch(() => {});
     await loadModulePage('plugin', { rescan: true }).catch(() => {});
   }
-  return { installed, errors };
+  return { installed, errors, before };
 }
 
 /**
@@ -1200,7 +1273,16 @@ function openInstallCodeModal() {
   codeRows.push(mkRow());
   renderRows();
 
-  overlay.querySelector('#ic-cancel')?.addEventListener('click', () => closeModelModal(overlay));
+  let installAbort = null;
+  const closeInstall = () => {
+    try { installAbort?.abort(new Error('窗口已关闭')); } catch { /* ignore */ }
+    closeModelModal(overlay);
+  };
+  overlay.querySelector('#ic-cancel')?.addEventListener('click', closeInstall);
+  // × / Esc / 遮罩关闭也走同一条取消路径（closeModelModal 会调用 __onClose）。
+  overlay.__onClose = () => {
+    try { installAbort?.abort(new Error('窗口已关闭')); } catch { /* ignore */ }
+  };
   // 2026-11-11（操作逻辑审查 P1-4）：装完不再 1.2 秒自动关窗 —— 见下方收尾处。
   let icFinished = false;
   overlay.querySelector('#ic-confirm')?.addEventListener('click', async () => {
@@ -1241,10 +1323,12 @@ function openInstallCodeModal() {
     let aborted = false;
     let firstStaged = '';   // 批量里第一个进了暂存区的草稿 —— 装完直接送它去适配
     const notes = [];
+    const installAc = new AbortController();
+    installAbort = installAc;
     for (const r of ready) {
       // 2026-11-23 修（P2）：关窗（×/Esc/取消确认丢弃）后不要继续往下装 ——
       //   旧实现会把剩余包静默下载进暂存区，界面却已经没了。
-      if (overlay._closingDone || !overlay.isConnected) { aborted = true; break; }
+      if (overlay._closingDone || !overlay.isConnected || installAc.signal.aborted) { aborted = true; break; }
       // 2026-11-25 修（P2）：批量开始后用户仍可能点行内 🗑 删除。原实现用循环前的
       //   快照继续装，已删除的口令照样下载/建草稿。每轮复查该行是否还在。
       const live = findRow(r.rowId);
@@ -1258,7 +1342,8 @@ function openInstallCodeModal() {
           method: 'POST',
           body: JSON.stringify({ code: r.code, entry: r.entry }),
           // 与单条安装路径（16-market.js）一致：大包下载可能到分钟级
-          timeoutMs: 120000
+          timeoutMs: 120000,
+          signal: installAc.signal
         });
         // 2026-11-22 修（P2）：`{ok:false}` 不能被计成 installed++（后端拒绝时仍是 200）。
         if (res && res.ok === false) {
@@ -1286,9 +1371,11 @@ function openInstallCodeModal() {
           notes.push(`${k} ${res.id} 已安装`);
         }
       } catch (e) {
+        if (installAc.signal.aborted) { aborted = true; break; }
         notes.push(`${r.entry?.name || r.code} 安装失败：${e?.message || e}`);
       }
     }
+    installAbort = null;
     if (aborted) {
       // 用户已关窗：不再推动界面（节点已移除），也不再刷新页面。
       if (overlay.isConnected) {
@@ -1393,15 +1480,32 @@ async function openMarketUploadModal(kind, moduleId) {
       // 的防连点口径对齐。
       const goBtn = overlay.querySelector('#mu-login-go');
       if (goBtn?.disabled) return;
-      const loginId = overlay.querySelector('#mu-username')?.value.trim() || '';
-      const displayName = overlay.querySelector('#mu-displayname')?.value.trim() || '';
-      const password = overlay.querySelector('#mu-password')?.value || '';
-      const password2 = overlay.querySelector('#mu-password2')?.value || '';
+      const loginIdInput = overlay.querySelector('#mu-username');
+      const displayInput = overlay.querySelector('#mu-displayname');
+      const passwordInput = overlay.querySelector('#mu-password');
+      const password2Input = overlay.querySelector('#mu-password2');
+      const loginId = loginIdInput?.value.trim() || '';
+      const displayName = displayInput?.value.trim() || '';
+      const password = passwordInput?.value || '';
+      const password2 = password2Input?.value || '';
       const msg = overlay.querySelector('#mu-login-msg');
-      if (!loginId || !password) { msg.textContent = '登录 ID 和密码都要填'; return; }
+      if (!loginId || !password) {
+        // 2026-12-10 复核：错误只留字段级提示，状态行清空，避免同一条错误出现两遍。
+        msg.textContent = '';
+        qaFieldError(!loginId ? loginIdInput : passwordInput, '登录 ID 和密码都要填，请补齐后再继续');
+        return;
+      }
       if (!isLogin) {
-        if (!displayName) { msg.textContent = '展示用户名不能为空'; return; }
-        if (password !== password2) { msg.textContent = '两次输入的密码不一致'; return; }
+        if (!displayName) {
+          msg.textContent = '';
+          qaFieldError(displayInput, '展示用户名不能为空，请填写后再注册');
+          return;
+        }
+        if (password !== password2) {
+          msg.textContent = '';
+          qaFieldError(password2Input, '两次输入的密码不一致，请重新输入确认密码');
+          return;
+        }
       }
       const go = overlay.querySelector('#mu-login-go');
       go.disabled = true;
@@ -1482,9 +1586,14 @@ async function openMarketUploadModal(kind, moduleId) {
     overlay.querySelector('#mu-pub-go')?.addEventListener('click', async () => {
       const go = overlay.querySelector('#mu-pub-go');
       const msg = overlay.querySelector('#mu-pub-msg');
-      const displayName = overlay.querySelector('#mu-name')?.value.trim() || '';
+      const nameInput = overlay.querySelector('#mu-name');
+      const displayName = nameInput?.value.trim() || '';
       const description = overlay.querySelector('#mu-desc')?.value.trim() || '';
-      if (!displayName) { msg.textContent = '展示名不能为空'; return; }
+      if (!displayName) {
+        msg.textContent = '';
+        qaFieldError(nameInput, '展示名不能为空，请填写后再打包上传');
+        return;
+      }
       go.disabled = true;
       // ── 人机验证（2026-10-17）：kondius.cn 发布端点强制校验 captchaVerifyParam
       //    （登录后仍要验），缺失一律 403「请先完成人机验证」。

@@ -47,6 +47,8 @@ import { createHash } from 'node:crypto';
 import { DATA_DIR, getConfig } from './config.js';
 import { logger } from './logger.js';
 import { atomicWriteJson, atomicWriteText } from './atomic-write.js';
+import { memberFileName } from './member-filename.js';
+import { safeSlice } from './util.js';
 
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const MEMORY_DIR = path.join(DATA_DIR, 'memory');
@@ -131,6 +133,27 @@ function fmtTime(ts) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
+/** 解析真实路径（junction/symlink 跟随），失败返回 null。 */
+function realPathOf(p) {
+  try {
+    const fn = fs.realpathSync.native || fs.realpathSync;
+    return fn(p);
+  } catch { return null; }
+}
+
+function normalizePathForCompare(p) {
+  const s = String(p || '');
+  return process.platform === 'win32' ? s.toLowerCase() : s;
+}
+
+/** child 是否等于 parent 或位于 parent 之下（入参需已 path.resolve）。 */
+function isSameOrInside(child, parent) {
+  const rel = path.relative(parent, child);
+  if (!rel) return true;
+  if (rel === '..' || rel.startsWith(`..${path.sep}`)) return false;
+  return !path.isAbsolute(rel);
+}
+
 /** 消息去重键：mid 是 QQ 服务器全局 id，跨实例可靠；无 mid 的老数据用内容指纹兜底。 */
 function msgDedupeKey(m) {
   const mid = m?.mid;
@@ -210,16 +233,20 @@ export function scanSource(sourceDir) {
   //    备份也会变成"把本机文件复制成本机文件的备份"，回滚等于没回滚。
   //    这个模块的语义是"两个实例之间搬家"，所以这里直接拒绝，不给侥幸空间。
   const selfDir = path.resolve(DATA_DIR);
-  // 2026-11-17 修：Windows 上 path.resolve 不归一化盘符/目录大小写，
-  // 粘贴 `g:\<安装根>\...` 与 `G:\<安装根>\...` 指向同一目录却字符串不等，可绕过守卫
-  // → 自己导入自己 → 统计翻倍、备份等于没备份。比较前在 win32 下统一小写。
-  const cmpAbs = process.platform === 'win32' ? abs.toLowerCase() : abs;
-  const cmpSelf = process.platform === 'win32' ? selfDir.toLowerCase() : selfDir;
-  const sep = process.platform === 'win32' ? path.sep.toLowerCase() : path.sep;
+  // 2026-12-06：path.resolve 既不跟随 junction/symlink，也不归一化盘符/目录大小写。
+  // 源目录若是指向 DATA_DIR（或其父目录）的 junction，字符串比较会放行，
+  // 然后 cost/telemetry 被自己加自己、备份也等于没备份。先解析两边真实路径。
+  const sourceReal = realPathOf(abs);
+  if (!sourceReal) {
+    return { ok: false, error: `无法解析源目录真实路径：${abs}` };
+  }
+  const selfReal = realPathOf(selfDir) || selfDir;
+  const cmpAbs = normalizePathForCompare(sourceReal);
+  const cmpSelf = normalizePathForCompare(selfReal);
   if (cmpAbs === cmpSelf) {
     return { ok: false, error: `源目录就是当前实例的 data 目录（${selfDir}）。请选**另一个** QQ Agent 实例的 data —— 自我导入会让成本/调用统计翻倍。` };
   }
-  if (cmpSelf.startsWith(cmpAbs + sep)) {
+  if (isSameOrInside(cmpSelf, cmpAbs)) {
     return { ok: false, error: `源目录包含了当前实例的 data 目录（${selfDir}）。请直接指向另一个实例的 data 文件夹本身。` };
   }
 
@@ -546,16 +573,7 @@ function mergeMemoryChat(srcChatDir, dstChatDir) {
 // 字段映射**必须**与 src/memory.js 的 #migrateLegacy 逐条对齐：同一份旧数据，
 // 走"首次访问自动迁移"和走"数据移植导入"如果落到不同文件名上，机器人的记忆里
 // 就会出现同一个人两份文件（印象分裂、总数虚高），而且两边都自认为迁移完成。
-
-/** 成员文件名：与 src/memory.js 的 memberFileName 保持一致。 */
-function memberFileName(userId, name = '') {
-  if (String(userId ?? '').trim()) {
-    const id = String(userId).trim();
-    return /^\d+$/.test(id) ? `${id}.json` : `u_${id.replace(/[^a-z0-9_]/gi, '_')}.json`;
-  }
-  const safe = String(name || 'unknown').trim().replace(/[^a-z0-9_\u4e00-\u9fa5]/gi, '_').slice(0, 40);
-  return `_n_${safe || 'unknown'}.json`;
-}
+// 2026-12-04：文件名规则统一从 member-filename.js 引入，不再各写一份。
 
 /**
  * 解析旧版单文件里的 memberImpression。target 是纯数字（5~15 位）就当 QQ 号，
@@ -583,7 +601,7 @@ function legacyImpressionEntries(file) {
     out.push({
       userId: /^\d{5,15}$/.test(target) ? target : (nameToQq.get(target) || ''),
       name: target,
-      content: content.slice(0, 300),
+      content: safeSlice(String(content ?? ''), 300),
       createdAt: Number(e?.createdAt) || Date.now()
     });
   }
@@ -930,6 +948,13 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
       let nextState;
       if (strategy === 'overwrite' || !targetState) {
         nextState = overwriteChatState(sourceState);
+        // 2026-12-13（M1）：覆盖导入不能把目标的 nextLocalId 降回源存档的值。
+        // 否则导入后新消息会复用目标备份里已占用的本地 id；回滚时同号冲突，
+        // 删除一条会把另一条一起删掉。保留两者较大值，历史重复号另由回滚侧修补。
+        nextState.nextLocalId = Math.max(
+          Number(nextState.nextLocalId) || 1,
+          Number(targetState?.nextLocalId) || 1
+        );
       } else {
         nextState = mergeChatState(targetState, sourceState);
       }
@@ -945,7 +970,16 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
         backup: bk.backup || null,
         importedMids
       });
-      flushManifest();
+      // 2026-12-13（M4）：恢复清单必须先持久化，再改目标文件。旧实现忽略
+      // flushManifest 的返回值继续覆盖；manifest 连续写失败时导入看起来"完成"，
+      // 实际没有任何可回滚记录，重启后只能保留被覆盖后的状态。
+      if (!flushManifest()) {
+        report.messages.push({
+          chatKey: item.chatKey, ok: false,
+          error: '回滚清单写入失败（磁盘满或被占用），已跳过该会话（目标未修改）'
+        });
+        continue;
+      }
       // 2026-11-17 修（H7）：写盘失败必须如实报 ok:false，不能清缓存 + 重建 +
       // 报成功——否则用户以为导入成功，实际磁盘还是旧档，缓存还被清掉了。
       if (!atomicWrite(dstFile, nextState)) {
@@ -956,11 +990,27 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
       // 热生效：内存失效 + 索引重建
       try { hooks.storeInvalidate?.(item.chatKey); } catch (e) { logger.warn('[migrate] 内存失效失败:', e?.message ?? e); }
       let rebuild = null;
-      try { rebuild = hooks.rebuildChat ? await hooks.rebuildChat(item.chatKey) : null; } catch { /* ignore */ }
+      let rebuildError = '';
+      const hasRebuildHook = typeof hooks.rebuildChat === 'function';
+      try {
+        rebuild = hasRebuildHook ? await hooks.rebuildChat(item.chatKey) : null;
+      } catch (error) {
+        // provider 抛错 ≠ 没有 provider。绝不能把异常吞掉后走磁盘重置：
+        // 重建失败时 memory-v3 里的旧块/索引仍是用户唯一可用的数据。
+        rebuildError = String(error?.message ?? error);
+      }
       if (!rebuild) {
-        // 插件没开 / 回调缺位：磁盘级重置兜底（下次启用时 boot 巩固自动全量重建）
-        const r = resetMemoryV2ForChat(item.chatKey);
-        rebuild = { mode: 'disk-reset', ...r };
+        if (!hasRebuildHook) {
+          // 真正的“回调缺位”：磁盘级重置兜底（下次启用时 boot 巩固自动全量重建）。
+          const r = resetMemoryV2ForChat(item.chatKey);
+          rebuild = { mode: 'disk-reset', ...r };
+        } else {
+          // 有 hook 但返回 null / 抛错：按失败保留原 memory-v3，不做破坏性重置。
+          rebuild = {
+            mode: 'skipped', ok: false, preservedMemory: true,
+            error: rebuildError || '记忆重建未返回成功结果；已保留 memory-v3，未执行磁盘重置'
+          };
+        }
       }
       report.rebuilt.push({ chatKey: item.chatKey, ...rebuild });
 
@@ -968,8 +1018,12 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
         chatKey: item.chatKey,
         // 2026-11-19 修（第十二轮 P3）：磁盘兜底重建的水位写失败必须计入顶层 ok，
         //   否则用户看到"导入成功"但记忆永久停更。让现有 anyFailed 汇总自然捕获。
-        ok: !rebuild?.writeFailed,
-        ...(rebuild?.writeFailed ? { error: '记忆水位重置写盘失败（磁盘满或被占用），该会话记忆可能停更' } : {}),
+        ok: !rebuild?.writeFailed && rebuild?.ok !== false,
+        ...(rebuild?.writeFailed
+          ? { error: '记忆水位重置写盘失败（磁盘满或被占用），该会话记忆可能停更' }
+          : rebuild?.ok === false
+            ? { error: rebuild.error || '记忆重建失败，已保留原 memory-v3 数据' }
+            : {}),
         strategy,
         sourceCount: sourceState.count,
         targetCount: targetState?.count || 0,
@@ -1009,12 +1063,19 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
               if (!bk.backup && !bk.absent) throw new Error(`记忆文件备份失败：${f}`);
               before.add(f);
               if (bk.backup) {
-                const act = { type: 'memory', chatKey: c.chatKey, target: `memory/${safeChat}/${f}`, backup: bk.backup };
+                const act = {
+                  type: 'memory', chatKey: c.chatKey,
+                  target: `memory/${safeChat}/${f}`, backup: bk.backup,
+                  created: false
+                };
                 manifest.actions.push(act);
                 pushedMemActions.push(act);
-                flushManifest();
               }
             }
+          }
+          // 2026-12-13（M4 同族）：恢复清单必须先落盘，再合并/写入记忆文件。
+          if (pushedMemActions.length && !flushManifest()) {
+            throw new Error('回滚清单写入失败，已跳过该会话记忆导入（目标未修改）');
           }
           const r = mergeMemoryChat(srcChatDir, dstChatDir);                 // 新版：每成员文件
           const l = fs.existsSync(srcLegacyFile)                              // 旧版：每会话单文件
@@ -1023,7 +1084,11 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
           try {
             for (const f of fs.readdirSync(dstChatDir)) {
               if (!before.has(f)) {
-                const act = { type: 'memory', chatKey: c.chatKey, target: `memory/${safeChat}/${f}`, backup: null };
+                const act = {
+                  type: 'memory', chatKey: c.chatKey,
+                  target: `memory/${safeChat}/${f}`, backup: null,
+                  created: true   // 导入新建：回滚时不能把导入后新增的内容当“本次导入”删掉
+                };
                 manifest.actions.push(act);
                 pushedMemActions.push(act);
                 flushManifest();
@@ -1039,7 +1104,18 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
             const list = addedByFile[path.basename(act.target)];
             act.importedContents = Array.isArray(list) ? list : [];
           }
-          if (pushedMemActions.length) flushManifest();
+          if (pushedMemActions.length && !flushManifest()) {
+            // 新文件已经写进磁盘，但清单没持久化。撤销本次可识别的记忆写入：
+            // 新建的删掉，原有文件用备份还原，避免“改了数据却退不回去”。
+            for (const act of pushedMemActions) {
+              const target = path.join(DATA_DIR, act.target);
+              try {
+                if (act.created) fs.rmSync(target, { force: true });
+                else if (act.backup) fs.copyFileSync(path.join(backupDir, act.backup), target);
+              } catch { /* 单项撤销失败保留现场，下方继续报错 */ }
+            }
+            throw new Error('回滚清单写入失败，已撤销本次记忆写入');
+          }
           memSummary.chats += 1;
           memSummary.added += r.added + l.added;
           // 2026-11-17 修：单个印象文件写盘失败（磁盘满/占用）此前被 staticWrite 丢弃返回值
@@ -1100,8 +1176,12 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
         continue;
       }
       const bk = backupFile(backupDir, dstFile);
-      manifest.actions.push({ type: 'stats', file: fileName, target: fileName, backup: bk.backup || null });
-      flushManifest();
+      const statAction = { type: 'stats', file: fileName, target: fileName, backup: bk.backup || null };
+      manifest.actions.push(statAction);
+      if (!flushManifest()) {
+        report.stats[key] = { ok: false, error: '回滚清单写入失败，已跳过统计导入（目标未修改）' };
+        continue;
+      }
       let detail = {};
       let written = true;
       // 2026-11-26 白板审查（P2）：costGuard 与 telemetryTotals 同为「同键相加」的
@@ -1142,6 +1222,14 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
         merged._imports = { ...(dstObj?._imports || {}), [fp]: Date.now() };
         written = atomicWrite(dstFile, merged);
         detail = { dedupeKey: fp };
+        // 2026-12-13（M5）：记录这次导入真正加进去的增量。回滚时从当前文件里
+        // 减掉它（并去掉指纹），而不是整份还原备份 —— 否则导入后新增的用量丢失。
+        statAction.addMode = 'add';
+        statAction.dedupeKey = fp;
+        statAction.imported = {
+          chats: { ...(srcObj?.chats || {}) },
+          totalPrompt: Object.values(srcObj?.chats || {}).reduce((n, v) => n + (Number(v) || 0), 0)
+        };
       } else if (key === 'telemetryTotals') {
         // ⚠️ 2026-11-18 修（P1）：telemetry-totals 是"同键相加"的终身累计，同一个来源
         //   导入两次会永久翻倍（还会被匿名上报出去，且与真实值无法区分）。
@@ -1162,6 +1250,17 @@ async function applyImportInner(sourceDir, selection = {}, hooks = {}) {
         merged._imports = { ...(dstObj?._imports || {}), [fp]: Date.now() };
         written = atomicWrite(dstFile, merged);
         detail = { dedupeKey: fp };
+        // 2026-12-13（M5）：记录本次导入的累计增量，回滚时只减这部分。
+        const importedNumeric = {};
+        for (const [k, v] of Object.entries(srcObj || {})) {
+          if (k !== 'toolCounts' && typeof v === 'number') importedNumeric[k] = v;
+        }
+        statAction.addMode = 'add';
+        statAction.dedupeKey = fp;
+        statAction.imported = {
+          numeric: importedNumeric,
+          toolCounts: { ...(srcObj?.toolCounts && typeof srcObj.toolCounts === 'object' ? srcObj.toolCounts : {}) }
+        };
       } else if (key === 'usageDaily') {
         const r = mergeUsageDaily(srcObj, dstObj);
         written = atomicWrite(dstFile, r.out);
@@ -1280,6 +1379,18 @@ function mergePostBackupMessages(backupRaw, currentRaw, importedMids = []) {
       if (Number.isSafeInteger(v) && v > maxId && String(m?.[k]).length < 16) maxId = v;
     }
   }
+  // 2026-12-13（M1）：旧版覆盖导入可能让"备份里已有的 id"被导入后新消息复用。
+  // 回滚合并时给冲突的 kept 项重新分配 id，否则 UI 按 id 删除会一次删掉两条。
+  const occupied = new Set(base.map((m) => Number(m.id ?? m.localId)));
+  for (const m of kept) {
+    const id = Number(m.id ?? m.localId);
+    if (!Number.isSafeInteger(id) || id < 1 || occupied.has(id)) {
+      if (!Number.isSafeInteger(maxId + 1)) throw new Error('本地消息编号超出范围');
+      m.id = ++maxId;
+      if (m.localId != null) m.localId = m.id;
+    }
+    occupied.add(Number(m.id ?? m.localId));
+  }
   raw.nextLocalId = Number.isSafeInteger(maxId + 1) && maxId + 1 > 0 ? maxId + 1 : 1;
   return { raw, keptPost: kept.length };
 }
@@ -1315,6 +1426,45 @@ async function rollbackImportInner(backupId, hooks = {}) {
       // 否则一份被构造过的 manifest 能让回滚删掉数据目录之外的文件。
       const relTarget = path.relative(DATA_DIR, target);
       if (!relTarget || relTarget.startsWith('..') || path.isAbsolute(relTarget)) { failed += 1; continue; }
+      // 2026-12-13（M5）：累计统计（costGuard / telemetryTotals）导入是"同键相加"。
+      // 回滚只减掉这次导入的增量并去掉指纹，保留导入后新增的用量；不能整份还原
+      // 备份，否则 10 + 导入 20 + 新增 5 → 回滚成 10（应为 15）。
+      if (a.type === 'stats' && a.addMode === 'add' && a.imported) {
+        if (!a.dedupeKey || !fs.existsSync(target)) continue;
+        try {
+          const cur = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+          if (!cur || typeof cur !== 'object' || Array.isArray(cur)) { failed += 1; continue; }
+          // 指纹不在 = 已经回滚过或被外部改过，避免重复扣减。
+          if (!cur._imports || !Object.prototype.hasOwnProperty.call(cur._imports, a.dedupeKey)) continue;
+          if (a.file === 'cost-guard.json') {
+            const chats = { ...(cur.chats || {}) };
+            for (const [k, v] of Object.entries(a.imported.chats || {})) {
+              const left = Math.max(0, (Number(chats[k]) || 0) - (Number(v) || 0));
+              if (left > 0) chats[k] = left; else delete chats[k];
+            }
+            cur.chats = chats;
+            cur.totalPrompt = Object.values(chats).reduce((n, v) => n + (Number(v) || 0), 0);
+          } else {
+            for (const [k, v] of Object.entries(a.imported.numeric || {})) {
+              cur[k] = Math.max(0, (Number(cur[k]) || 0) - (Number(v) || 0));
+            }
+            const tc = { ...(cur.toolCounts || {}) };
+            for (const [k, v] of Object.entries(a.imported.toolCounts || {})) {
+              const left = Math.max(0, (Number(tc[k]) || 0) - (Number(v) || 0));
+              if (left > 0) tc[k] = left; else delete tc[k];
+            }
+            cur.toolCounts = tc;
+          }
+          const imports = { ...(cur._imports || {}) };
+          delete imports[a.dedupeKey];
+          if (Object.keys(imports).length) cur._imports = imports; else delete cur._imports;
+          if (!atomicWrite(target, cur)) { failed += 1; continue; }
+          restored += 1;
+        } catch {
+          failed += 1;
+        }
+        continue;
+      }
       if (a.backup) {
         const src = path.join(dir, a.backup);
         const relSrc = path.relative(dir, src);
@@ -1346,13 +1496,42 @@ async function rollbackImportInner(backupId, hooks = {}) {
               const kept = cur.impressions.filter((e) => !drop.has(String(e?.content ?? '')));
               buf = Buffer.from(JSON.stringify({ ...cur, impressions: kept }, null, 2), 'utf8');
             }
-          } catch { /* 当前文件坏/占用 → 退回整份还原备份 */ }
+          } catch (error) {
+            // 2026-12-13（M3）：当前文件暂时读不出来时，旧实现会退回整份备份，
+            // 把导入后新写的印象一起覆盖掉。保留现场，报失败并允许重试。
+            failed += 1;
+            logger.warn('[migrate]', `回滚记忆 ${a.chatKey || ''} 读取失败，已保留原文件待重试：${error?.code || error?.message || error}`);
+            continue;
+          }
+          if (!buf) {
+            failed += 1;
+            logger.warn('[migrate]', `回滚记忆 ${a.chatKey || ''} 未生成可写结果，已保留原文件待重试`);
+            continue;
+          }
         }
         if (!memUntouched && !buf && a.type === 'messages' && Array.isArray(a.importedMids) && fs.existsSync(target)) {
           let backupRaw = null, currentRaw = null;
-          try { backupRaw = JSON.parse(fs.readFileSync(src, 'utf8').replace(/^\uFEFF/, '')); } catch { /* 坏备份下方报失败 */ }
-          try { currentRaw = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, '')); } catch { /* 当前坏则纯还原 */ }
-          if (!backupRaw || !Array.isArray(backupRaw.messages)) { failed += 1; continue; }
+          // 2026-12-13（M2）：备份/当前任一读取失败都不能退回"整份备份覆盖"——
+          // 那会把导入后真实收到的新消息一起抹掉。保留现场、记 failed，允许重试。
+          try {
+            backupRaw = JSON.parse(fs.readFileSync(src, 'utf8').replace(/^\uFEFF/, ''));
+          } catch (error) {
+            failed += 1;
+            logger.warn('[migrate]', `回滚消息 ${a.chatKey || ''} 备份读取失败，已保留原文件待重试：${error?.code || error?.message || error}`);
+            continue;
+          }
+          try {
+            currentRaw = JSON.parse(fs.readFileSync(target, 'utf8').replace(/^\uFEFF/, ''));
+          } catch (error) {
+            failed += 1;
+            logger.warn('[migrate]', `回滚消息 ${a.chatKey || ''} 当前文件读取失败，已保留原文件待重试：${error?.code || error?.message || error}`);
+            continue;
+          }
+          if (!Array.isArray(backupRaw?.messages) || !Array.isArray(currentRaw?.messages)) {
+            failed += 1;
+            logger.warn('[migrate]', `回滚消息 ${a.chatKey || ''} 结构无效，已保留原文件待重试`);
+            continue;
+          }
           const merged = mergePostBackupMessages(backupRaw, currentRaw, a.importedMids);
           buf = Buffer.from(JSON.stringify(merged.raw, null, 2), 'utf8');
         } else if (!memUntouched && !buf) {
@@ -1403,6 +1582,11 @@ async function rollbackImportInner(backupId, hooks = {}) {
               logger.warn('[migrate]', `回滚 ${a.type} ${a.chatKey || ''} 失败，已保留原文件待重试：${detail}`);
               continue;
             }
+          } else if (a.type === 'memory' && a.created === true
+              && Array.isArray(a.importedContents) && a.importedContents.length === 0) {
+            // 导入新建、但本次没有写入任何印象正文：不能把整个文件删掉 ——
+            // 导入后用户/机器人可能已经往里写了新印象，删文件会连它们一起丢。
+            // 没有导入正文就没有可撤销的内容，保留原地即可。
           } else if (a.type === 'memory' && Array.isArray(a.importedContents) && a.importedContents.length) {
             // 2026-11-28 修（P2）：导入新建的成员文件也先剔除本次导入的正文，
             //   保留导入后新写的印象；全被剔空才删文件。
@@ -1455,9 +1639,23 @@ async function rollbackImportInner(backupId, hooks = {}) {
   for (const chatKey of msgChats) {
     try { hooks.storeInvalidate?.(chatKey); } catch { /* ignore */ }
     let rebuild = null;
-    try { rebuild = hooks.rebuildChat ? await hooks.rebuildChat(chatKey) : null; } catch { /* ignore */ }
+    let rebuildError = '';
+    const hasRebuildHook = typeof hooks.rebuildChat === 'function';
+    try {
+      rebuild = hasRebuildHook ? await hooks.rebuildChat(chatKey) : null;
+    } catch (error) {
+      rebuildError = String(error?.message ?? error);
+    }
     if (!rebuild) {
-      try { resetMemoryV2ForChat(chatKey); } catch { /* ignore */ }
+      if (!hasRebuildHook) {
+        try { resetMemoryV2ForChat(chatKey); } catch { /* 无 hook 时的兜底仍尽力而为 */ }
+      } else {
+        // 与 applyImport 同口径：有 provider 但重建失败/未返回结果时保留 memory-v3，
+        // 不用磁盘重置掩盖失败；回滚报告要体现 failed。
+        failed += 1;
+        logger.warn('[migrate]', `回滚后记忆重建未完成，已保留 memory-v3（${chatKey}）：${
+          rebuildError || 'provider 未返回成功结果'}`);
+      }
     }
   }
 

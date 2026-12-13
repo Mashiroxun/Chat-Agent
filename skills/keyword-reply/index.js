@@ -16,6 +16,47 @@ import { withinWindow } from '../../src/elapsed.js';
 let cfg = () => ({});
 let log = () => {};
 
+// ── 同一轮的工具回复认领（与 help-board 共用）──────────────────────────────
+// 默认关键词规则里有「菜单|功能|能干啥」，而 help-board 的提示词也要求这些词
+// 必须调用 help_board。模型同一轮把两个工具都调一次时，用户会连续收到两条重复
+// 回复；本模块与 help-board 通过 session 上的同一个 Symbol 做短 TTL 认领，
+// 谁先真正发出消息，另一个就跳过。TTL 只覆盖同一轮串行工具调用，不做跨消息去重。
+const REPLY_CLAIM = Symbol.for('qqagent.toolReplyClaim');
+const REPLY_CLAIM_TTL_MS = 5000;
+
+function replyKeyOf(ctx) {
+  const session = ctx?.session;
+  if (!session || typeof session !== 'object') return '';
+  return `${String(session.id || '')}|${String(session.triggerText || '').slice(0, 500)}`;
+}
+
+/** 这批文本本身是不是“帮助/菜单”类触发词（与 help-board 的判定同口径）。 */
+function isHelpTriggerText(text) {
+  return /(?:\/help|help|帮助|菜单|功能|能干啥|指令列表|有什么功能)/i.test(String(text || ''));
+}
+
+/**
+ * @param {string|null} [text] 本次准备发的**命中关键词**。传了就按它判断
+ *   “help-board 的认领是否覆盖这条回复”：同一批 unread 里如果另一条只是
+ *   「谢谢」，不能被另一个人的 /help 吞掉。不传时保持旧行为（兼容直接调用）。
+ */
+function replyAlreadySent(ctx, now = Date.now(), ignoreSource = '', text = null) {
+  const key = replyKeyOf(ctx);
+  const rec = key ? ctx?.session?.[REPLY_CLAIM] : null;
+  if (!rec || rec.key !== key || rec.source === ignoreSource
+    || !withinWindow(rec.at, REPLY_CLAIM_TTL_MS, now)) return false;
+  if (rec.source === 'help-board' && typeof text === 'string' && !isHelpTriggerText(text)) return false;
+  return true;
+}
+
+function markReplySent(ctx, source = 'keyword-reply', now = Date.now(), text = '') {
+  const key = replyKeyOf(ctx);
+  if (!key) return;
+  try {
+    ctx.session[REPLY_CLAIM] = { key, at: now, source, text: String(text || '').slice(0, 500) };
+  } catch { /* session 只读也不影响发消息 */ }
+}
+
 /** chatKey::关键词 -> 上次触发时间戳（冷却用）。 */
 const lastHitAt = new Map();
 
@@ -52,6 +93,17 @@ export function matchRule(text, rules, { ignoreCase = true, mode = 'contains' } 
     }
   }
   return null;
+}
+
+/** 只允许给当前发言人挂 @；模型传的其它 QQ / all 一律忽略。 */
+export function resolveAtUserId(requested, triggerSenderId) {
+  const want = String(requested ?? '').trim();
+  const trigger = String(triggerSenderId ?? '').trim();
+  if (!want || !trigger) return '';
+  if (want !== trigger) return '';
+  // QQ 号必须是纯数字；显式排除 OneBot 的 @全体成员 写法。
+  if (!/^\d+$/.test(want)) return '';
+  return want;
 }
 
 /** 替换回复里的 {nick} 占位符；没给昵称就去掉占位符（不留空括号）。纯函数，便于测试。 */
@@ -116,16 +168,53 @@ export function setup(api) {
         if (!hit) {
           return { content: `这条消息没有命中任何关键词，请用正常语气回复。已配置的关键词：${rules.flatMap((r) => r.keywords).join('、')}` };
         }
+        // 同一轮 help-board 已经发过功能一览 → 只有本次命中的**也是帮助类关键词**时才跳过。
+        // 忽略 source=keyword-reply：同一批 unread 里两个不同的关键词消息仍应各自回复；
+        // 同一条消息的重复调用由冷却 / sender 去重兜底。
+        if (replyAlreadySent(ctx, Date.now(), 'keyword-reply', hit.keyword)) {
+          return { content: '这一轮已经发过功能一览，不再重复发送关键词回复。' };
+        }
         if (isCooling(ctx.chatKey, hit.keyword, c.cooldownSec)) {
           return { content: `关键词「${hit.keyword}」刚刚触发过（冷却 ${c.cooldownSec} 秒内不重复），本次不发送，请用正常语气回复。` };
         }
         // 2026-11-19 修（第十三轮 P3）：markHit 原在发送前写冷却，sendTextBatch 失败时
         //   无回滚 → 一次失败吞掉一个冷却周期（关键词功能轻量 DoS）。移到发送成功后。
         const message = fillPlaceholders(hit.rule.reply, args?.nickname);
-        const options = String(args?.userId ?? '').trim()
-          ? { atUserId: String(args.userId).trim() }
-          : {};
-        await ctx.sender.sendTextBatch(ctx.chatKey, [message], options);
+        const requestedAt = String(args?.userId ?? '').trim();
+        const atUserId = resolveAtUserId(requestedAt, ctx?.triggerSenderId);
+        if (requestedAt && !atUserId) {
+          log(`${ctx.chatKey} 忽略非法 @ 目标：${requestedAt}（只允许当前发言人）`);
+        }
+        const options = atUserId ? { atUserId } : {};
+        const delivery = await ctx.sender.sendTextBatch(ctx.chatKey, [message], options);
+        // 2026-12-13（K1）：sendTextBatch 部分失败时返回 {sent,failed} 而不是抛错。
+        // 旧实现无条件 markHit + 回复"已发送"：失败片段被当成送达，还进入冷却，
+        // 用户看到"发了"但群里只有一半。按实际回执报告，成功片段不再重发。
+        const sentParts = Array.isArray(delivery?.sent) ? delivery.sent : [];
+        const failedParts = Array.isArray(delivery?.failed) ? delivery.failed : [];
+        const delivered = sentParts.filter((s) => s && s.deduped !== true);
+        if (failedParts.length) {
+          if (delivered.length) {
+            // 已送达的片段在去重窗口内不会重发；记冷却，避免下一轮整条再来一遍。
+            markReplySent(ctx, 'keyword-reply', Date.now(), hit.keyword);
+            markHit(ctx.chatKey, hit.keyword);
+            const why = failedParts.map((f) => String(f?.error || '未知错误')).join('；');
+            return {
+              content: `关键词回复部分送达：${delivered.length} 片成功，${failedParts.length} 片失败（${why}）。已成功的片段不会重发。`,
+              isError: true
+            };
+          }
+          return {
+            content: `关键词回复失败：${failedParts.map((f) => String(f?.error || '未知错误')).join('；')}`,
+            isError: true
+          };
+        }
+        if (!delivered.length && sentParts.length) {
+          return { content: '关键词回复被去重跳过（相同内容刚发过），本次不再重复发送。', isError: true };
+        }
+        // 记**实际命中的关键词**，不是整条用户消息：一条「谢谢 /help」若命中「谢谢」，
+        // 不能让 help-board 因为整句里出现 /help 就被误判成"已经发过功能一览"。
+        markReplySent(ctx, 'keyword-reply', Date.now(), hit.keyword);
         markHit(ctx.chatKey, hit.keyword);
         log(`${ctx.chatKey} 命中「${hit.keyword}」→ ${message}`);
         return { content: `已发送关键词回复：${message}。不要再复述一遍。` };
@@ -183,4 +272,7 @@ export function promptSections() {
   }
 }
 
-export const internals = { parseRules, matchRule, fillPlaceholders, isCooling, markHit };
+export const internals = {
+  parseRules, matchRule, fillPlaceholders, isCooling, markHit, resolveAtUserId,
+  replyAlreadySent, markReplySent, REPLY_CLAIM_TTL_MS
+};

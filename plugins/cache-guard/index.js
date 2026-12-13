@@ -65,6 +65,8 @@ function dataFile() {
   return path.join(dataDir, 'stats.json');
 }
 
+let stateReadFailed = false;
+
 function loadState() {
   try {
     const raw = fs.readFileSync(dataFile(), 'utf8');
@@ -81,11 +83,21 @@ function loadState() {
         state.lastSystemByChat['(旧版单槽)'] = state.lastSystem;
       }
     }
-  } catch { /* 首次运行无文件，正常 */ }
+    stateReadFailed = false;
+  } catch (error) {
+    if (error?.code === 'ENOENT') { stateReadFailed = false; return; }
+    // 2026-12-13（D1）：EBUSY/EPERM/坏 JSON 不能当成"首次运行"。
+    // 旧实现会保留空的默认 state，dispose 时整份覆盖，把当天 prompt=128 抹成 0。
+    stateReadFailed = true;
+    log('读取统计失败，本次不落盘以免覆盖原统计：', error?.message || error);
+  }
 }
 
 function flushNow() {
   if (!dataDir) return;
+  // 2026-12-13（D1）：启动读取失败时，原文件内容未知；本次运行只记内存，
+  // 不写盘。下次重启读取恢复后仍能看到原统计。
+  if (stateReadFailed) return;
   try {
     fs.mkdirSync(dataDir, { recursive: true });
     const tmp = `${dataFile()}.${process.pid}.tmp`;

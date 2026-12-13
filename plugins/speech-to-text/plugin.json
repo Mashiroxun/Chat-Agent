@@ -15,7 +15,8 @@
     "whisperPath": "",
     "modelPath": "",
     "language": "zh",
-    "timeoutMs": 30000
+    "timeoutMs": 30000,
+    "protocolMediaRoots": ""
   },
   "configSchema": {
     "whisperPath": {
@@ -37,6 +38,11 @@
       "type": "number",
       "label": "单条识别超时（毫秒）",
       "description": "默认 30000。识别超时会放弃并保持 [语音] 占位。"
+    },
+    "protocolMediaRoots": {
+      "type": "string",
+      "label": "额外协议媒体缓存目录（可选）",
+      "description": "get_record 返回本地文件时需要。默认只允许便携 QQ 的 runtime/qq-portable-data；系统 QQ 的 Tencent Files 等目录请填绝对路径，多个目录用逗号或换行分隔。远程中继不要配置此目录。"
     }
   },
   "prompt": {

@@ -1,14 +1,15 @@
 {
   "name": "qq-agent",
-  "version": "0.4.9.6",
+  "version": "0.4.9.7",
   "private": false,
   "description": "QQ 群 AI 机器人（桌面版）：事件驱动的无状态 Agent，接 OpenAI 兼容 API，带会话式控制台。",
   "type": "module",
   "main": "electron/bootstrap.js",
   "scripts": {
-    "check": "node --test \"tests/*.test.mjs\"",
+    "check": "node --import ./tests/_setup.mjs --test \"tests/*.test.mjs\"",
     "test": "npm run check",
     "check:package": "node scripts/check-package.mjs",
+    "clean:temp": "node scripts/clean-test-temp.mjs",
     "baseline": "node scripts/refresh-builtin-baseline.mjs"
   },
   "engines": {

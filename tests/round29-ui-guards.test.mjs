@@ -70,7 +70,10 @@ test('搜索端点先过 SSRF 校验，POST 不走重定向', () => {
 test('桌宠渲染进程崩溃：自动重载一次，再崩关闭', () => {
   const s = read('electron/desktop-pet.js');
   assert.match(s, /rendererReloads < 1/);
-  assert.match(s, /petWindow\.webContents\.reload\(\)/);
+  // 2026-12-06：重载定时器必须捕获崩溃时的窗口（crashedWindow），不能在 800ms
+  // 后读模块级 petWindow —— 期间用户点了「重新打开桌宠」会 reload 到新窗口。
+  assert.match(s, /const crashedWindow = petWindow/);
+  assert.match(s, /crashedWindow\.webContents\.reload\(\)/);
   assert.match(s, /host\.close\(\)/);
 });
 

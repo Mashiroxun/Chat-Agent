@@ -31,7 +31,7 @@
 import fs from 'node:fs';
 import { withinWindow, expiredSince } from '../../../src/elapsed.js';
 import path from 'node:path';
-import { num, readJson, writeJson, tokenize, dayKeyOf } from './util.js';
+import { num, readJsonStrict, quarantineFile, writeJson, tokenize, dayKeyOf } from './util.js';
 
 const GIST_VERSION = 1;
 /** 要旨的最大字数（不是字节）。模糊痕迹的特点就是**短而模糊**，不是摘要。 */
@@ -98,7 +98,23 @@ export class GistStore {
     this.root = path.resolve(root);
     this.file = path.join(this.root, 'gist.json');
     this.settings = typeof settings === 'function' ? settings : () => ({});
-    this.doc = readJson(this.file, null);
+    const read = readJsonStrict(this.file);
+    this.readOnly = false;
+    this.readError = '';
+    if (read.ok) {
+      this.doc = read.value;
+    } else if (read.parseError) {
+      quarantineFile(this.file, 'corrupt');
+      console.warn('[mem-layered] gist.json 解析失败，已隔离坏档，使用空墓碑库启动');
+      this.doc = null;
+    } else if (!read.missing) {
+      this.readOnly = true;
+      this.readError = read.error || 'gist.json 读取失败';
+      console.warn(`[mem-layered] ${this.readError}；gist.json 只读，拒绝覆盖`);
+      this.doc = null;
+    } else {
+      this.doc = null;
+    }
     if (!this.doc || typeof this.doc !== 'object') this.doc = { version: GIST_VERSION, chats: {} };
     if (!this.doc.chats || typeof this.doc.chats !== 'object') this.doc.chats = {};
     /** 有未落盘的改动。 */
@@ -110,6 +126,13 @@ export class GistStore {
 
   /** 按节流落盘（30 秒），force 时立即写。 */
   save({ force = false } = {}) {
+    if (this.readOnly) {
+      if (!this.readWarned) {
+        this.readWarned = true;
+        console.warn(`[mem-layered] gist.json 只读（${this.readError}），拒绝写回`);
+      }
+      return false;
+    }
     if (!this.dirty) return false;
     const now = Date.now();
     if (!force && withinWindow(this.lastSaveAt || 0, 30000, now)) return false;
@@ -123,6 +146,35 @@ export class GistStore {
     const k = String(chatKey);
     if (!Array.isArray(this.doc.chats[k])) this.doc.chats[k] = [];
     return this.doc.chats[k];
+  }
+
+  /** force 重建前快照某会话墓碑；失败时恢复。 */
+  snapshotChat(chatKey) {
+    const k = String(chatKey);
+    const list = this.doc.chats[k];
+    return Array.isArray(list) ? list.map((g) => ({ ...g })) : [];
+  }
+
+  /** 清掉某会话墓碑（force/回滚），立即落盘；读失败只读时不写。 */
+  purgeChat(chatKey) {
+    const k = String(chatKey);
+    const list = this.doc.chats[k];
+    const removed = Array.isArray(list) ? list.length : 0;
+    if (removed || Object.prototype.hasOwnProperty.call(this.doc.chats, k)) {
+      delete this.doc.chats[k];
+      this.dirty = true;
+      this.save({ force: true });
+    }
+    return removed;
+  }
+
+  /** force 失败时恢复墓碑，并清掉失败重建期间新产生的条目。 */
+  restoreChat(chatKey, entries = []) {
+    const k = String(chatKey);
+    if (Array.isArray(entries) && entries.length) this.doc.chats[k] = entries.map((g) => ({ ...g }));
+    else delete this.doc.chats[k];
+    this.dirty = true;
+    this.save({ force: true });
   }
 
   /**

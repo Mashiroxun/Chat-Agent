@@ -26,9 +26,31 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { listComponentKeys } from './factories.js';
 import { finiteOr } from '../util.js';
+import { scrubComments } from '../comment-strip.js';
+import { stripStringLiterals } from '../deobfuscate.js';
 
-/** 已知组件键（用于拒绝层清单里的拼写错误，见 loadComposition）。 */
-const KNOWN_COMPONENT_KEYS = listComponentKeys();
+/**
+ * 已知组件键（用于拒绝层清单里的拼写错误，见 loadComposition）。
+ *
+ * 工厂表只覆盖 createApp 直接 new 的 9 个实例；Orchestrator / Sender / app.js
+ * 还会直接从 components 取一批**策略键**（core.prompt.*、llm.*、runtime.* 等）。
+ * 旧实现只用 listComponentKeys()，于是官方示例里的 core.prompt.system 会被
+ * 误报成"不在内置表里、没人取用"（2026-12-06 实测）。这里把实际消费点补齐。
+ */
+const EXTRA_COMPONENT_KEYS = [
+  // app.js 直接消费
+  'runtime.config', 'runtime.plugins', 'runtime.fetch', 'runtime.logger',
+  'llm.target', 'core.prompt.pastState', 'core.prompt.anchor',
+  'core.events', 'core.media.forward', 'console.routes', 'app.quit',
+  // orchestrator policy
+  'core.prompt.system', 'core.prompt.user', 'core.prompt.persona',
+  'core.wake.resolve', 'core.reply.rescue', 'core.session.retryable',
+  'llm.complete', 'core.tools.bundle', 'core.tools.parseInline',
+  'core.memory.consolidate',
+  // sender 文本策略
+  'core.text.plain', 'core.text.split',
+];
+const KNOWN_COMPONENT_KEYS = [...new Set([...listComponentKeys(), ...EXTRA_COMPONENT_KEYS])];
 
 const MAX_LAYERS = 64;
 const MAX_MANIFEST_BYTES = 64 * 1024;
@@ -144,7 +166,23 @@ const FS_WRITE_HINT = /\b(writeFileSync|writeFile|appendFileSync|appendFile|unli
 export function scanCapabilities(source) {
   const found = new Set();
   const specs = [];
-  const collect = (re, group = 1) => { for (const m of source.matchAll(re)) specs.push(m[group]); };
+  // 2026-12-06：先剥注释再扫。否则 `// import('node:fs')` 或
+  // `import/*x*/('node:' + 'fs')` 会让下面的动态说明符正则失明/误报。
+  // 这里不能 collapse：下面要用 noStrings 的**同下标**判断某个匹配是否落在
+  // 字符串/正则字面量里（stripStringLiterals 保持长度）。
+  const code = scrubComments(String(source ?? ''));
+  // 全局能力检查只看代码（字符串里的 "fetch(" 只是提示文案，不是调用）。
+  const noStrings = stripStringLiterals(code);
+  const collect = (re, group = 1) => {
+    for (const m of code.matchAll(re)) {
+      // 2026-12-06 回归复查：提示词/说明字符串里出现 `import('node:fs')` 只是文案。
+      // 匹配起点在 noStrings 里已被抹成空格/换行 → 不是真正的代码，跳过。
+      // 真正的静态 import 在 noStrings 里仍是 `import...`，不受影响。
+      const at = noStrings[m.index];
+      if (at === ' ' || at === '\n' || at === '\r') continue;
+      specs.push(m[group]);
+    }
+  };
   // 2026-11-26 修（P2）：静态 import/export 原用 `\s+`（强制空白），但 ESM 合法
   // 写法 `import{readFileSync}from'node:fs'` / `export{writeFileSync}from'node:fs'` 无空格，
   // 实测绕过能力闸（needed 为空 → 未声明 fs.read 也放行）。与 plugin-loader.js 的
@@ -168,11 +206,31 @@ export function scanCapabilities(source) {
     if (cap) found.add(cap);
     if (FS_MODULES.has(spec)) {
       found.add('fs.read');
-      if (FS_WRITE_HINT.test(source)) found.add('fs.write');
+      if (FS_WRITE_HINT.test(code)) found.add('fs.write');
     }
   }
-  if (/\bprocess\.binding\s*\(/.test(source)) found.add('proc.binding');
-  if (/\bnew\s+Function\s*\(|\beval\s*\(/.test(source)) found.add('code.eval');
+  // 2026-12-06（INV-4）：拼接 / 变量 / 函数返回等非字面量说明符也按未知能力拒绝。
+  // 旧实现只从上面四条静态正则里取说明符，`import('node:' + 'fs')` 一个都抽不到 →
+  // needed 为空 → 空 permissions 的覆盖层也能读文件（实测）。
+  //
+  // 2026-12-06 回归复查：必须在**去掉字符串内容**的文本上判，不能在 code 上判 ——
+  // 覆盖层常把提示词写成普通字符串，里面出现 `import(` 只是文案，不是调用。
+  // noStrings 里静态字面量只剩 `import(   )`（括号内为空），动态写法会留下标识符、
+  // `+` 或模板插值的 `${`；因此只需看括号后第一个有效字符是不是字面量/右括号。
+  if (/\b(?:import|require)\s*\(\s*(?!['"`\s)])/.test(noStrings)) {
+    found.add('code.dynamic-specifier');
+  }
+  // 全局 fetch / WebSocket 是不需要 import 的网络能力；与 plugin-loader 的
+  // FETCH_BYPASS_RE 同口径，但覆盖层这边以前完全没查。
+  if (/(?:^|[^\w$.])(?:fetch|WebSocket)\s*\(|(?:globalThis|global|window|self)\s*\.\s*(?:fetch|WebSocket)\b/.test(noStrings)) {
+    found.add('net.fetch');
+  }
+  if (/\bprocess\s*\.\s*env\b|\bprocess\s*\[\s*['"]env['"]\s*\]/.test(noStrings)) found.add('process.env');
+  if (/\bprocess\s*\.\s*(?:exit|abort|kill)\s*\(|\bprocess\s*\[\s*['"](?:exit|abort|kill)['"]\s*\]\s*\(/.test(noStrings)) {
+    found.add('process.exit');
+  }
+  if (/\bprocess\.binding\s*\(/.test(code)) found.add('proc.binding');
+  if (/\bnew\s+Function\s*\(|\beval\s*\(/.test(code)) found.add('code.eval');
   return found;
 }
 
@@ -290,6 +348,11 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
     }
 
     const applied = [];
+    // 2026-12-06 修（INV-6）：按层 staging，全部组件成功后才 commit。
+    // 旧实现每成功一个就写 report.components；后面的组件失败只 push error，
+    // 于是"层启用 = true + 只覆盖一半组件"的半初始化状态会进入 createApp。
+    const staged = new Map();
+    let layerFailed = false;
     // 2026-11-18 修（P1-2）：能力审计改为**整层目录**，不再只看入口文件。
     const declared = new Set(Array.isArray(manifest.permissions) ? manifest.permissions : []);
     const auditAll = auditLayerDir(layerDir, declared);
@@ -312,24 +375,27 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
       const spec = typeof decl === 'string' ? { module: decl } : decl;
       if (!spec || typeof spec !== 'object' || typeof spec.module !== 'string') {
         report.errors.push({ dir, key, error: '组件声明必须是路径字符串或 { module, export }' });
-        continue;
+        layerFailed = true;
+        break;
       }
       const keyKnown = KNOWN_COMPONENT_KEYS.includes(key);
       const file = safeFilePath(layerDir, spec.module.replace(/^\.\//, ''));
       if (!file) {
         report.errors.push({ dir, key, error: `模块路径非法或不存在：${spec.module}` });
-        continue;
+        layerFailed = true;
+        break;
       }
       if (!MODULE_EXT.has(path.extname(file).toLowerCase())) {
         report.errors.push({ dir, key, error: `模块必须是 .js/.mjs/.cjs：${spec.module}` });
-        continue;
+        layerFailed = true;
+        break;
       }
       // 能力审计：未声明的敏感模块直接拒绝加载，不做"警告后放行"。
-      const declared = new Set(Array.isArray(manifest.permissions) ? manifest.permissions : []);
       const audit = auditFile(file, declared);
       if (audit.error) {
         report.errors.push({ dir, key, error: audit.error });
-        continue;
+        layerFailed = true;
+        break;
       }
       if (audit.undeclared.length) {
         report.errors.push({
@@ -337,7 +403,8 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
           key,
           error: `未声明能力：${audit.undeclared.join('、')} —— 在 composition.json 的 permissions 里声明后才允许加载`,
         });
-        continue;
+        layerFailed = true;
+        break;
       }
       try {
         const mod = await import(pathToFileURL(file).href);
@@ -345,9 +412,10 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
         const impl = mod[name];
         if (typeof impl !== 'function') {
           report.errors.push({ dir, key, error: `导出 ${name} 不是函数` });
-          continue;
+          layerFailed = true;
+          break;
         }
-        report.components[key] = impl;
+        staged.set(key, impl);
         applied.push(key);
         // 2026-11-18 修（P2）：未知组件键原来被静默接受 —— 层报"已加载"、实际没有任何
         // 代码会取用它（composite 层最需要避免的"静默降级"）。不阻断加载（允许自定义键），
@@ -359,8 +427,17 @@ export async function loadComposition({ appRoot, log = console.log, warn = null 
         }
       } catch (error) {
         report.errors.push({ dir, key, error: `模块加载失败：${error.message}` });
+        layerFailed = true;
+        break;
       }
     }
+    if (layerFailed) {
+      // 整层丢弃：已经 import 的模块可能有副作用，但至少不把半套组件交给 createApp。
+      report.layers.push({ dir, id: manifest.id, order, enabled: false, failed: true, components: [] });
+      log?.(`[composition] ❌ 层 ${manifest.id}（${dir}）未完整加载，整层已丢弃`);
+      continue;
+    }
+    for (const [key, impl] of staged) report.components[key] = impl;
     report.layers.push({ dir, id: manifest.id, order, enabled: true, components: applied });
     log?.(`[composition] 已加载层 ${manifest.id}（${dir}，order=${order}）：${applied.join(', ') || '无组件'}`);
   }

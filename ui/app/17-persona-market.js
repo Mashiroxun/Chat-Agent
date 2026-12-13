@@ -118,6 +118,27 @@ function personaAppliedIds() {
   return set;
 }
 
+/**
+ * 2026-12-04（P0-2）：哪些市场人设**正在生效**。
+ * 「应用」只落库（customPersonas），「立即使用」才改 persona.roleText；
+ * 原实现用同一个 sourceId 判据给两者都打「已应用」绿标，用户以为点了就生效。
+ * 这里与 19-personas.js:53 personaCurrentText 同口径：**比正文，不比名字/id**
+ * （后端 market.js:111 落库时写了 text，applyNow 时 roleText 也写成同一段）。
+ */
+function personaActiveIds() {
+  const set = new Set();
+  try {
+    const cfg = (typeof state !== 'undefined' && state.config) || {};
+    const cur = String(cfg?.persona?.roleText || '').trim();
+    if (!cur) return set;
+    const list = Array.isArray(cfg.customPersonas) ? cfg.customPersonas : [];
+    for (const p of list) {
+      if (p && p.sourceId && String(p.text || '').trim() === cur) set.add(p.sourceId);
+    }
+  } catch { /* state 未就绪 → 当作没在用，不影响浏览 */ }
+  return set;
+}
+
 /* ══════════════════════════════════════════════════════════════
    筛选 / 排序
    ══════════════════════════════════════════════════════════════ */
@@ -164,7 +185,7 @@ function renderPersonaShell() {
   const counts = personaCatCounts();
   const catEntries = Object.entries(st.categories || {});
 
-  box.innerHTML = `
+  const html = `
     <div class="mk-head">
       <div class="mk-title">
         <h2>人设市场</h2>
@@ -211,6 +232,14 @@ function renderPersonaShell() {
       <div class="mk-list" id="pm-list"></div>
     </div>`;
 
+  // 同一份人设数据不重复铺标题/筛选/卡片，避免切子页回包时整批替换导致闪一下。
+  if (box.__pmShellHtml === html) {
+    renderPersonaList();
+    return;
+  }
+  box.__pmShellHtml = html;
+  box.innerHTML = html;
+
   renderPersonaList();
   bindPersonaShell();
 }
@@ -221,10 +250,12 @@ function renderPersonaList() {
   const st = personaState;
 
   if (st.loading && !st.all.length) {
+    box.__pmHtml = '';
     box.innerHTML = '<div class="mk-empty"><span class="mk-spin"></span>正在加载人设…</div>';
     return;
   }
   if (st.error && !st.all.length) {
+    box.__pmHtml = '';
     box.innerHTML = `<div class="mk-empty mk-err">人设市场连接失败：${esc(st.error)}<br><button class="btn" type="button" data-pm-refresh>重试</button></div>`;
     bindPersonaList();
     return;
@@ -234,6 +265,7 @@ function renderPersonaList() {
     ? `<div class="mk-empty mk-err">刷新失败：${esc(st.error)}（下面是上次成功加载的结果）<br><button class="btn" type="button" data-pm-refresh>重试</button></div>`
     : '';
   if (!list.length) {
+    box.__pmHtml = '';
     box.innerHTML = staleBar + (st.all.length
       ? '<div class="mk-empty">没有匹配的人设，换个关键词或分类试试。</div>'
       : '<div class="mk-empty">人设市场里还没有上架的条目。</div>');
@@ -242,9 +274,11 @@ function renderPersonaList() {
   }
 
   const applied = personaAppliedIds();
+  const active = personaActiveIds();
 
-  box.innerHTML = staleBar + list.map((x) => {
+  const html = staleBar + list.map((x) => {
     const isApplied = applied.has(x.id);
+    const isActive = active.has(x.id);
     const hue = personaHueOf(x.id || x.title);
     const desc = String(x.description || '暂无简介').replace(/\s+/g, ' ').trim();
     const cat = x.categoryName || personaState.categories[x.category] || '其他';
@@ -255,7 +289,9 @@ function renderPersonaList() {
           <div class="mk-row1">
             <span class="mk-name">${esc(x.title || x.id)}</span>
             <span class="mk-badge">${esc(cat)}</span>
-            ${isApplied ? '<span class="mk-badge mk-ok">已应用</span>' : ''}
+            ${isActive
+              ? '<span class="mk-badge mk-ok">使用中</span>'
+              : (isApplied ? '<span class="mk-badge">已收藏</span>' : '')}
           </div>
           <div class="mk-desc" title="${esc(desc)}">${esc(desc)}</div>
           <div class="mk-meta">
@@ -266,11 +302,17 @@ function renderPersonaList() {
         </div>
         <div class="mk-action pm-action">
           <button class="mk-btn pm-btn-preview" type="button" data-pm-preview="${esc(x.id)}">预览</button>
-          <button class="mk-btn mk-btn-manage" type="button" data-pm-try="${esc(x.id)}" title="立刻换成这个人设聊几句，不满意可点左上角还原">试用</button>
-          <button class="mk-btn mk-btn-install" type="button" data-pm-apply="${esc(x.id)}" title="存进人设库，不改变当前正在用的">应用</button>
+          <!-- 2026-12-04（P0-2）：按钮文案与真实语义对齐。原「试用/应用」让人以为
+               「应用」会立即生效，实际只入库；现在明确「立即使用/存入人设库」。 -->
+          <button class="mk-btn mk-btn-manage" type="button" data-pm-try="${esc(x.id)}" title="立刻换成这个人设聊几句，不满意可点顶栏的还原按钮">立即使用</button>
+          <button class="mk-btn mk-btn-install" type="button" data-pm-apply="${esc(x.id)}" title="只存进人设库，不改变当前正在使用的">存入人设库</button>
         </div>
       </article>`;
   }).join('');
+
+  if (box.__pmHtml === html) return;
+  box.__pmHtml = html;
+  box.innerHTML = html;
 
   bindPersonaList();
 }
@@ -467,6 +509,9 @@ async function personaPreview(id, btn) {
   const title = meta?.title || pid;
   const seq = ++personaPreviewSeq;
 
+  // ⚠️ 2026-12-12（P2-8 复核）：与 16-market.js 的安装按钮同因 —— 这颗是 `.mk-btn`
+  //   （`.mk-btn.pm-btn-preview`），01-base.css 的加载态契约按 `.btn` 写，对它不生效，
+  //   改走 qaBtnBusy 只会得到一颗没有 spinner、也没了「读取中…」的灰按钮。
   const old = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = '读取中…'; }
   try {
@@ -478,11 +523,12 @@ async function personaPreview(id, btn) {
       author: item.author || meta?.author || '',
       trigger: btn,
       // 模态把列表挡住了 —— 底部必须给一个「试用」，否则文案让人去点一个看不见的按钮
-      action: { label: '试用这个人设', onClick: () => personaApply(pid, { applyNow: true }, null) }
+      action: { label: '立即使用这个人设', onClick: () => personaApply(pid, { applyNow: true }, null) }
     });
   } catch (e) {
     personaToast(`读取失败：${e?.message || e}`, 'err');
   } finally {
+    // 模态一打开，finally 就把文案撤了 —— 浮层盖着列表，用户看不到那颗按钮。
     if (btn) { btn.disabled = false; btn.textContent = old; }
   }
 }
@@ -585,7 +631,8 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
   const pid = String(id || '');
   const meta = personaState.all.find((x) => x.id === pid);
   const name = meta?.title || pid;
-  const label = applyNow ? '试用中' : '应用中';
+  // 2026-12-04（P0-2）：in-flight 文案与新按钮名对齐，避免"存入人设库"点击后变"应用中"
+  const label = applyNow ? '使用中…' : '存入中…';
 
   // 2026-11-19 修（第三轮 P2）：函数级并发锁。personaTryBackup 是全局单例且
   // applyNow 无并发防护 —— 快速连点 A、B 两卡试用时，A 建备份、B 因备份已存在
@@ -594,12 +641,17 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
   // 还原入口被移除，后续试用因该条件永不再重建备份。串行化后该时序不可能发生。
   if (personaApplyInFlight || personaUndoInFlight) {
     personaToast('上一次试用/应用/还原还在进行中，稍候再试', 'warn');
-    if (btn) btn.disabled = false;
+    return;
+  }
+  if (typeof personasSwitching !== 'undefined' && personasSwitching) {
+    personaToast('人设页正在切换/删除，请稍候再试', 'warn');
     return;
   }
   personaApplyInFlight = true;
-  const old = btn?.textContent;
   const bakBefore = personaTryBackup;   // 试用请求失败时要回滚（别留下指向"没成功的试用"的还原入口）
+  // ⚠️ 2026-12-12（P2-8 复核）：调用点传进来的是 `.mk-btn`（data-pm-try / data-pm-apply），
+  //   加载态契约对 `.mk-btn` 不生效 —— 见上面 personaPreview 的同款说明。
+  const old = btn?.textContent;
   if (btn) { btn.disabled = true; btn.textContent = `${label}…`; }
   try {
     // 试用会改 persona.roleText —— 先把当前值存下来当退路，
@@ -617,16 +669,23 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
     }
     const r = await api('/api/persona-market/apply', {
       method: 'POST',
-      body: JSON.stringify({ id: pid, name, applyNow })
+      body: JSON.stringify({ id: pid, name, applyNow }),
+      timeoutMs: 20000
     });
     // 刷新本地 config 副本：persona / customPersonas 两处都会变，
     // 不刷的话设置页与「已应用」徽标都会停在旧状态。
     // ⚠️ GET /api/config 回的是**脱敏后的 config 本体**（routes.js:2663 直接
     //   json(res,200,sanitizeConfig(...))），不是 {config:...} 包一层 ——
     //   包错了就会把整个 state.config 覆盖成 undefined。
+    //   读取失败时 configConfirmed 保持 false：下面宁可把 appliedRoleText 写成
+    //   空串（本轮不做文本比对），也不能拿旧 state.config 误判“已经是试用前”。
+    let configConfirmed = false;
     try {
-      const d = await api('/api/config');
-      if (d && typeof d === 'object' && d.persona) state.config = d;
+      const d = await api('/api/config', { timeoutMs: 8000 });
+      if (d && typeof d === 'object' && d.persona) {
+        state.config = d;
+        configConfirmed = true;
+      }
     } catch { /* 刷新失败不阻塞：本次操作本身已成功 */ }
     // 2026-11-25 修（P1）：每次试用成功都要刷新 appliedRoleText（原实现只在
     //   backup.id === pid 时写）。A→B 连续试用时备份仍指向 A，appliedRoleText
@@ -634,6 +693,8 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
     //   GET 失败时写入空串 = 本轮不做文本比对（宁可允许还原，也不误判）。
     if (applyNow && personaTryBackup) {
       personaTryBackup.appliedRoleText = String(state.config?.persona?.roleText || '');
+      // 保留上面这行原式（既有回归测试钉住它）；随后按实际读取结果纠正。
+      if (!configConfirmed) personaTryBackup.appliedRoleText = '';
       personaTryBackup.appliedId = pid;
       personaTryBackup.title = name;   // 顶栏还原条显示当前试用的人设
     }
@@ -642,10 +703,16 @@ async function personaApply(id, { applyNow = false } = {}, btn) {
         // 2026-11-16：文案给出**具体位置**。还原入口现在是顶栏常驻按钮（见
         // syncPersonaTrialBar），切到任何页面都还在，不再依赖"左上角"这个词。
         ? `已换成「${name}」—— 想换回去就点顶栏右上角的「↩ 还原试用人设」`
-        : `「${name}」已存进人设库`,
+        // 2026-12-04（P0-2）：明确告知"当前人设未变"，避免用户以为点了就生效
+        : `「${name}」已存进人设库（当前人设未变，要用它请点「立即使用」）`,
       'ok'
     );
-    if (btn) { btn.textContent = '已应用'; btn.classList.add('mk-btn-done'); }
+    // 2026-12-04（P0-2）：按真实语义回填按钮文案。原实现两种操作都写"已应用"，
+    //   是"应用只入库却显示已应用"的直接来源。
+    if (btn) {
+      btn.textContent = applyNow ? '使用中' : '已收藏';
+      btn.classList.add('mk-btn-done');
+    }
     // 试用后要把"还原"那颗钮补上 → 重画一次外壳，并同步顶栏的全局还原入口。
     // ⚠️ 2026-10-22：renderPersonaShell 是整页 innerHTML 重建，列表容器会换成
     // 新节点、scrollTop 归零（群友反馈"每次安装完都得重新划下去"是同一类问题）。
@@ -680,13 +747,20 @@ async function personaUndoTry() {
     personaToast('上一次试用/应用还在进行中，稍候再还原', 'warn');
     return;
   }
+  if (typeof personasSwitching !== 'undefined' && personasSwitching) {
+    personaToast('人设页正在切换/删除，稍候再还原', 'warn');
+    return;
+  }
   if (personaUndoInFlight) return;
   personaUndoInFlight = true;
   const bak = personaTryBackup;
   try {
     const cfg = (typeof state !== 'undefined' && state.config) || {};
     const cur = String(cfg?.persona?.roleText || '');
-    if (cur === bak.roleText) {
+    // appliedRoleText 为空 = 上次 GET /api/config 没确认成功，不能拿 cur 直接
+    // 判定“已经是试用前”；否则会把服务端仍是试用人设的情况误清备份。
+    const appliedKnown = String(bak.appliedRoleText || '');
+    if (appliedKnown && cur === bak.roleText) {
       personaToast('当前已经是试用前的人设了', 'warn');
       // 2026-11-19 修（第三轮 P3）：早退不清 personaTryBackup、不同步顶栏 ——
       // 「已是试用前状态」时顶栏还原入口永久残留（每次点都进这个分支）。
@@ -706,7 +780,8 @@ async function personaUndoTry() {
     // 后端 merge 后 botName / participation 等同级字段原样保留。
     const d = await api('/api/config', {
       method: 'POST',
-      body: JSON.stringify({ persona: { roleText: bak.roleText } })
+      body: JSON.stringify({ persona: { roleText: bak.roleText } }),
+      timeoutMs: 10000
     });
     if (d?.config) state.config = d.config;
     personaTryBackup = null;

@@ -423,3 +423,24 @@ test('关闭 autoPokeBack：被拍后只回话，不自动拍', async () => {
 
   assert.deepEqual(poked, [], '配置关掉后不应自动拍');
 });
+
+test('会话级重试：本轮已拍过（不写 session.sent）时不再从头重放，避免重复拍', async () => {
+  const cfg = toolCfg({ maxRounds: 5 })();
+  cfg.sessionRetryAttempts = 1;   // 最多 2 次尝试
+  updateConfig(cfg);
+  let n = 0;
+  const fn = async () => {
+    n += 1;
+    if (n === 2) throw Object.assign(new Error('上游 500'), { status: 500 });
+    // 第 1 轮拍一次；若被错误地允许整轮重试，第 3 轮会再拍一次。
+    if (n === 1 || n === 3) return llmStep([toolCall('send_poke', { targetUserId: 63 })]);
+    return llmStep([toolCall('finish', { summary: '结束' })]);
+  };
+  const { orch, store, poked, finished } = makeOrch({ 'llm.complete': fn });
+  store.appendIncoming(KEY, { mid: 31, ts: Date.now(), senderId: '63', senderName: '群友', text: '在吗' });
+  await orch.wake(KEY, { manual: true });
+
+  assert.deepEqual(poked, [`${KEY}:63`], '拍一拍是对外动作，失败重试不能重复执行');
+  assert.equal(n, 2, '已产生对外动作后不应再发起完整重试');
+  assert.ok(finished.some((f) => f.status === 'error'), '本轮失败应如实收尾为 error');
+});

@@ -7,6 +7,38 @@ import fs from 'node:fs';
 
 const js = fs.readFileSync('ui/app/14-chrome.js', 'utf8');
 const css = fs.readFileSync('ui/06-stage.css', 'utf8');
+const dialogsCss = fs.readFileSync('ui/05-dialogs.css', 'utf8');
+
+test('添加会话：类型用两个按钮，不再用下拉', () => {
+  assert.doesNotMatch(js, /<select[^>]*id="bp-add-kind"/, '类型不再用 select');
+  assert.match(js, /id="bp-add-kind"[^>]*role="group"/, '两个按钮要有分组语义');
+  assert.match(js, /data-kind="group"[^>]*aria-pressed="true"/, '群聊按钮默认选中');
+  assert.match(js, /data-kind="private"[^>]*aria-pressed="false"/, '私聊按钮要有未选中语义');
+  assert.match(js, /function setAddChatKind/, '切类型要同步按钮选中态');
+  assert.match(js, /idLabel\.textContent = isPrivate\(\) \? 'QQ 号' : '群号'/, '切类型要更新 ID 标签');
+  assert.match(dialogsCss, /\.seg--full\s*\{[^}]*width:\s*100%/, '两个按钮要铺满整行');
+  assert.match(dialogsCss, /\.seg--full button\s*\{[^}]*height:\s*34px/, '按钮要和输入框等高');
+  // 2026-12-09 晚：列表改成打开 / 切类型时自动拉取，按钮退化为「刷新」。
+  assert.match(js, /function loadPickList/, '拉取要抽成可复用函数');
+  assert.match(js, /loadPickList\(\);\s*\/\/ 同时预取另一类/, '打开弹窗要自动拉取');
+  assert.match(js, /prefetchPickList\(true\)/, '打开时要预取另一类列表');
+  assert.match(js, /function prefetchAddChatLists/, '打开会话设置时就要预取群 / 好友列表');
+  assert.match(js, /addChatListCache/, '预取结果要缓存给弹窗复用');
+  assert.match(js, /var pickFetchSeq/, '同一类型并发请求要按代次写缓存');
+  assert.match(js, /addChatListCache\.at = Date\.now\(\)/, '弹窗拉到新数据后要刷新页面级缓存时间戳');
+  assert.match(js, /var cacheFresh/, '超过 TTL 的页面级缓存不能直接当新鲜数据用');
+  assert.match(js, /addChatListCache\.pending = true/, '预取进行中不能被当成新鲜缓存');
+  assert.match(js, /!addChatListCache\.pending/, '预取中打开弹窗要走自己的加载');
+  assert.match(js, /var addChatPrefetchSeq/, '旧预取不能清掉新预取的 pending');
+  assert.match(js, /function addChatCacheFresh/, '缓存 TTL 要时钟回拨安全');
+  assert.match(js, /pullBtn\.addEventListener\('click', function \(\) \{ loadPickList\(true\); \}\)/, '按钮保留手动刷新');
+  assert.match(js, /正在拉取/, '自动拉取期间要有加载提示');
+  // 2026-12-09 晚：切类型不能清空列表（pick 区 385→21px、弹窗 693→329px 会闪）。
+  assert.doesNotMatch(js, /pickBox\.innerHTML = '';/, '切类型不要清空列表');
+  assert.match(js, /pickBox\.querySelectorAll\('\.bp-add-item\.on'\)/, '切类型只清旧选择态');
+  assert.match(js, /aria-busy/, '拉取中要标记忙碌');
+  assert.match(css, /#bp-add-pull \{ min-width: 72px; \}/, '刷新按钮宽度固定，避免挤动输入框');
+});
 
 test('添加会话：群列表用卡片行，不再用原生 select', () => {
   assert.doesNotMatch(js, /bp-add-pick-sel/, '旧 select 的 id 不应再出现');

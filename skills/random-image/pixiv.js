@@ -40,17 +40,54 @@ export function hasCJK(s) {
   return /[\u3400-\u9fff\uf900-\ufaff]/.test(s);
 }
 
+/** 本次请求实际使用的尺度类别；未显式传时沿用全局 nsfwAllowed。 */
+function effectiveCategory(cfg, category) {
+  if (category === 'nsfw' || category === 'sfw') return category;
+  return cfg?.send?.nsfwAllowed === false ? 'sfw' : 'nsfw';
+}
+
+/**
+ * 内容过滤指纹：缓存键必须带上这些维度。
+ * 否则 safeMode 从 false 切回 true、或改了 blockedTags/qualityTags 后，
+ * 15 分钟缓存仍会把旧 URL 直接交给下载器，绕过 R18/屏蔽标签过滤。
+ */
+export function contentFilterKey(cfg, category) {
+  const booru = cfg?.booru || {};
+  const blocked = Array.isArray(booru.blockedTags)
+    ? booru.blockedTags.map((t) => String(t).trim().toLowerCase()).filter(Boolean).sort()
+    : [];
+  return JSON.stringify({
+    category: effectiveCategory(cfg, category),
+    nsfwOff: cfg?.send?.nsfwAllowed === false,
+    strictSfw: booru.strictSfw !== false,
+    onlyR0: booru.onlyR0 === true,
+    qualityTags: String(booru.qualityTags || '').trim(),
+    blockedTags: blocked,
+    preferQuality: booru.preferQuality !== false
+  });
+}
+
 // ── 搜索缓存 ──────────────────────────────────────────────
 
 const SEARCH_CACHE = new Map();
 
+/** 达到容量上限时强制淘汰最旧项；只删过期项会让缓存被“全新鲜”的查询撑爆。 */
+function evictOldest(map, max) {
+  const cap = Math.max(1, Math.trunc(Number(max) || 1));
+  while (map.size >= cap) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function searchCacheCleanup() {
-  if (SEARCH_CACHE.size < SEARCH_CACHE_MAX) return;
   const now = Date.now();
   for (const [k, v] of SEARCH_CACHE) {
     // 2026-11-27：未来 at 按已过期处理，缓存不会永久占着。
     if (!withinWindow(v.at, SEARCH_CACHE_TTL_MS, now)) SEARCH_CACHE.delete(k);
   }
+  evictOldest(SEARCH_CACHE, SEARCH_CACHE_MAX);
 }
 
 /**
@@ -254,7 +291,7 @@ export async function lookupBooruTag(cfg, query, category) {
 /**
  * 抓一页 Pixiv 搜索结果，返回**按质量排序**的原图 URL 列表。失败返回 []。
  */
-export async function fetchBooruPage(cfg, tags, limit, offset, soloOnly, femaleOnly, noHorror, singleCharacterOnly) {
+export async function fetchBooruPage(cfg, tags, limit, offset, soloOnly, femaleOnly, noHorror, singleCharacterOnly, category = undefined) {
   const { base } = pixivCfg(cfg.booru);
   const page = Math.floor(Math.max(0, offset) / PIXIV_PAGE_SIZE) + 1;
   const sortOrder = cfg.booru?.sortOrder || 'popular';
@@ -323,7 +360,7 @@ export async function fetchBooruPage(cfg, tags, limit, offset, soloOnly, femaleO
   const afterFemale = illusts.length;
   if (noHorror) illusts = illusts.filter((il) => !isHorrorIllust(il));
   const afterHorror = illusts.length;
-  const nsfwOff = cfg.send?.nsfwAllowed === false;
+  const nsfwOff = effectiveCategory(cfg, category) === 'sfw' || cfg.send?.nsfwAllowed === false;
   if (nsfwOff) {
     illusts = illusts.filter((il) => !isR18Illust(il));
     const afterR18 = illusts.length;
@@ -392,11 +429,11 @@ export async function fetchBooruPage(cfg, tags, limit, offset, soloOnly, femaleO
 const searchCache = new Map();
 
 function booruSearchCacheCleanup() {
-  if (searchCache.size < BOORU_SEARCH_CACHE_MAX) return;
   const now = Date.now();
   for (const [key, val] of searchCache) {
     if (!withinWindow(val.ts, BOORU_SEARCH_CACHE_TTL, now)) searchCache.delete(key);
   }
+  evictOldest(searchCache, BOORU_SEARCH_CACHE_MAX);
 }
 
 function randomSearchWord(tags, usedSet) {
@@ -413,13 +450,15 @@ function randomSearchWord(tags, usedSet) {
 /**
  * 候选取图：多抓几页凑够 candidates×want 个 URL，去重后返回。
  */
-export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, femaleOnly, noHorror, singleCharacterOnly) {
+export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, femaleOnly, noHorror, singleCharacterOnly, category = undefined) {
   const per = Math.max(1, Math.trunc(Number(cfg.booru?.candidates) || 12));
   const need = Math.min(90, per * want);
   const sortOrder = cfg.booru?.sortOrder || 'popular';
   const usedTags = new Set();
+  // 缓存键必须覆盖所有内容过滤维度；否则切换 safeMode / 改 blockedTags 后会复用旧结果。
+  const filterKey = contentFilterKey(cfg, category);
 
-  const cacheKey0 = `${tags}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}`;
+  const cacheKey0 = `${tags}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}|${filterKey}`;
   const cached0 = searchCache.get(cacheKey0);
   if (cached0 && withinWindow(cached0.ts, BOORU_SEARCH_CACHE_TTL)) {
     const fresh0 = cached0.urls.filter((u) => !source.isRecent(u));
@@ -433,7 +472,7 @@ export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, fe
     const collected = [];
     const MAX_PAGES = 12;
     for (let page = 1; page <= MAX_PAGES && collected.length < need; page++) {
-      const batch = await fetchBooruPage(cfg, word, PIXIV_PAGE_SIZE, (page - 1) * PIXIV_PAGE_SIZE, soloOnly, femaleOnly, noHorror, singleCharacterOnly);
+      const batch = await fetchBooruPage(cfg, word, PIXIV_PAGE_SIZE, (page - 1) * PIXIV_PAGE_SIZE, soloOnly, femaleOnly, noHorror, singleCharacterOnly, category);
       if (!batch.length) break;
       for (const u of batch) {
         if (collected.includes(u) || source.isRecent(u)) continue;
@@ -459,7 +498,7 @@ export async function fetchBooruCandidates(cfg, source, tags, want, soloOnly, fe
 
   for (let attempt = 0; attempt < 3 && collected.length < need; attempt++) {
     const word = randomSearchWord(tags, usedTags);
-    const cacheKey = `${word}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}`;
+    const cacheKey = `${word}|${soloOnly}|${femaleOnly}|${noHorror}|${singleCharacterOnly}|${sortOrder}|${filterKey}`;
     const cached = searchCache.get(cacheKey);
     if (cached && withinWindow(cached.ts, BOORU_SEARCH_CACHE_TTL)) {
       const fresh = cached.urls.filter((u) => !source.isRecent(u));

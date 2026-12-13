@@ -1,0 +1,48 @@
+/* 2026-12-06：主窗口防倒卖水印。
+ *
+ * 只在 index.html（软件主界面）加载，不进入桌宠小窗 / landing 页。
+ * 实现是一个铺满的 SVG <pattern>：重复「倒卖死妈，请支持原作者」，旋转 -24°。
+ * 约束：
+ *   · pointer-events:none —— 绝不拦截点击、拖拽、选择；
+ *   · position:absolute + z-index:-1，放在 .app-shell 最底层 —— 按钮/卡片/弹窗
+ *     都在水印上层；水印只从空白背景处透出，不会压在按钮文字上；
+ *   · 低透明度 + currentColor —— 深色/浅色主题都能看见，但不影响阅读；
+ *   · user-select:none —— 防止被顺手选中复制。
+ */
+.qa-watermark {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  opacity: 0.065;
+  color: var(--fg, #e9eaec);
+  overflow: hidden;
+  border-radius: var(--win-radius, 12px);
+}
+
+.qa-watermark text {
+  font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", sans-serif;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: 2px;
+}
+
+/* 打印/截图时水印也保留（防倒卖的主要场景），但不要深到盖住正文。 */
+@media print {
+  .qa-watermark {
+    opacity: 0.12;
+  }
+}
+
+/* 用户自己设置了壁纸 / 背景图时不显示水印：
+   · html[data-wp='on'] —— 小红车 / 动态壁纸套件接管背景；
+   · html[data-qa-bg]   —— 设置里选的本地背景图（applyUiCustom 写入）。
+   只针对“有自定义背景”的场景；纯色底色不隐藏，水印仍保留防倒卖作用。 */
+html[data-wp='on'] .qa-watermark,
+html[data-qa-bg] .qa-watermark {
+  display: none !important;
+}

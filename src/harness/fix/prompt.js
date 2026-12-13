@@ -141,11 +141,13 @@ export function parseProposal(text) {
     const scope = SCOPES.has(String(c.scope)) ? String(c.scope) : 'code';
     const hunks = (Array.isArray(c.hunks) ? c.hunks : [])
       .filter((h) => h && Number.isFinite(Number(h.from)))
-      .map((h) => ({
-        from: Math.max(1, Number(h.from) || 1),
-        to: Math.max(Number(h.from) || 1, Number(h.to) || Number(h.from) || 1),
-        replacement: String(h.replacement ?? '')
-      }));
+      .map((h) => {
+        // 行号必须是整数：10.5 会让 applyHunks 的 cursor 变成小数，
+        // 后续 lines[10.5] 全是 undefined，join 后整段变成空行。
+        const from = Math.max(1, Math.floor(Number(h.from) || 1));
+        const to = Math.max(from, Math.floor(Number(h.to) || from));
+        return { from, to, replacement: String(h.replacement ?? '') };
+      });
     proposal.changes.push({ scope, path: rel, level: String(c.level || ''), intent: String(c.intent || '').slice(0, 300), hunks });
   }
 
@@ -173,9 +175,13 @@ export function applyHunks(original, hunks) {
   const out = [];
   let cursor = 0;   // 已消费到第几行（0-based）
   for (const h of sorted) {
-    const from = Math.max(1, h.from) - 1;
-    const to = Math.max(from + 1, h.to);   // 1-based、闭区间 → 转成 0-based 半开
-    if (from < cursor) continue;           // 重叠的 hunk 跳过（模型偶尔会算重）
+    const from = Math.max(1, Math.floor(Number(h.from) || 1)) - 1;
+    const to = Math.max(from + 1, Math.floor(Number(h.to) || from + 1));
+    if (from < cursor) {
+      // 旧实现静默 continue，模型算重时第二个 hunk 的改动会凭空消失，
+      // 而 apply/verify 仍报成功。宁可拒绝让调用方重新提案。
+      throw new Error(`hunk 重叠：from=${h.from} 落在已应用区间之前`);
+    }
     for (let i = cursor; i < from && i < lines.length; i++) out.push(lines[i]);
     // ⚠️ 2026-11-18 修（P2）：`''.split('\n')` 是 `['']`，纯删除的 hunk 会留下一个空行。
     const text = String(h.replacement ?? '');

@@ -74,7 +74,9 @@
   // 滚到底再补下一批（loader 挂右栏滚动容器 #session-detail，见 buildStatic）。
   // ⚠️ ccShown 在每次全量重建（applyRightInner）时归零重来。
   var CC_CARD_PAGE = 50;
-  var ccShown = CC_CARD_PAGE;
+  // 2026-12-11：首屏窗口至少 1 张 —— 常量被误改 / 计算异常也不能出现
+  // “列表非空但 slice(0, 0) 一张卡都不建”。正常仍是 50。
+  var ccShown = Math.max(1, CC_CARD_PAGE);
 
   // R122：两个卡体小工具。
   // R208：占位节点抽成 loadingHint —— 切聊天对象时往「已建好的选中卡卡体」里
@@ -197,6 +199,18 @@
         var a = anims[i];
         // 只管 CSS 入场动画，别碰 CSSTransition（.bp-chev 折叠旋转等过渡照旧）
         if (a && a.constructor && a.constructor.name === 'CSSTransition') continue;
+        if (a && a.__qaKeep) continue;   // 明确要播完的主动画（切聊天对象卡片上浮等）
+        // 2026-12-12 修：会话卡展开/收起动画必须播完，不能 finish()。
+        //   qaCardAnimOpen 走的是 CSS keyframes qaCardOpen（06-stage.css:1415，both），
+        //   拿不到 JS 引用所以没法像 qaSideCascade 那样打 __qaKeep；而且本包裹层
+        //   上面先把 #cc-cards 摘进 HOLD 再挂回（:2792/:2809），重挂载会让 Chromium
+        //   **重建**这条 CSSAnimation，__qaKeep 就算打了也会丢 —— 只能按 DOM 状态判断。
+        //   不跳过的话：点卡头 → 280ms 展开起跑 → 详情接口 20~200ms 返回触发重渲染
+        //   → 这里 finish() 把卡体钉在 height:var(--qa-card-h)（占位态 360px）
+        //   + overflow:hidden，真实详情下半截被裁掉；300ms 定时器摘 class 时
+        //   再瞬间硬跳到完整高度 —— 展开动画一次都没播出来。
+        var tgt = (a && a.effect && a.effect.target) || null;
+        if (tgt && tgt.closest && tgt.closest('.qa-card-opening, .qa-card-closing')) continue;
         var t = (a.effect && typeof a.effect.getTiming === 'function') ? a.effect.getTiming() : null;
         if (t && t.iterations === Infinity) continue;
         if (a.playState === 'idle' || a.playState === 'finished') continue;
@@ -551,11 +565,22 @@
   // style.css 有 #cc-left > .bp-sec:first-child 的上间距覆写（约 8092 行）。
   var W_SEC_PAGE = null, W_NAVS = null, W_SEC_G = null, W_SEC_P = null;
   var W_ROWS_G = null, W_ROWS_P = null, W_EMPTY = null;
+  var W_CC_IND = null;   // 会话行的滑动蓝条（和设置 / 侧栏选中条同一套手感）
+  var W_CC_NAV_IND = null;   // 顶部「会话 / 存档 / 记忆」页导航的滑动蓝条
+  var ccFilterIndReady = false;   // 筛选 chip 的滑动胶囊是否已完成首次定位
+  var splitterResizeHandler = null;   // 窗口 resize 监听：deactivate 时必须摘掉，避免叠加
 
   /** 左栏拖宽（2026-11-26）：桌面端聊天名/最后一句经常被省略，
    *  固定 286px 不够用；拖一次就记住。双击分隔条复位。 */
   function initSplitter() {
-    if (!LIST || !DETAIL || document.getElementById('cc-splitter')) return;
+    if (!LIST || !DETAIL) return;
+    // 上一次 activate 留下的 resize 监听先摘掉；否则每次开关全屏页都会多一条，
+    // 而且旧闭包捕获的是已经被 remove 掉的旧 LIST。
+    if (splitterResizeHandler) {
+      window.removeEventListener('resize', splitterResizeHandler);
+      splitterResizeHandler = null;
+    }
+    if (document.getElementById('cc-splitter')) return;
     var host = LIST.parentElement;
     if (!host) return;
     var sp = document.createElement('div');
@@ -570,18 +595,21 @@
 
     var MIN = 220, MAX = 460, DEFAULT = 286;
     function maxNow() { return Math.max(MIN + 40, Math.min(MAX, innerWidth - 360)); }
-    function apply(w) {
+    // 用户**偏好**宽度：窗口变窄时只把显示宽度夹小，不覆盖偏好；窗口再变大时恢复。
+    // 旧实现 resize 时 apply(当前宽度)，一次缩窗就会把 400 永久夹成 220。
+    var preferredW = DEFAULT;
+    try { preferredW = Number(localStorage.getItem('ccLeftWidth')) || DEFAULT; } catch (e) { preferredW = DEFAULT; }
+    function apply(w, remember = false) {
       var width = Math.max(MIN, Math.min(maxNow(), Math.round(Number(w) || DEFAULT)));
       LIST.style.width = width + 'px';
       LIST.style.flex = '0 0 ' + width + 'px';
       sp.setAttribute('aria-valuemin', String(MIN));
       sp.setAttribute('aria-valuemax', String(maxNow()));
       sp.setAttribute('aria-valuenow', String(width));
+      if (remember) preferredW = width;
       return width;
     }
-    var saved = 0;
-    try { saved = Number(localStorage.getItem('ccLeftWidth')) || 0; } catch (e) { saved = 0; }
-    if (saved) apply(saved);
+    apply(preferredW);
 
     sp.addEventListener('pointerdown', function (e) {
       if (e.button !== 0) return;
@@ -601,7 +629,8 @@
         window.removeEventListener('pointerup', up);
         window.removeEventListener('pointercancel', up);
         document.body.classList.remove('cc-resizing');
-        try { localStorage.setItem('ccLeftWidth', String(apply(LIST.getBoundingClientRect().width))); } catch (e3) { /* ignore */ }
+        var w = apply(LIST.getBoundingClientRect().width, true);
+        try { localStorage.setItem('ccLeftWidth', String(w)); } catch (e3) { /* ignore */ }
       }
       sp.addEventListener('pointermove', move);
       sp.addEventListener('pointerup', up, { once: true });
@@ -611,12 +640,33 @@
       window.addEventListener('pointercancel', up, { once: true });
     });
     sp.addEventListener('dblclick', function () {
-      var w = apply(DEFAULT);
+      var w = apply(DEFAULT, true);
       try { localStorage.setItem('ccLeftWidth', String(w)); } catch (e) { /* ignore */ }
     });
-    window.addEventListener('resize', function () {
-      apply(LIST.getBoundingClientRect().width);
-    });
+    splitterResizeHandler = function () {
+      // 全屏页隐藏/未布局时 getBoundingClientRect 宽 0，绝不能拿它当新偏好。
+      if (!LIST.getClientRects().length) return;
+      apply(preferredW);
+      // 左栏宽度变化后筛选 chip 可能换行，滑动胶囊 / 蓝条重新量一次。
+      try { syncCcInd(false); syncCcFilterInd(false); } catch (e) { /* 未初始化时忽略 */ }
+    };
+    window.addEventListener('resize', splitterResizeHandler);
+  }
+
+  /** 关闭全屏页时把分隔条和它的 resize 监听一起收掉；下次 activate 重新按偏好宽度建。 */
+  function disposeSplitter() {
+    if (splitterResizeHandler) {
+      window.removeEventListener('resize', splitterResizeHandler);
+      splitterResizeHandler = null;
+    }
+    // 拖拽中关闭全屏页：指针 up 可能永远不会落到旧分隔条上，别把整页
+    // 卡在 resize 光标 / 禁止选中状态。
+    try { document.body.classList.remove('cc-resizing'); } catch { /* ignore */ }
+    var sp = document.getElementById('cc-splitter');
+    if (!sp) return;
+    var host = sp.parentElement;
+    try { sp.remove(); } catch { /* ignore */ }
+    if (host) host.classList.remove('has-cc-splitter');
   }
 
   function buildStatic() {
@@ -647,7 +697,6 @@
           '<button type="button" class="filter-chip" data-cc-mem="has">有印象</button>' +
           '<button type="button" class="filter-chip" data-cc-mem="busy">整理中</button>' +
         '</span>' +
-        '<span class="list-filter-count" id="cc-filter-count"></span>' +
       '</div>';
 
     W_LIST = document.createElement('div');
@@ -696,6 +745,15 @@
     W_EMPTY.className = 'bp-empty';
     W_EMPTY.textContent = '还没有聊天记录——机器人加入群聊后会自动出现在这里';
     W_LIST.appendChild(W_EMPTY);
+    // 会话行 / 页导航的选中蓝条不再由每行 ::before 弹一下，改成单独一条滑动指示器。
+    W_CC_IND = document.createElement('span');
+    W_CC_IND.className = 'cc-ind';
+    W_CC_IND.setAttribute('aria-hidden', 'true');
+    W_LIST.appendChild(W_CC_IND);
+    W_CC_NAV_IND = document.createElement('span');
+    W_CC_NAV_IND.className = 'cc-ind cc-nav-ind';
+    W_CC_NAV_IND.setAttribute('aria-hidden', 'true');
+    W_LIST.appendChild(W_CC_NAV_IND);
 
     W_ACTS = document.createElement('div');
     W_ACTS.id = 'cc-actions';
@@ -704,7 +762,7 @@
       '<div class="bp-sec">快捷操作</div>' +
       '<button class="bp-act" type="button" data-cc-act="broadcast" title="给选中的群/私聊批量发送一条消息">' +
         '<svg viewBox="0 0 24 24"><path d="' + ICON_MEGA + '"/></svg><span>给多个群发同一条消息</span></button>' +
-      '<button class="bp-act" type="button" data-cc-act="clear" title="清空全部已结束的会话记录（保留运行中/等待中的）">' +
+      '<button class="bp-act bp-act--danger" type="button" data-cc-act="clear" title="清空全部已结束的会话记录（运行中/等待中的会保留）">' +
         '<svg viewBox="0 0 24 24"><path d="' + ICON_BROOM + '"/></svg><span>清理已结束的记录（进行中的会保留）</span></button>';
 
     LIST.insertBefore(W_ACTS, LIST.firstChild);
@@ -852,8 +910,88 @@
   }
   try { window.__ccSyncBigpageHead = function () { syncBigpageHead(tabNow()); }; } catch (e) { /* 忽略 */ }
 
+  /** 左侧选中蓝条：不在每行 ::before 上弹，改成单独一条按 transform 滑动。
+   *  会话行和顶部页导航（会话 / 存档 / 记忆）各一条，与设置左栏
+   *  .settings-menu-ind / 二级导航 .sn-ind 同一套手感。 */
+  function placeCcInd(ind, act, animate) {
+    if (!ind) return;
+    if (!act) { ind.style.opacity = '0'; return; }
+    // 用 layout offset 而不是 getBoundingClientRect：左栏入场动画会给行
+    // translateX(-25px)，按 rect 取左缘会把蓝条定到 -23px（等动画结束行已
+    // 回位，条还留在左边外面）。offset 不受 transform 影响。
+    var ox = 0, oy = 0, node = act;
+    while (node && node !== W_LIST) {
+      ox += node.offsetLeft;
+      oy += node.offsetTop;
+      node = node.offsetParent;
+    }
+    var y = oy + Math.max(0, (act.offsetHeight - 24) / 2);
+    ind.style.left = ox + 'px';   // 对齐行的左缘（含栏内边距）
+    var wasHidden = ind.style.opacity !== '1';
+    ind.style.opacity = '1';
+    if (!animate || wasHidden) {
+      ind.classList.add('no-anim');
+      ind.style.transform = 'translateY(' + y + 'px)';
+      void ind.offsetHeight;
+      ind.classList.remove('no-anim');
+    } else {
+      ind.style.transform = 'translateY(' + y + 'px)';
+    }
+  }
+  function syncCcInd(animate) {
+    if (!W_LIST) return;
+    if (!W_CC_IND || !W_CC_IND.isConnected) {
+      W_CC_IND = document.createElement('span');
+      W_CC_IND.className = 'cc-ind';
+      W_CC_IND.setAttribute('aria-hidden', 'true');
+      W_LIST.appendChild(W_CC_IND);
+    }
+    if (!W_CC_NAV_IND || !W_CC_NAV_IND.isConnected) {
+      W_CC_NAV_IND = document.createElement('span');
+      W_CC_NAV_IND.className = 'cc-ind cc-nav-ind';
+      W_CC_NAV_IND.setAttribute('aria-hidden', 'true');
+      W_LIST.appendChild(W_CC_NAV_IND);
+    }
+    placeCcInd(W_CC_IND, W_LIST.querySelector('.bp-row.on'), animate);
+    placeCcInd(W_CC_NAV_IND, W_LIST.querySelector('.bp-nav.on'), animate);
+  }
+
+  /** 筛选 chip 的滑动胶囊：和模块页 .mod-flt 一样，当前选中 chip 的底色
+   *  由一条独立指示器滑过去；chip 自身只保留边框 / 文本颜色。 */
+  function syncCcFilterInd(animate) {
+    var bar = document.getElementById('cc-filter');
+    if (!bar) return;
+    var ind = bar.querySelector('.cc-flt-ind');
+    if (!ind) {
+      ind = document.createElement('span');
+      ind.className = 'cc-flt-ind';
+      ind.setAttribute('aria-hidden', 'true');
+      bar.appendChild(ind);
+    }
+    var chip = bar.querySelector('.cc-filter-set:not([hidden]) .filter-chip.on');
+    if (!chip) { ind.style.opacity = '0'; return; }
+    var ox = 0, oy = 0, node = chip;
+    while (node && node !== bar) {
+      ox += node.offsetLeft;
+      oy += node.offsetTop;
+      node = node.offsetParent;
+    }
+    ind.style.width = chip.offsetWidth + 'px';
+    ind.style.opacity = '1';
+    if (!animate || !ccFilterIndReady) {
+      ind.classList.add('no-anim');
+      ind.style.transform = 'translate(' + ox + 'px,' + oy + 'px)';
+      void ind.offsetHeight;
+      ind.classList.remove('no-anim');
+    } else {
+      ind.style.transform = 'translate(' + ox + 'px,' + oy + 'px)';
+    }
+    ccFilterIndReady = true;
+  }
+
   function fillLeft() {
     if (!W_LIST || !W_ROWS_G || !W_ROWS_P) return;
+    var prevCcChat = ccLastChat;
     // R118：左栏滚动锚定——与右栏 ② 同一套补偿。新聊天行插到最顶 / 行重排
     // （"最近有会话的排前面"）会把下面的内容整体推下去，正在翻找旧聊天的
     // 用户被弹回顶部。滚动容器是 #session-list（.list-pane，overflow-y:auto）。
@@ -929,10 +1067,10 @@
       || (mode === 'memory' && (st.memFilter || 'all') !== 'all');
     W_EMPTY.textContent = filtering ? '没有匹配的聊天' : '还没有聊天记录——机器人加入群聊后会自动出现在这里';
     W_EMPTY.hidden = (g1.length + g2.length) > 0;
-    var fcnt = document.getElementById('cc-filter-count');
-    if (fcnt) fcnt.textContent = filtering
-      ? '匹配 ' + (g1.length + g2.length) + ' 个聊天 / 共 ' + gs.length
-      : (gs.length ? '共 ' + gs.length + ' 个聊天' : '');
+    // 2026-12-09：筛选栏右侧的「共 N 个聊天 / 匹配 …」计数标签已移除。
+    // 它在会话 / 存档 / 记忆三种模式下长度不同（会话 4 个 chip + 长计数会换行），
+    // 把筛选栏从一行挤成两行，下面的列表整体上下跳。筛选结果本身已经用
+    // 空态文案解释，不需要再放一行会变长的总数。
 
     reconcileRows(W_ROWS_G, g1);
     reconcileRows(W_ROWS_P, g2);
@@ -943,6 +1081,8 @@
       var listDelta = LIST.scrollHeight - listH0;
       LIST.scrollTop = listTop0 + (listDelta > 0 ? listDelta : 0);
     }
+    syncCcInd(!!prevCcChat);
+    syncCcFilterInd(ccFilterIndReady);
     ccLastChat = st.chat;   // R118：记账：这份列表已经渲染过了
   }
 
@@ -1031,6 +1171,161 @@
    *  照原型 v22/v23 的定论改：**点非当前页 = 就地换右栏视图，全屏页不关**；
    *  点当前页什么都不做；底层的落点仍然同步切（左栏选中态 / 一级高亮靠它），
    *  但由 `sync()` 里的 `bpPrevSub` 在关闭时还原 —— 于是「返回」真的回到打开前那一页。 */
+  /** 2026-12-09 晚：右栏详情不再整块 6px 上浮（用户反馈“上跳”）。
+   *  2026-12-10：和卡片/左栏同一套长滑入 —— 25px / 340ms / 轻微过冲，
+   *  不透明度始终 1。
+   *  标记 __qaKeep，别被 settleEntranceAnimations 提前 finish。 */
+  function animateRightPaneIn() {
+    try {
+      var det = document.querySelector('#session-detail');
+      if (!det) return;
+      if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true) return;
+      var a = qaAnimateOnce(
+        det,
+        [{ transform: 'translateX(25px)' }, { transform: 'none' }],
+        { duration: 340, easing: 'cubic-bezier(.22, 1.16, .36, 1)' }
+      );
+      if (a) a.__qaKeep = true;
+    } catch (e) { /* 不支持 WAAPI 就硬切 */ }
+  }
+
+  /** 2026-12-09 晚：会话右栏的会话卡改成逐卡横向入场（不再整块 6px 上浮）。
+   *  2026-12-10：按用户“还是没有左边丝滑”反馈，直接照抄左栏 qaSideCascade：
+   *  位移 25px / 340ms + 轻微过冲，淡入 0→1 / 130ms；每张 20ms 错峰，封顶 160ms。
+   *  ⚠️ 先写内联 opacity/transform 起始态，再挂 WAAPI —— 否则卡片可能先以全亮
+   *  画一帧、动画才接管，看起来就是闪一下。动画结束/失败清掉内联，回到 CSS。
+   *  同一节点只入场一次（__qaEntered），异步补渲染不会把它拉回 0 再闪。
+   *  两段动画都打 __qaKeep，settle 不会提前推到终态。 */
+  /** 2026-12-11 修（P0）：逐卡入场的清理必须按卡绑定。
+   *  旧实现 `for (var el = cards[i])` 的 finish 回调共享同一个 `el` 变量 ——
+   *  一批卡片只有最后一张会被清掉内联 opacity:0，展开在首屏的选中卡留在
+   *  透明态，右栏就只剩「该聊天的 N 次处理」标题、下面整块空白。
+   *  另外动画被取消 / 页面隐藏 / finish 不触发时也不能把内联起始态留死：
+   *  finish、cancel、超时、visibilitychange 四条路都要清理；清理时如果
+   *  动画还没结束就主动 cancel（fill:backwards 会继续把 opacity 压在 0）。
+   *  只给视口内、至少有一边尺寸的卡做动画，最多 12 张。 */
+  function animateCcCards(root) {
+    if (!root) return 0;
+    if (window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches === true) return 0;
+    if (document.visibilityState === 'hidden') return 0;
+    // 根节点不可见（display:none / 还没挂进文档）时 rect 全是 0，
+    // 不能把它当成“视口内”。切换页面时也不该预先压成透明。
+    if (typeof root.getClientRects === 'function' && root.getClientRects().length === 0) return 0;
+    var cards = root.querySelectorAll('.bp-card');
+    // 只给视口内的卡片做动画：一次切聊天可能有 50 张卡，全部同时上
+    // opacity/transform 在软件渲染下是实打实的逐帧混合；下面滚着的卡片
+    // 也看不见。最多 12 张，剩余的直接静态出现。
+    var vh = window.innerHeight || 0;
+    var animated = 0;
+    // 每张卡的硬清理回调；页面隐藏时一次性全跑，避免定时器被节流后
+    // 回来看到一排透明卡。
+    var cleanups = [];
+    var hideHandler = null;
+    function detachCleanup(fn) {
+      var i = cleanups.indexOf(fn);
+      if (i >= 0) cleanups.splice(i, 1);
+      if (!cleanups.length && hideHandler) {
+        try { document.removeEventListener('visibilitychange', hideHandler); } catch (e) { /* ignore */ }
+        hideHandler = null;
+      }
+    }
+    function armHide() {
+      if (hideHandler) return;
+      hideHandler = function () {
+        if (document.visibilityState !== 'hidden') return;
+        var list = cleanups.slice();
+        for (var i = 0; i < list.length; i++) {
+          try { list[i](); } catch (e) { /* ignore */ }
+        }
+      };
+      try { document.addEventListener('visibilitychange', hideHandler); } catch (e) { /* ignore */ }
+    }
+    function startOne(el, delay) {
+      el.__qaEntered = true;
+      // 预置起始态：动画接管前那一帧也是“透明 + 右移”，不会先亮一下。
+      el.style.opacity = '0';
+      el.style.transform = 'translateX(25px)';
+      var slide = null;
+      var fade = null;
+      var timer = 0;
+      var settled = false;
+      function clearInline() {
+        try { el.style.opacity = ''; el.style.transform = ''; } catch (e) { /* 已销毁 */ }
+      }
+      function softDone() {
+        // 任一动画正常结束就清内联；另一段（位移）可以继续播完。
+        if (settled) return;
+        settled = true;
+        if (timer) { clearTimeout(timer); timer = 0; }
+        detachCleanup(hardDone);
+        clearInline();
+      }
+      function hardDone() {
+        // 取消 / 超时 / 页面隐藏：先 cancel 再把内联清掉。只清内联不够 ——
+        // fill:backwards 的动画在延迟或暂停阶段仍会继续压住 opacity。
+        if (settled) return;
+        settled = true;
+        if (timer) { clearTimeout(timer); timer = 0; }
+        detachCleanup(hardDone);
+        try { if (slide) slide.cancel(); } catch (e) { /* ignore */ }
+        try { if (fade) fade.cancel(); } catch (e) { /* ignore */ }
+        clearInline();
+      }
+      cleanups.push(hardDone);
+      armHide();
+      try {
+        slide = qaAnimateOnce(
+          el,
+          [{ transform: 'translateX(25px)' }, { transform: 'none' }],
+          {
+            duration: 340,
+            delay: delay,
+            easing: 'cubic-bezier(.22, 1.16, .36, 1)',
+            fill: 'backwards'
+          },
+          '__qaSlide'
+        );
+        fade = qaAnimateOnce(
+          el,
+          [{ opacity: 0 }, { opacity: 1 }],
+          {
+            duration: 130,
+            delay: delay,
+            easing: 'cubic-bezier(.33, 1, .68, 1)',
+            fill: 'backwards'
+          },
+          '__qaFade'
+        );
+        if (slide) slide.__qaKeep = true;
+        if (fade) fade.__qaKeep = true;
+        if (slide) slide.addEventListener('finish', softDone, { once: true });
+        if (fade) fade.addEventListener('finish', softDone, { once: true });
+        if (slide) slide.addEventListener('cancel', hardDone, { once: true });
+        if (fade) fade.addEventListener('cancel', hardDone, { once: true });
+        if (!slide || !fade) softDone();
+      } catch (e) {
+        hardDone();   // WAAPI 不可用 / 动画构造异常：立刻硬切
+      }
+      // 最后的安全网：位移 340ms + 错峰最长 160ms，再留 650ms 余量。
+      // 页面隐藏时定时器可能被节流，visibilitychange 会先一步执行 hardDone。
+      if (!settled) timer = setTimeout(hardDone, delay + 650);
+    }
+    for (var i = 0; i < cards.length; i++) {
+      var card = cards[i];
+      if (!card || card.__qaEntered) continue;
+      if (animated >= 12) break;
+      var rect = null;
+      try { rect = card.getBoundingClientRect(); } catch (e) { rect = null; }
+      // display:none / 未布局的卡 rect 全 0；不能把它当视口内压成透明。
+      if (!rect || (!rect.width && !rect.height)) continue;
+      if (rect.bottom < -40 || rect.top > vh + 40) continue;
+      var delay = Math.min(animated * 20, 160);
+      animated += 1;
+      startOne(card, delay);
+    }
+    return animated;
+  }
+
   function gotoPage(name) {
     if (!name) return;
     if (name === tabNow()) {
@@ -1046,6 +1341,7 @@
     try { autoPick(); } catch (e) { /* 忽略 */ }
     applyRight(true);
     fillLeft();
+    animateRightPaneIn();
   }
 
   /** 左栏点一个「聊天对象」。三个页面各自落到不同的详情：
@@ -1078,11 +1374,13 @@
     if (m === 'chats') {
       // 空存档是合法状态（04 会渲染「暂无消息」+ 工具栏）；不再用 hasArchive 拦点击。
       try { window.selectChat(key); } catch (e) { /* 忽略 */ }
+      animateRightPaneIn();
     } else if (m === 'memory') {
       try {
         state.currentMemoryChatKey = key;
         if (typeof loadMemoryDetail === 'function') loadMemoryDetail(key);
       } catch (e) { /* 忽略 */ }
+      animateRightPaneIn();
     } else {
       // R208（切聊天对象右栏闪一下的根治）：**先同步换骨架，再拉详情**。
       // 旧顺序是「先 selectSession（未 await）→ 再 applyRight(true)」：
@@ -1108,6 +1406,11 @@
       ccSwitchingChat = (prevChat !== key) ? key : null;
       try { applyRight(true); } finally { ccSwitchingChat = null; }
       fillLeft();
+      // 2026-12-09 晚：切换左侧聊天对象时，右侧会话卡逐张从右侧滑入；
+      // 不再让整个 #cc-cards 做 6px 上浮（用户反馈像“上跳”）。
+      if (prevChat !== key) {
+        try { animateCcCards(document.querySelector('#cc-cards')); } catch (e) { /* 忽略 */ }
+      }
       if (selId && typeof selectSession === 'function') {
         ccFromUserClick = selId;                // R122-B：这也是用户发起的选择
         selectSession(selId);                   // 最新一条默认展开
@@ -1476,6 +1779,82 @@
     for (var i = 0; i < list.length; i++) skinTool(list[i]);
   }
 
+  /** 2026-12-11：卡头格式化兜底。fmtTokens / fmtCacheRate / statusText 等
+   *  任一环节对脏数据抛错，都不能让整张卡消失；卡本身仍要可见。 */
+  function cardHeadSafe(s) {
+    try {
+      return cardHead(s);
+    } catch (e) {
+      try { console.error('[chat-chrome] 会话卡头渲染失败：', s && s.id, e); } catch (e2) { /* ignore */ }
+      var sid = '';
+      try { sid = (s && s.id != null) ? String(s.id) : ''; } catch (e3) { sid = ''; }
+      return '<span class="bp-ct">' + esc2(sid ? '会话 ' + sid : '会话') +
+        '</span><span class="sess-right"><span class="cc-pill cc-error">头信息异常</span>' +
+        '<svg class="bp-chev" viewBox="0 0 12 8"><path d="M2 6l4-4 4 4"/></svg></span>';
+    }
+  }
+
+  /** 2026-12-11：单卡构建失败时的可见兜底。明确标成异常卡，不伪装成正常卡，
+   *  也绝不把整批 / 整栏留成空白。 */
+  function buildFallbackCard(s, selId) {
+    var sid = '';
+    try { sid = (s && s.id != null) ? String(s.id) : ''; } catch (e) { sid = ''; }
+    var isSel = selId != null && selId !== '' && sid !== '' && sid === String(selId);
+    var card = document.createElement('div');
+    card.className = 'bp-card cc-card-error' + (isSel ? '' : ' collapsed');
+    card.setAttribute('data-cc', '1');
+    card.dataset.sid = sid;
+    var btn = document.createElement('button');
+    btn.className = 'bp-ch';
+    btn.type = 'button';
+    btn.dataset.ccFold = sid;
+    var label = sid ? '会话 ' + sid + ' · 卡片渲染失败' : '会话卡片渲染失败';
+    btn.innerHTML = '<span class="bp-ct">' + esc2(label) + '</span>' +
+      '<span class="sess-right"><span class="cc-pill cc-error">异常</span>' +
+      '<svg class="bp-chev" viewBox="0 0 12 8"><path d="M2 6l4-4 4 4"/></svg></span>';
+    btn.setAttribute('data-head', btn.innerHTML);
+    card.appendChild(btn);
+    if (isSel) {
+      var body = document.createElement('div');
+      body.className = 'bs-cb';
+      var note = document.createElement('div');
+      note.className = 'empty-hint cc-card-error-hint';
+      note.textContent = '这张会话卡渲染失败（会话 ' + sid + '）。请刷新或重新进入会话选择；'
+        + '若反复出现，请把控制台错误发给开发者。';
+      body.appendChild(note);
+      card.appendChild(body);
+    }
+    return card;
+  }
+
+  /** 2026-12-11：单卡构建 / 挂载兜底。旧代码在 forEach 里直接 appendChild，
+   *  任意一张抛错就中断整轮 —— 此时 DETAIL.innerHTML 已清空、头部已挂上，
+   *  于是“该聊天的 N 次处理”下面一张卡都没有。 */
+  function buildCardSafe(s, selId, nodes) {
+    try {
+      return buildCard(s, selId, nodes);
+    } catch (e) {
+      try { console.error('[chat-chrome] 会话卡渲染失败：', s && s.id, e); } catch (e2) { /* ignore */ }
+      try {
+        return buildFallbackCard(s, selId);
+      } catch (e3) {
+        try { console.error('[chat-chrome] 会话卡兜底也失败：', s && s.id, e3); } catch (e4) { /* ignore */ }
+        return null;
+      }
+    }
+  }
+  function appendCardSafe(container, s, selId, nodes) {
+    var node = buildCardSafe(s, selId, nodes);
+    if (!node || !container) return false;
+    try {
+      container.appendChild(node);
+      return true;
+    } catch (e) {
+      try { console.error('[chat-chrome] 会话卡挂载失败：', s && s.id, e); } catch (e2) { /* ignore */ }
+      return false;
+    }
+  }
+
   /** R126：建一张会话卡（卡头 + 选中卡的卡体）。抽出来给首屏与滚底补卡共用。
    *  selId = 当前选中会话 id（只有它带卡体）；nodes = 02 渲染出来要搬进卡体的节点。 */
   function buildCard(s, selId, nodes) {
@@ -1487,7 +1866,7 @@
     btn.className = 'bp-ch';
     btn.type = 'button';
     btn.dataset.ccFold = s.id;
-    var headHtml = cardHead(s);
+    var headHtml = cardHeadSafe(s);
     btn.innerHTML = headHtml;
     btn.setAttribute('data-head', headHtml);   // R115：给 refreshCards 的签名比对用
     card.appendChild(btn);
@@ -1531,7 +1910,8 @@
       // 2026-11-25 修（P2）：窗口被新会话挤出时旧卡可能还没删；补卡前先按
       //   现有 DOM 去重，否则同一个会话会出现两张卡。
       if (existingSid[String(s.id)]) return;
-      frag.appendChild(buildCard(s, null, null));
+      // 2026-12-11：逐卡兜底 —— 一条脏数据不能让这一批补卡全丢。
+      if (appendCardSafe(frag, s, null, null)) existingSid[String(s.id)] = 1;
     });
     var oldHint = document.getElementById('cc-more');
     if (oldHint) oldHint.remove();
@@ -1620,13 +2000,19 @@
       }
     }
     var body = card && card.querySelector('.bs-cb');
-    if (!body || body.firstChild) return;
+    if (!body) return;
+    // 已经有真详情 → 什么都不用补。
+    if (body.querySelector('.detail-header')) return;
+    // 空卡体先挂「加载中…」，这一步**不受下面 5s 补拉节流限制**：会话页每轮
+    // SSE / 轮询都会整块重建，选中卡的新卡体是空的；若节流把占位也挡掉，卡体
+    // 就只剩 21px 的 padding —— 用户看到的「默认展开、里面什么都没有，那一条
+    // 却变宽」。重试接口可以等 5 秒，但界面不能空着脸等。
+    if (!body.firstChild) body.appendChild(loadingHint());
     var key = String(sel);
     var now = Date.now();
     if (now - (lastBodyHeal[key] || 0) < 5000) return;
     lastBodyHeal[key] = now;
-    var loading = loadingBody();
-    body.appendChild(loading);
+    var loading = body.querySelector('[data-cc-hint="loading"]');
     if (typeof selectSession !== 'function') {
       try { body.removeChild(loading); } catch (e) { /* 忽略 */ }
       return;
@@ -1634,21 +2020,64 @@
     try { state.sessionDetail = null; } catch (e) { /* 忽略 */ }
     ccFromUserClick = sel;
     var p = selectSession(sel);
-    // 02 成功渲染时会自己清空 body（loading 自然被带走）；失败或指纹去重跳过时
-    // 不会动卡体，占位就永久挂在里面，且 body.firstChild 非空让自愈不再触发。
-    // 所以 promise 落地后若 loading 还在，兜底移除，留一个干净的空卡体给下一轮。
+    // 成功时 02 会把卡体整块换成真详情（占位随旧节点一起被清掉）；失败时
+    // __ccPlaceDetailHint 会把占位改写成「加载失败…」。两种情况都不要在这里
+    // 主动删占位 —— 否则失败 / 指纹去重跳过时又回到 21px 空白。
     if (p && typeof p.then === 'function') {
       var clearLoading = function () {
-        try { if (loading.parentNode === body) body.removeChild(loading); } catch (e) { /* 忽略 */ }
+        try {
+          if (loading && loading.parentNode === body && body.querySelector('.detail-header')) {
+            body.removeChild(loading);
+          }
+        } catch (e) { /* 忽略 */ }
       };
       p.then(clearLoading, clearLoading);
     }
   }
 
+  /* 2026-12-08：会话卡卡体展开 / 收起动画（max-height keyframes 见
+     06-stage.css）。卡体里是完整详情，动画期间用 contain: layout paint
+     隔离内部布局，只让外层卡高度变化，避免软件渲染下逐帧重排卡顿。 */
+  function qaCardAnimOpen(card) {
+    var body = card.querySelector('.bs-cb');
+    if (!body) return;
+    var h = Math.round(body.getBoundingClientRect().height);
+    if (!h) return;
+    // 还在「加载中…」占位时给内容回来留一点空间，避免真详情落地再跳一下
+    if (!body.querySelector('.detail-header')) h = Math.max(h, 360);
+    if (h > 1600) return;              // 超长卡体：直接展开
+    body.style.setProperty('--qa-card-h', h + 'px');
+    card.classList.add('qa-card-opening');
+    clearTimeout(card.__qaCardTimer);
+    card.__qaCardTimer = setTimeout(function () {
+      card.classList.remove('qa-card-opening');
+      body.style.removeProperty('--qa-card-h');
+      card.__qaCardTimer = 0;
+    }, 300);
+  }
+  function qaCardAnimClose(card) {
+    var body = card.querySelector('.bs-cb');
+    if (!body) return false;
+    var h = Math.round(body.getBoundingClientRect().height);
+    if (!h || h > 1600) return false;  // 超长卡体：直接收
+    body.style.setProperty('--qa-card-h', h + 'px');
+    card.classList.add('qa-card-closing');
+    clearTimeout(card.__qaCardTimer);
+    card.__qaCardTimer = setTimeout(function () {
+      card.classList.remove('qa-card-closing');
+      body.style.removeProperty('--qa-card-h');
+      card.classList.add('collapsed');
+      card.__qaCardTimer = 0;
+    }, 220);
+    return true;
+  }
+
   function applyRightInner() {
     var chatAtEntry = st.chat;   // R122-P2-6：记入口时的聊天对象，末尾只有切换过才重刷左栏
     var switching = !!ccSwitchingChat;  // R208：显式切聊天对象的同步窗口
-    ccShown = CC_CARD_PAGE;      // R126：全量重建 = 分页归零重来（首屏 50 张，滚底再补）
+    // R126：全量重建 = 分页归零重来（首屏 50 张，滚底再补）。
+    // 2026-12-11：至少 1 张；非空列表绝不允许 slice(0, 0) 一张卡都不建。
+    ccShown = Math.max(1, CC_CARD_PAGE);
     // R209：清空 DETAIL 之前先量下「上一张展开卡体」的高度。切群时详情结构
     // 基本一致（卡头 + 系统提示 + 本次输入），把它带到新骨架的占位上，首帧
     // 就占住最终版面，真详情回来只在原地换字，下面 8 张卡不会被整体推下去。
@@ -1758,9 +2187,29 @@
     var cards = document.createElement('div');
     cards.id = 'cc-cards';
     cards.setAttribute('data-cc', '1');
-    list.slice(0, ccShown).forEach(function (s) {
-      cards.appendChild(buildCard(s, selId, nodes));
-    });
+    // 2026-12-11（P0）：逐卡 try/catch + 整轮兜底。旧实现直接
+    // `cards.appendChild(buildCard(...))`：任意一张 cardHead/buildCard 抛错，
+    // 整个 forEach 立刻中断；而 DETAIL.innerHTML 已经清空、ensureHead 已把
+    // 「该聊天的 N 次处理 · 按时间倒序」挂上 —— 用户看到的就是标题下整块空白。
+    var renderedCards = 0;
+    var firstCount = list.length ? Math.min(ccShown, list.length) : 0;
+    try {
+      list.slice(0, firstCount).forEach(function (s) {
+        if (appendCardSafe(cards, s, selId, nodes)) renderedCards += 1;
+      });
+    } catch (e) {
+      try { console.error('[chat-chrome] 会话卡批量渲染中断：', e); } catch (e2) { /* ignore */ }
+    }
+    if (list.length && !renderedCards) {
+      // 连兜底卡都没挂上（极端 DOM 异常）：至少要告诉用户“不是没有记录”，
+      // 不能只留一个说“有 N 次处理”的标题。
+      var failedAll = document.createElement('div');
+      failedAll.className = 'bp-empty cc-cards-failed';
+      failedAll.textContent = '会话卡渲染失败，未能显示这 ' + list.length
+        + ' 条处理记录；请刷新或重新进入会话选择。';
+      cards.appendChild(failedAll);
+      try { console.warn('[chat-chrome] 会话卡全部渲染失败：', list.length); } catch (e) { /* ignore */ }
+    }
     if (!st.chat) {
       // 零会话白板：整个应用一条会话都没有 —— 给萌新一条「怎么让这里出现内容」的路
       var em0 = document.createElement('div');
@@ -1834,6 +2283,17 @@
       if (!b) return;
       var card = b.closest('.bp-card');
       if (!card) return;
+      if (card.__qaCardTimer) {
+        // 动画中又点了：先把当前动画收尾，再按实际状态处理这次点击。
+        // 展开中点 = 立刻转收起；收起中点 = 立刻转展开，不吞点击。
+        clearTimeout(card.__qaCardTimer);
+        card.__qaCardTimer = 0;
+        var wasClosing = card.classList.contains('qa-card-closing');
+        card.classList.remove('qa-card-opening', 'qa-card-closing');
+        var ab = card.querySelector('.bs-cb');
+        if (ab) ab.style.removeProperty('--qa-card-h');
+        if (wasClosing) card.classList.add('collapsed');
+      }
       if (card.classList.contains('collapsed')) {
         // R117：**点击即展开**（同步，绝不等 /api/sessions/:id 回来）。
         // R116 把展开保证挪进了 renderSessionDetail 包裹层，而包裹层要等详情
@@ -1869,18 +2329,20 @@
         // 就是被这个拖卡的。展开态已由上面的 class 切换同步保证；运行中的会话
         // 内容由 SSE / loadSessions 轮询照常刷新。只有「换了一条会话」或
         // 「占位盒还在等内容」才走正式选中。
+        qaCardAnimOpen(card);   // 卡体高度展开动画（max-height keyframes）
         var needSelect = !(String(state.currentSessionId || '') === String(card.dataset.sid || '') && (body0 || parked));
         if (needSelect) {
           ccFromUserClick = card.dataset.sid;      // R122-B：标记这次 selectSession 是用户发起
           if (typeof selectSession === 'function') selectSession(card.dataset.sid);
         }
       } else {
-        card.classList.add('collapsed');
         ccSwitchSealUntil = 0;               // R209：用户接管，立刻停止首帧收口
         // R121：用户手动收起 = 销账（并取消这条会话的"待展开"意图，否则连点两下
         // 时晚到的详情渲染会凭 ccPendingExpand 又把卡抢开）。
         delete ccUserExpanded[card.dataset.sid];
         if (ccPendingExpand === card.dataset.sid) ccPendingExpand = null;
+        if (qaCardAnimClose(card)) return;   // 200ms 收起（contain 隔离详情布局）
+        card.classList.add('collapsed');
       }
     });
 
@@ -1974,7 +2436,18 @@
       var s = map[card.dataset.sid];
       var btn = card.querySelector('.bp-ch');
       if (s && btn) {
-        var h = cardHead(s);
+        var h = '';
+        try {
+          h = cardHead(s);
+          card.__qaHeadErr = false;
+        } catch (e) {
+          // 单张卡头失败只跳过这张；不能让轮询刷新把后面的卡也中断。
+          if (!card.__qaHeadErr) {
+            card.__qaHeadErr = true;
+            try { console.error('[chat-chrome] 会话卡头刷新失败：', s.id, e); } catch (e2) { /* ignore */ }
+          }
+          return;
+        }
         if (btn.getAttribute('data-head') !== h) {
           btn.innerHTML = h;
           btn.setAttribute('data-head', h);
@@ -1999,11 +2472,14 @@
     var win = list.slice(0, ccShown);
     win.forEach(function (s) {
       if (existing[s.id]) return;
-      existing[s.id] = buildCard(s, null, null);
+      // 2026-12-11：补卡也走逐卡兜底，一张坏数据不能中断整轮补卡。
+      var node = buildCardSafe(s, null, null);
+      if (node) existing[s.id] = node;
     });
     var prev = null;
     win.forEach(function (s) {
       var el = existing[s.id];
+      if (!el) return;                       // 这张卡构建/兜底都失败：跳过，别把 null 塞进 DOM
       if (prev) { if (prev.nextElementSibling !== el) prev.after(el); }
       else {
         var firstCard = cards.querySelector('.bp-card');
@@ -2152,6 +2628,9 @@
     // ⚠️ 借来的 #chat-detail / #memory-detail 必须先还回 #view-chats / #view-memory：
     //    它们是**真机那两个页面的正式面板**，留在右栏里会让用户切回存档页时看到空白。
     giveBackAll();
+    // 分隔条必须跟左栏一起收掉：留着它会让下次 initSplitter 提前 return，
+    // 旧监听还绑在已 remove 的旧 LIST 上（拖动没反应），窗口 resize 监听也会叠加。
+    disposeSplitter();
     // 还回原位：把 .session-status 放回列表头，隐藏的节点恢复显示
     var ss = document.querySelector('.session-status');
     var head = LIST.querySelector('.list-head');
@@ -2176,13 +2655,15 @@
   // 打开全屏页前的落点 —— 关闭时还原（原型 v23）。
   // 不还原的话：「会话选择」里点一下「存档」再点返回，主界面会停在存档页，
   // 看起来像"退不出去"（原型用户实测报过同一个 bug）。
-  var bpPrevSub = null, bpWasOpen = false;
+  var bpPrevSub = null, bpWasOpen = false, bpWasChat = false;
 
   function sync() {
     var open = !BIG.hidden;                                        // 全屏页可见（chat / setup 都算）
     var chatOn = open && BIG.classList.contains('mode-chat');
     var wasOpen = bpWasOpen;
+    var wasChat = bpWasChat;
     bpWasOpen = open;      // 先落状态：下面还原里的 switchTab 会再次触发本函数，别重复还原
+    bpWasChat = chatOn;
     if (open && !wasOpen) {
       bpPrevSub = tabNow();
     } else if (!open && wasOpen) {
@@ -2197,6 +2678,11 @@
     }
     if (chatOn) activate(); else deactivate();
     if (chatOn) applyRight(true);
+    // 打开「会话选择」全屏页：左栏导航 + 会话行按 PCL CE 的方式逐项弹入。
+    // sync 只由 hidden / class 变化触发，不会在 SSE 刷列表时重播。
+    if (chatOn && !wasChat && W_LIST && typeof qaSideCascade === 'function') {
+      try { qaSideCascade(W_LIST, '.bp-nav, .bp-row', { step: 20, maxDelay: 140, limit: 12 }); } catch (e) { /* 忽略 */ }
+    }
   }
 
   // 大屏页开关（hidden 属性）与两个 mode class 的变化都盯住
@@ -2315,6 +2801,15 @@
           return n.nodeType === 1 && n.hasAttribute('data-cc');
         });
         chrome.forEach(function (n) { HOLD.appendChild(n); });
+        // ②′ 卡体还没有真正渲染过详情（新建 / 只有「加载中…」占位）时，先把
+        //     02 的指纹清掉：它可能被 SSE 抢先渲染锁成同一份内容，这次调用会
+        //     直接 return，新建的卡体就只剩 21px 空白（用户报「默认展开什么
+        //     都没有，那一条却变宽」）。清一次指纹只多渲染这一帧，不影响轮询去重。
+        var preBody = selCard.querySelector('.bs-cb');
+        var preRendered = !!(preBody && preBody.querySelector('.detail-header'));
+        if (!preRendered && typeof window.__ccResetDetailFp === 'function') {
+          try { window.__ccResetDetailFp(); } catch (e) { /* 忽略 */ }
+        }
         // ③ 02 渲染（DETAIL 此刻是空的 → 它的 innerHTML 覆盖只清自己的旧节点）
         var r = null, err = null;
         try { r = rd.apply(this, arguments); } catch (e) { err = e; }

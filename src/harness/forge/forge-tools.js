@@ -69,6 +69,9 @@ export function draftDir(ctx, draftId) {
   return path.join(stagingRoot(ctx), sanitizeDraftId(draftId));
 }
 
+/** 草稿允许的最大目录层数（与 index.js copyDir 的 depth>8 上限一致）。 */
+export const MAX_DRAFT_DIR_DEPTH = 8;
+
 /** 草稿 id 只允许安全字符 —— 它会成为目录名。 */
 export function sanitizeDraftId(id) {
   const s = String(id || '').replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
@@ -98,6 +101,17 @@ export function resolveDraftPath(ctx, draftId, rel) {
     return { ok: false, error: '只接受草稿目录内的相对路径（不接受绝对路径）' };
   }
   if (raw.split('/').includes('..')) return { ok: false, error: '路径中不允许 ..' };
+  const segs = raw.split('/').filter((s) => s && s !== '.');
+  // 2026-12-06（审计 P2-5）：统计/扫描/安装复制都只处理 8 层目录；这里必须
+  // 在写入规划阶段同样拒绝，否则 9 层文件既不计入 20 文件/1MB，又会让安装
+  // 复制在 depth>8 时抛错（"导入成功、安装永远失败"）。
+  if (segs.length - 1 > MAX_DRAFT_DIR_DEPTH) {
+    return {
+      ok: false,
+      tooDeep: true,
+      error: `目录层级过深（最多 ${MAX_DRAFT_DIR_DEPTH} 层目录）：${raw}`
+    };
+  }
   if (FORBIDDEN_PATH.test(raw)) return { ok: false, error: '该路径不在可写范围（敏感或第三方目录）' };
   if (!ALLOWED_EXT.test(raw)) {
     return { ok: false, error: `后缀不允许（允许：js/mjs/cjs/json/md/txt/css/html）` };
@@ -158,7 +172,7 @@ export function draftStats(ctx, draftId) {
   const files = [];
   let total = 0;
   const walk = (dir, depth) => {
-    if (depth > 8) return;
+    if (depth > MAX_DRAFT_DIR_DEPTH) return;
     let ents;
     try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of ents) {
@@ -342,8 +356,16 @@ export function extractZipToDraft(ctx, draftId, buffer, parseZip) {
     };
   }
   let entries;
+  const lim = { ...ZIP_LIMITS, ...(ctx.zipLimits || {}) };
   try {
-    entries = parseZip(buffer);
+    // 2026-12-05：必须把 ZIP_MAX_ENTRIES / ZIP_LIMITS 传给 parseZip。原先裸调
+    //   parseZip(buffer) 用的是 zip-install 的默认 100 文件 / 32MB —— 后面的
+    //   "600 条目 / 128MB" 检查根本走不到，文案与真实限制长期不一致。
+    //   ctx.zipLimits 覆盖也要一起传，否则调用方调大上限仍会被解析器先拒。
+    entries = parseZip(buffer, {
+      maxFiles: ZIP_MAX_ENTRIES,
+      maxTotal: lim.maxTotalBytes
+    });
   } catch (e) {
     // rejected=true：这是**安全校验**拒绝（非法路径 / 禁用后缀），不是"文件坏了"。
     // 前端据此给出不同的提示 —— 前者是"这个包有问题"，后者是"这个包读不了"。
@@ -362,7 +384,6 @@ export function extractZipToDraft(ctx, draftId, buffer, parseZip) {
   // ⚠️ 2026-10-28 修（审计 H2）：原来这里用 DEFAULT_LIMITS（256KB/文件、1MB/总体积），
   //    那是"模型生成时别跑飞"的写盘限额，套到第三方包上会把正常的大扩展截断。
   //    现在用 ZIP_LIMITS（16MB/文件、128MB/整包），且超限**整包拒绝**而不是静默跳过。
-  const lim = { ...ZIP_LIMITS, ...(ctx.zipLimits || {}) };
   // ⚠️ 这里的上限必须**独立于** maxFiles(20)：maxFiles 是"模型生成时别跑飞"的写盘上限，
   //    而 zip 导入是"别人打的包" —— 27 个文件的正常包不该在读取阶段就被拒。
   //    原写 `lim.maxFiles * 3`(=60)，稍大一点的包直接读不进来（2026-10-08 报障）。
@@ -429,7 +450,18 @@ export function extractZipToDraft(ctx, draftId, buffer, parseZip) {
     // 纵深防御：parseZip 已查过非法路径与禁用后缀，这里再走一遍本文件的四道闸。
     // 不依赖上游 —— 上游改了校验规则不该导致这里变松。
     const r = resolveDraftPath(ctx, draftId, rel);
-    if (!r.ok) { skipped.push(`${names[i]}（${r.error}）`); continue; }
+    if (!r.ok) {
+      if (r.tooDeep) {
+        return {
+          ok: false,
+          error: `${names[i]} 的目录层级过深（最多 ${MAX_DRAFT_DIR_DEPTH} 层）—— 已拒绝整个包`
+            + '（继续写会得到装不上的残缺草稿）。',
+          files: [], skipped
+        };
+      }
+      skipped.push(`${names[i]}（${r.error}）`);
+      continue;
+    }
 
     const data = entries[i].data;
     if (data.length > lim.maxFileBytes) {

@@ -21,11 +21,144 @@ import { withinWindow, expiredSince } from '../../src/elapsed.js';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { DATA_DIR, ROOT } from '../../src/config.js';
+import { guardedFetch } from '../../src/safe-fetch.js';
 
 const execFileAsync = promisify(execFile);
+export const MAX_RECORD_BYTES = 32 * 1024 * 1024;
+const AUDIO_EXT_RE = /\.(?:wav|mp3|silk|amr|ogg|m4a|flac|aac|opus|webm)$/i;
+const PORTABLE_MEDIA_ROOT = path.join(ROOT, 'runtime', 'qq-portable-data');
 
 let cfg = () => ({});
 let log = () => {};
+
+/** 协议端返回本地文件时允许的受控媒体根。 */
+export function localMediaRoots(conf = cfg()) {
+  const configured = String(conf?.protocolMediaRoots || '')
+    .split(/[,，;；\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((s) => path.isAbsolute(s));
+  return [
+    path.join(DATA_DIR, 'media-cache'),
+    path.join(DATA_DIR, 'plugin-data', 'speech-to-text'),
+    PORTABLE_MEDIA_ROOT,
+    ...configured
+  ];
+}
+
+/** file:///C:/x → C:\x；相对路径/非本地路径返回 null。 */
+function toAbsolutePath(raw) {
+  let s = String(raw ?? '').trim();
+  if (!s) return null;
+  if (/^file:\/\//i.test(s)) {
+    try {
+      s = decodeURIComponent(new URL(s).pathname);
+    } catch { return null; }
+    if (/^\/[A-Za-z]:[\\/]/.test(s)) s = s.slice(1);
+  }
+  if (!path.isAbsolute(s)) return null;
+  return path.normalize(s);
+}
+
+/**
+ * 校验协议端返回的本地音频路径：必须落在受控媒体根内（realpath 消符号链接），
+ * 扩展名是音频，存在且不超过上限。远程中继返回用户目录路径会在这里被拒。
+ */
+export function isAllowedLocalMediaPath(raw, { roots = localMediaRoots() } = {}) {
+  const full = toAbsolutePath(raw);
+  if (!full) return null;
+  if (!AUDIO_EXT_RE.test(full)) return null;
+  let realFile = '';
+  try {
+    realFile = fs.realpathSync(full);
+    const st = fs.statSync(realFile);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_RECORD_BYTES) return null;
+  } catch { return null; }
+  for (const root of roots) {
+    let realRoot = '';
+    try { realRoot = fs.realpathSync(root); } catch { continue; }
+    if (realFile === realRoot) continue;
+    const rel = path.relative(realRoot, realFile);
+    if (!rel.startsWith('..') && !path.isAbsolute(rel)) return realFile;
+  }
+  return null;
+}
+
+function loopbackHost(host) {
+  const h = String(host || '').toLowerCase();
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1' || h === '[::1]';
+}
+
+function defaultPort(protocol) {
+  return protocol === 'https:' ? '443' : '80';
+}
+
+/**
+ * 只有“本机协议端 + 同协议 + 同端口”才显式放开环回。
+ * 这样 SnowLuma/NapCat 的 127.0.0.1 音频 URL 能下载，但远程中继返回的
+ * http://127.0.0.1:其它端口 仍会被 safe-fetch 拦掉。
+ */
+export function isLoopbackProtocolUrl(onebot, rawUrl) {
+  let proto;
+  let target;
+  try {
+    proto = new URL(String(onebot?.httpUrl || ''));
+    target = new URL(String(rawUrl || ''));
+  } catch { return false; }
+  if (!/^https?:$/.test(proto.protocol) || !/^https?:$/.test(target.protocol)) return false;
+  if (target.protocol !== proto.protocol) return false;
+  if (!loopbackHost(proto.hostname) || !loopbackHost(target.hostname)) return false;
+  return (proto.port || defaultPort(proto.protocol)) === (target.port || defaultPort(target.protocol));
+}
+
+/** 流式读取并硬限制体积（guardedFetch 返回的是标准 Response）。 */
+async function readResponseBounded(res, maxBytes) {
+  const length = Number(res.headers.get('content-length')) || 0;
+  if (length > maxBytes) throw new Error(`音频响应超过上限（${Math.round(length / 1048576)}MB）`);
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.length > maxBytes) throw new Error('音频响应超过上限');
+    return buf;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = Buffer.from(value);
+      total += chunk.length;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch { /* ignore */ }
+        throw new Error(`音频响应超过上限（>${Math.round(maxBytes / 1048576)}MB）`);
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try { reader.releaseLock?.(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks, total);
+}
+
+async function downloadRecordAudio(url, onebot, timeoutMs) {
+  const allowLoopback = isLoopbackProtocolUrl(onebot, url);
+  const res = await guardedFetch(url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(timeoutMs)
+  }, {
+    browseLocked: false,
+    allowPrivate: false,
+    allowLoopback
+  });
+  if (!res.ok) throw new Error(`get_record 返回的音频 URL 下载失败：HTTP ${res.status}`);
+  const buf = await readResponseBounded(res, MAX_RECORD_BYTES);
+  if (!buf.length) throw new Error('get_record 返回的音频 URL 下载为空');
+  const tmp = tmpPath('.wav');
+  fs.writeFileSync(tmp, buf);
+  return tmp;
+}
 
 /**
  * 定位 whisper-cli 可执行文件。
@@ -56,12 +189,18 @@ function tmpPath(ext) {
   return path.join(os.tmpdir(), `qq-agent-stt-${Date.now()}-${Math.random().toString(36).slice(2)}${ext}`);
 }
 
-/** 把 base64（含 base64:// 前缀或纯 base64）解码写临时文件。 */
+/** 把 base64（含 base64:// 前缀或纯 base64）解码写临时文件（超限直接拒绝）。 */
 function writeBase64ToTemp(raw, ext) {
   let b64 = String(raw);
   if (b64.startsWith('base64://')) b64 = b64.slice('base64://'.length);
+  // base64 的 4 字符 ≈ 3 字节；先按长度快速拒绝，避免为超大响应分配 Buffer。
+  if (Math.ceil((b64.length * 3) / 4) > MAX_RECORD_BYTES) {
+    throw new Error(`base64 音频超过上限（约 ${Math.round((b64.length * 3) / 4 / 1048576)}MB）`);
+  }
+  const buf = Buffer.from(b64, 'base64');
+  if (buf.length > MAX_RECORD_BYTES) throw new Error(`base64 音频超过上限（${Math.round(buf.length / 1048576)}MB）`);
   const tmp = tmpPath(ext);
-  fs.writeFileSync(tmp, Buffer.from(b64, 'base64'));
+  fs.writeFileSync(tmp, buf);
   return tmp;
 }
 
@@ -74,12 +213,14 @@ function writeBase64ToTemp(raw, ext) {
  *   2) file 字段是 base64:// 前缀或长 base64 串
  *   3) file 字段是 http(s) 下载链接，或本地路径
  *
- * ⚠️ 第 3 种的 http(s) 分支刻意**不走 safe-fetch 的公网校验**：
- *    这个 URL 是本机 OneBot 服务（SnowLuma）给的，不是群友可控的输入，
- *    和用户自己填的 baseUrl 同一信任级。如果对它做内网拦截，
- *    反而会把"OneBot 跑在 127.0.0.1"这种最常见的情况挡掉。
+ * 2026-12-06（P1）：不再对协议端返回的 URL 用裸 fetch。
+ *   · http(s) 一律走 guardedFetch（逐跳 SSRF/DNS 校验 + 体积上限）；只有
+ *     “本机协议端、同协议同端口”的环回地址才显式 allowLoopback；
+ *   · 本地路径只接受受控媒体根（realpath + 音频扩展名 + 32MB 上限）；
+ *     远程中继返回用户目录/其它端口时直接拒绝；
+ *   · base64 在解码前按长度拒绝，避免超大响应把主进程内存打满。
  */
-async function fetchRecordAsWav(record, onebot) {
+async function fetchRecordAsWav(record, onebot, timeoutMs = 30000) {
   const key = String(record?.file || record?.url || '').trim();
   if (!key) throw new Error('语音没有可获取的 file/url 标识');
 
@@ -94,18 +235,11 @@ async function fetchRecordAsWav(record, onebot) {
   if (s.startsWith('base64://') || /^[A-Za-z0-9+/=]{120,}$/.test(s)) {
     return writeBase64ToTemp(s, '.wav');
   }
-  if (/^https?:\/\//i.test(s)) {
-    const res = await fetch(s, { signal: AbortSignal.timeout(30000) });
-    if (!res.ok) throw new Error(`get_record 返回的音频 URL 下载失败：HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    if (!buf.length) throw new Error('get_record 返回的音频 URL 下载为空');
-    const tmp = tmpPath('.wav');
-    fs.writeFileSync(tmp, buf);
-    return tmp;
-  }
-  if (!fs.existsSync(s)) throw new Error(`get_record 返回的文件不存在：${s}`);
+  if (/^https?:\/\//i.test(s)) return downloadRecordAudio(s, onebot, timeoutMs);
+  const local = isAllowedLocalMediaPath(s);
+  if (!local) throw new Error('get_record 返回的本地文件不在协议媒体缓存目录内（或类型/大小不符）');
   const tmp = tmpPath('.wav');
-  fs.copyFileSync(s, tmp);
+  fs.copyFileSync(local, tmp);
   return tmp;
 }
 
@@ -149,7 +283,7 @@ export async function transcribeRecord(record, { onebot } = {}) {
   const lang = String(c.language || 'zh').trim() || 'zh';
   const timeoutMs = Math.max(5000, Number(c.timeoutMs) || 30000);
 
-  const wavPath = await fetchRecordAsWav(record, onebot);
+  const wavPath = await fetchRecordAsWav(record, onebot, timeoutMs);
   const outBase = wavPath.replace(/\.wav$/i, '');
   try {
     await execFileAsync(whisperPath, ['-m', modelPath, '-f', wavPath, '-l', lang, '-nt', '-otxt', '-of', outBase], {
@@ -256,5 +390,7 @@ export function available() {
 
 export const internals = {
   transcribeRecord, resolveWhisperPath, cleanWhisperOutput,
+  isAllowedLocalMediaPath, isLoopbackProtocolUrl, localMediaRoots,
+  MAX_RECORD_BYTES,
   __resetProbe: () => { probeState = null; probing = false; }
 };

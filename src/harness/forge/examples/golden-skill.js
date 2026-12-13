@@ -24,9 +24,15 @@ export function register(api) {
       required: ['amount']
     },
     async execute(ctx, args) {
-      // 先清洗再校验：宽容输入格式（￥、逗号、空格），严格校验数值
+      // 先清洗再校验：宽容输入格式（￥、逗号、空格），严格校验数值。
+      // 2026-12-13（E1）：空串 / 只有 ￥、逗号、空格时，Number('') 是 0，
+      // 会被当成合法零元。清洗后必须先确认还有数字，0 本身仍合法。
       const raw = String(args?.amount ?? '').trim();
-      const num = Number(raw.replace(/[￥¥,，\s]/g, ''));
+      const cleaned = raw.replace(/[￥¥,，\s]/g, '');
+      if (!cleaned) {
+        return { content: '错误：金额不能为空。请传数字，例如 1234.56。', isError: true };
+      }
+      const num = Number(cleaned);
       if (!Number.isFinite(num) || num < 0 || num >= 1e12) {
         return {
           content: `错误：「${raw.slice(0, 40)}」不是可识别的金额。请传 0 ~ 1万亿 之间的数字，例如 1234.56。`,

@@ -48,6 +48,9 @@ let connProcCache = { status: null, logs: [] };
    单独缓存是因为这个接口要登录控制台再列进程（1~3 秒），不能塞进 /api/status
    那种每 15 秒刷一次的路径里。单卡（R128）只用它算"用户处境"。 */
 let connOnboardCache = null;
+/* Y-1（2026-12-11）：onboard 即使 ok:false / available:false，catch 分支也可能
+   带回本实例的 webuiPort。单独缓存端口，不污染 connOnboardCache 的阶段语义。 */
+let connWebuiPortCache = null;
 /* 2026-11-16 P1 修复：loadConnectionPage 的异步代际号。
    quiet 轮询与手动重检可能并发，旧响应回来时用户可能正在输入端点/令牌 ——
    旧请求绝不能整块重绘把输入冲掉。 */
@@ -652,19 +655,25 @@ function renderConnectionPage(v, appLogsData, procData) {
                   <input type="text" id="conn-httpurl" value="${esc(httpUrl)}" placeholder="http://127.0.0.1:3000" /></div>
                 <div class="field"><label>WebSocket 令牌</label>
                   <div style="display:flex;gap:8px">
-                    <input type="password" id="conn-wstoken" value="${esc(proto.hasAccessToken ? '******' : '')}" placeholder="没设令牌就留空" autocomplete="new-password" style="flex:1" />
+                    <input type="password" id="conn-wstoken" data-secret="1" value="" placeholder="${proto.hasAccessToken ? '已保存，留空不修改；输入新令牌可替换' : '没设令牌就留空'}" autocomplete="new-password" style="flex:1" />
                     <button class="btn btn-small" id="conn-wstoken-toggle" type="button">显示</button>
                   </div></div>
                 <div class="field"><label>HTTP 令牌（与 WS 不同时才填）</label>
                   <div style="display:flex;gap:8px">
-                    <input type="password" id="conn-httptoken" value="${esc(proto.hasHttpAccessToken ? '******' : '')}" placeholder="留空 = 与 WS 相同" autocomplete="new-password" style="flex:1" />
+                    <input type="password" id="conn-httptoken" data-secret="1" value="" placeholder="${proto.hasHttpAccessToken ? '已保存，留空不修改；输入新令牌可替换' : '留空 = 与 WS 相同'}" autocomplete="new-password" style="flex:1" />
                     <button class="btn btn-small" id="conn-httptoken-toggle" type="button">显示</button>
                   </div></div>
               </div>
               <div class="sl-adv-row">
-                <button class="btn btn-small" id="conn-autofill-btn" title="直接读连接组件的配置文件，把端点与令牌填好并立刻重连">自动读取配置</button>
+                <!-- 2026-12-04（第二批 B3 复核）：原实现 force:true 有意覆盖手填值
+                     （见下方注释），属设计而非 bug。这里只把作用域写清，避免用户
+                     以为会合并/保留自己填的内容。 -->
+                <button class="btn btn-small" id="conn-autofill-btn" title="以协议端配置文件为准覆盖上方手填的端点与令牌，并立刻重连（手填未保存的内容会丢失）">自动读取配置</button>
                 <button class="btn btn-small btn-primary" id="conn-save-btn" title="保存地址与令牌，并立刻用新地址重连">保存并重连</button>
-                <button class="btn btn-small" id="conn-test-btn" title="重新读一次状态">测试连接</button>
+                <!-- 2026-12-04（第二批 B3）：原按钮叫「测试连接」，紧邻「保存并重连」，
+                     但它实际只调 /api/status 读已保存连接的状态，不读上方表单里刚填的
+                     地址/令牌。改名并写清作用域，避免用户以为新填的值被测过。 -->
+                <button class="btn btn-small" id="conn-test-btn" title="刷新当前已保存连接的实时状态（不测试上方尚未保存的地址和令牌）">刷新状态</button>
                 <span class="sl-hint" id="conn-save-hint"></span>
               </div>
             </div>
@@ -846,9 +855,10 @@ async function connRecheck(btn) {
   // updateConnectionLive 会整卡重绘：开函数时取到的 note 会变成游离节点，
   // 后面写进去的状态提示静默丢失（R13 P2）。所有写入点现取现用。
   const noteEl = () => $('#conn-check-note');
-  const oldText = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '检测中…';
+  // 2026-12-12（P2-8）：原来写的是 btn.textContent = '检测中…' —— 文案一换，
+  // `.btn`（nowrap 自适应宽）从「重新检测」变成「检测中…」宽度不同，按钮连同
+  // 同一行的控件左右跳一下。改走 01-base.css:759 的加载态契约：原文案 + spinner。
+  qaBtnBusy(btn, true);
   try {
     let s = await api('/api/status').catch(() => null);
     if (!s) { const n0 = noteEl(); if (n0) n0.textContent = '读不到状态：后端没有应答。'; return; }
@@ -879,8 +889,7 @@ async function connRecheck(btn) {
       }
     }
   } finally {
-    btn.disabled = false;
-    btn.textContent = oldText;
+    qaBtnBusy(btn, false);
   }
 }
 
@@ -1327,9 +1336,21 @@ function connAutoApply(v, procData) {
   }
 }
 
+/** Y-1：只认明确有效的实例端口，绝不回退 5099 —— 多开时那是主实例的地址。 */
+function connWebuiPort() {
+  const a = Number(connWebuiPortCache);
+  if (Number.isInteger(a) && a > 0 && a < 65536) return a;
+  const b = Number(connOnboardCache?.webuiPort);
+  if (Number.isInteger(b) && b > 0 && b < 65536) return b;
+  return null;
+}
+
 /** 拉一次接入状态并刷新单卡。 */
 async function connLoadOnboard({ quiet = false } = {}) {
   const ob = await api('/api/protocol/onboard').catch(() => null);
+  // Y-1：ok:false / available:false 也可能带 webuiPort，先记端口再判可用性。
+  const p = Number(ob?.webuiPort);
+  if (Number.isInteger(p) && p > 0 && p < 65536) connWebuiPortCache = p;
   connOnboardCache = (ob && ob.available !== false) ? ob : null;
   connAutoApply(connLastV, connLastProcData);
   return ob;
@@ -1344,11 +1365,17 @@ async function connOpenConsole() {
       return r?.ok ? '已用默认浏览器打开它的控制台' : `没打开：${r?.error || '未知原因'}`;
     } catch { /* 落到复制 */ }
   }
+  // 多开时控制台端口跟着实例走（后端 /api/protocol/onboard 的 webuiPort）。
+  // Y-1（2026-12-11）：拿不到就明确提示"正在获取端口"，绝不回退 5099 ——
+  // 多实例下 5099 是主实例地址，粘过去就在操作别人的协议端。
+  const port = connWebuiPort();
+  if (!port) return '正在获取控制台端口，请稍后再试';
+  const consoleUrl = `http://localhost:${port}`;
   try {
-    await navigator.clipboard.writeText('http://localhost:5099');
+    await navigator.clipboard.writeText(consoleUrl);
     return '已复制控制台地址，粘贴到浏览器打开';
   } catch {
-    return '控制台地址：http://localhost:5099';
+    return `控制台地址：${consoleUrl}`;
   }
 }
 
@@ -1418,6 +1445,27 @@ async function connAutopilotRun(pw = '') {
   //  用户回头以为"什么都没发生"）。
   let failed = false;
   let reachedReady = false;
+  // 2026-12-06（P1）：自动推进里的**副作用动作**必须封顶。
+  // 旧实现 stage === 'stopped' 时每轮都 POST 一次 launch；协议端启动后立刻退出
+  // （node 损坏 / 端口冲突 / 配置错）会让 onboard 永远返回 stopped —— 30 轮 ×
+  // 1600ms ≈ 48 秒内连续拉起 30 次进程。can-inject / wrong-target 同理：每轮
+  // 都提交一次带密码的 connect，一直停在同阶段时会连续登录 / 注入最多 30 次。
+  // 这里按阶段记账：启动只允许成功发起 1 次；同一接入阶段最多 3 次、整轮最多 4 次。
+  // 超过就停下并保留可读原因，用户排查后可以再手动点一次（新的 autopilot 重新计数）。
+  //
+  // ⚠️ 启动后不能立刻用第二次 "stopped" 判定失败：慢机器 / 大包 / 杀软扫描时，
+  //    协议端从进程拉起到控制台可访问可能要十几秒，期间 onboard 一直回 stopped。
+  //    给 8 次（每次 1.6s ≈ 13s）宽限，仍然 stopped 才判“启动后一直没就绪”。
+  //    无论宽限多久，launch 本身只发一次，30 次启动风暴不会回来。
+  let launchTried = false;
+  let launchStoppedChecks = 0;
+  const LAUNCH_STOPPED_GRACE = 8;
+  const connectTriesByStage = Object.create(null);
+  let connectTried = 0;
+  // 注入请求本身要等登录 + 卸载旧号 + load + 再查状态，慢的时候单次就十几秒；
+  // 同一阶段 2 次太紧，给 3 次、整轮 4 次，并拉长两次注入之间的间隔。
+  const CONNECT_MAX_PER_STAGE = 3;
+  const CONNECT_MAX_TOTAL = 4;
   connAutoCancel = false;
   try {
     for (let i = 0; i < 30; i++) {
@@ -1430,13 +1478,36 @@ async function connAutopilotRun(pw = '') {
       }
       say('正在检查连接状态…');
       const s = await api('/api/protocol/onboard').catch(() => null);
+      // Y-1：失败响应也可能带本实例 webuiPort，先记下来供"打开/复制控制台"用。
+      const sp = Number(s?.webuiPort);
+      if (Number.isInteger(sp) && sp > 0 && sp < 65536) connWebuiPortCache = sp;
       if (!s || s.available === false) { say('读不到接入状态，后端没有应答'); failed = true; break; }
       connOnboardCache = s;
       connAutoApply(connLastV, connLastProcData);
 
       if (s.stage === 'ready') { reachedReady = true; break; }
 
+      // 只要离开 stopped（booting / 可接入 / …）就说明进程确实起来了；
+      // 宽限按“连续”计算，后续再掉回 stopped 重新给一轮，避免状态抖动误杀。
+      if (s.stage !== 'stopped') launchStoppedChecks = 0;
+
       if (s.stage === 'stopped') {
+        // 一次 autopilot 里只允许真正拉起一次。启动后进程若马上退出（node 损坏 /
+        // 端口冲突 / 配置错），继续每 1.6 秒重拉只会变成 launch storm，且覆盖掉
+        // 真正的失败原因。但“仍停在 stopped”也可能是正常慢启动：给一段宽限，
+        // 连续多次都没进入 booting 才判失败（期间只查状态，不再 launch）。
+        if (launchTried) {
+          launchStoppedChecks += 1;
+          if (launchStoppedChecks >= LAUNCH_STOPPED_GRACE) {
+            say('协议端启动后一直没就绪（连续检查仍停在未运行状态），已停止自动重试。请检查协议端目录 / 日志，或手动启动它。');
+            failed = true;
+            break;
+          }
+          say(`连接组件正在启动，等它就绪…（${launchStoppedChecks}/${LAUNCH_STOPPED_GRACE}）`);
+          await connSleep(1600);
+          continue;
+        }
+        launchTried = true;
         say('正在启动连接组件…');
         const r = await api('/api/protocol/process/launch', { method: 'POST', body: JSON.stringify({}) })
           .catch(() => null);
@@ -1456,12 +1527,24 @@ async function connAutopilotRun(pw = '') {
       }
 
       if (s.stage === 'can-inject' || s.stage === 'wrong-target') {
+        // 同一阶段连续多次没推进（例如注入后被立刻判定为 wrong-target、或
+        // 卸载旧号失败返回原阶段）就停：再点下去只是重复登录 / 注入。
+        const stageTries = (connectTriesByStage[s.stage] || 0) + 1;
+        const totalTries = connectTried + 1;
+        if (stageTries > CONNECT_MAX_PER_STAGE || totalTries > CONNECT_MAX_TOTAL) {
+          const stageHint = s.stage === 'wrong-target' ? '注入的 QQ 不是目标机器人号' : '一直停在待接入状态';
+          say(`已连续尝试接入但${stageHint}，已停止自动重试（避免重复登录 / 注入）。请检查 QQ 登录状态或协议端控制台。`);
+          failed = true;
+          break;
+        }
+        connectTriesByStage[s.stage] = stageTries;
+        connectTried = totalTries;
         say('正在把机器人接到 QQ 上…');
         await api('/api/protocol/onboard/connect', {
           method: 'POST',
           body: JSON.stringify({ password: pw })
         }).catch(() => null);
-        await connSleep(900);
+        await connSleep(1500);
         continue;
       }
 
@@ -1734,11 +1817,16 @@ function bindConnectionPage(box, v, appLogsData, procData) {
       const hint = $('#conn-proc-hint') || btn.parentElement?.querySelector('[data-console-hint]');
       const bridge = window.qqaDesktop?.openProtocolConsole;
       if (typeof bridge !== 'function') {
-        // 网页版没有桌面桥，退回复制地址。旧实现只从父元素的 [data-console-copy]
-        // 取地址 —— 协议端卡的结构里根本没有那个元素，于是**复制了空串**还提示
-        // "已复制"，用户粘贴出来是空的。这里兜底到协议端 WebUI 的默认地址
-        // （与 connOpenConsole 的剪贴板回退同一地址）。
-        const url = btn.parentElement?.querySelector('[data-console-copy]')?.dataset.consoleCopy || 'http://localhost:5099';
+        // 网页版没有桌面桥，退回复制地址。Y-1：优先用已缓存的本实例端口；
+        // 拿不到就提示"正在获取端口"，绝不拿写死的 5099 当兜底（多开串号）。
+        const port = connWebuiPort();
+        const raw = btn.parentElement?.querySelector('[data-console-copy]')?.dataset.consoleCopy || '';
+        const url = port ? `http://localhost:${port}`
+          : (raw && !/:5099\b/.test(raw) ? raw : '');
+        if (!url) {
+          if (hint) hint.textContent = '正在获取控制台端口，请稍后再试';
+          return;
+        }
         try {
           await navigator.clipboard.writeText(url);
           if (hint) hint.textContent = '已复制，粘贴到浏览器打开';
@@ -1761,8 +1849,17 @@ function bindConnectionPage(box, v, appLogsData, procData) {
   for (const btn of $$('[data-console-copy]')) {
     btn.addEventListener('click', async () => {
       const hint = btn.parentElement?.querySelector('[data-console-hint]');
+      // Y-1：有实例端口就用实例端口；没有时拒绝复制写死的 5099 死链。
+      const port = connWebuiPort();
+      const raw = btn.dataset.consoleCopy || '';
+      const url = port ? `http://localhost:${port}`
+        : (raw && !/:5099\b/.test(raw) ? raw : '');
+      if (!url) {
+        if (hint) hint.textContent = '正在获取控制台端口，请稍后再试';
+        return;
+      }
       try {
-        await navigator.clipboard.writeText(btn.dataset.consoleCopy || '');
+        await navigator.clipboard.writeText(url);
         if (hint) hint.textContent = '已复制';
       } catch {
         if (hint) hint.textContent = '复制失败，请手动选中地址';
@@ -1821,8 +1918,8 @@ function bindConnectionPage(box, v, appLogsData, procData) {
     const hint = $('#conn-save-hint');
     const wsUrl = String($('#conn-wsurl')?.value || '').trim();
     const httpUrl = String($('#conn-httpurl')?.value || '').trim();
-    const wsToken = String($('#conn-wstoken')?.value || '').trim();
-    const httpToken = String($('#conn-httptoken')?.value || '').trim();
+    const wsToken = cleanSecretValue($('#conn-wstoken')?.value);
+    const httpToken = cleanSecretValue($('#conn-httptoken')?.value);
     if (!wsUrl || !httpUrl) {
       if (hint) hint.textContent = '两个地址都要填（默认 ws://127.0.0.1:3001 与 http://127.0.0.1:3000）';
       return;
@@ -1870,11 +1967,13 @@ function bindConnectionPage(box, v, appLogsData, procData) {
         // 并保留 note。
         updateConnectionLive(nv, connLogsCache, connLastProcData || connProcCache, true);
         if (hint) {
-          hint.textContent = nv.connected
+          // 2026-12-04（第二批 B3）：明确"这是已保存配置的状态"，不让人误以为刚填的值被测过
+          const savedNote = '（已保存配置）';
+          hint.textContent = (nv.connected
             ? `✓ 已连上（${nv.nick || '机器人'}）`
             : (nv.portOpen
               ? '端口是通的，但 OneBot 还没连上 —— 多半是令牌不一致，或机器人 QQ 还没登录'
-              : `端口没监听：${nv.proto.wsUrl || '（未设置）'} —— 确认协议端在运行、端口没填错`);
+              : `端口没监听：${nv.proto.wsUrl || '（未设置）'} —— 确认协议端在运行、端口没填错`)) + savedNote;
         }
       }
     } finally {
@@ -1887,6 +1986,14 @@ function bindConnectionPage(box, v, appLogsData, procData) {
     const btn = $(btnId);
     const inp = $(inputId);
     if (!btn || !inp) return;
+    inp.addEventListener('input', () => {
+      const before = String(inp.value || '');
+      const cleaned = cleanSecretValue(before);
+      if (cleaned === before) return;
+      const pos = inp.selectionStart ?? cleaned.length;
+      inp.value = cleaned;
+      try { inp.setSelectionRange(Math.max(0, pos - 6), Math.max(0, pos - 6)); } catch { /* ignore */ }
+    });
     btn.addEventListener('click', async () => {
       // P3：请求期间锁按钮 —— 两次点击会并发读令牌、互相覆盖显示态。
       qaBtnBusy(btn, true);
@@ -1900,9 +2007,12 @@ function bindConnectionPage(box, v, appLogsData, procData) {
             const r = await api(`/api/onebot-token?which=${which}`);
             real = String((r && r.token) || '');
           } catch { /* 读不到明文也不能吞掉用户输入：只切类型 */ }
-          const current = inp.value || '';
+          const current = cleanSecretValue(inp.value);
           inp.type = 'password';
-          if (real && current === real) inp.value = '******';
+          if (real && current === real) {
+            inp.value = '';
+            inp.placeholder = '已保存，留空不修改';
+          }
           btn.dataset.on = '0';
           btn.textContent = '显示';
           return;
@@ -1911,9 +2021,10 @@ function bindConnectionPage(box, v, appLogsData, procData) {
           const r = await api(`/api/onebot-token?which=${which}`);
           const real = String((r && r.token) || '');
           // 已经填了新明文就别用服务端旧令牌覆盖（"隐藏后再次显示"同样是这个场景）
-          const current = inp.value || '';
-          if (!current || current === '******') inp.value = real;
+          const current = cleanSecretValue(inp.value);
+          if (!current) inp.value = real;
           inp.type = 'text';
+          inp.placeholder = real ? '已保存，留空不修改' : '（无）';
           btn.dataset.on = '1';
           btn.textContent = '隐藏';
         } catch (e) {

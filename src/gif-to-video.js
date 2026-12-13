@@ -70,10 +70,13 @@ function runOk(cmd, args, timeoutMs = 30000) {
 let _ffmpeg = null;
 let _checked = false;
 let _checkedAt = 0;
+let _probePromise = null;   // 正在探测：并发 GIF 共用同一次结果，避免"探测中"被当成"没有"
 const FFMPEG_RETRY_MS = 60000;
 async function findFfmpeg() {
   if (_checked && _ffmpeg) return _ffmpeg;
+  if (_probePromise) return _probePromise;
   if (_checked && withinWindow(_checkedAt, FFMPEG_RETRY_MS)) return _ffmpeg;
+  _probePromise = (async () => {
   _checked = true;
   _checkedAt = Date.now();
   _ffmpeg = null;
@@ -82,6 +85,8 @@ async function findFfmpeg() {
     if (await runOk(name, ['-version'], 5000)) { _ffmpeg = name; break; }
   }
   return _ffmpeg;
+  })();
+  try { return await _probePromise; } finally { _probePromise = null; }
 }
 
 /** 测试用：清空探测缓存。 */
@@ -89,6 +94,7 @@ export function __resetFfmpegCache() {
   _ffmpeg = null;
   _checked = false;
   _checkedAt = 0;
+  _probePromise = null;
 }
 
 /** 这段字节是 GIF 吗（魔数 GIF87a / GIF89a）。 */

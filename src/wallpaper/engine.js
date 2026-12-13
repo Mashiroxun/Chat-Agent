@@ -19,6 +19,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { getConfig } from '../config.js';
 import { detectInstall, scanWallpapers, readCurrent, openWallpaper, nextWallpaper, runControl, isRunning, searchWallpapers, formatEntry, isSafeRating } from './we-control.js';
 
 const DEFAULTS = {
@@ -39,7 +40,7 @@ function clamp(n, min, max) {
 function cfg() {
   const raw = readConfig() || {};
   return {
-    executable: String(raw.executable ?? '').trim(),
+    executable: String(raw.executable || getConfig()?.wallpaperEngineDir || '').trim(),
     sendPreview: raw.sendPreview !== false,
     previewRating: raw.previewRating === 'all' ? 'all' : 'safe',
     maxList: clamp(Number(raw.maxList) || DEFAULTS.maxList, 5, 60),

@@ -16,7 +16,10 @@ const orchestrator = fs.readFileSync('src/orchestrator.js', 'utf8');
 const { OneBotClient, cqStringToSegments } = await import('../src/onebot.js');
 
 test('入站去重键带 chatKey，不再只用 message_id', () => {
-  assert.match(app, /const chat = event\.group_id != null/);
+  // 2026-12-06：chatKey 统一由 inboundChatKey 计算（群临时会话按 private:<user>，
+  // 不能因为带 group_id 就与同群普通消息混用命名空间）。
+  assert.match(app, /export function inboundChatKey\(event\)/);
+  assert.match(app, /const chat = inboundChatKey\(event\)/);
   assert.match(app, /\$\{chat\}:\$\{event\.message_id\}/);
 });
 
@@ -26,7 +29,7 @@ test('入库抛错时撤销“已见过”标记，允许协议端重发', () =>
 });
 
 test('引用消息校验归属当前会话', () => {
-  assert.match(app, /function quoteOwnershipMismatch\(msg, kind, id\)/);
+  assert.match(app, /export function quoteOwnershipMismatch\(msg, kind, id, selfId = ''\)/);
   assert.match(app, /resolveReply: \(mid\) => resolveReply\(mid, kind, id\)/);
 });
 
@@ -48,6 +51,17 @@ test('sendPoke：超时（可能已送达）不再换 action 补拍', async () =
   };
   await assert.rejects(() => c.sendPoke('group', '1', '2'), /超时/);
   assert.equal(calls, 1, '超时后不能再调 send_poke');
+});
+
+test('sendPoke：HTTP 200 非 JSON（动作可能已生效）也不换 action 补拍', async () => {
+  let calls = 0;
+  const c = new OneBotClient({ wsUrl: 'ws://x', httpUrl: 'http://x' });
+  c.call = async () => {
+    calls += 1;
+    throw new Error('OneBot group_poke 响应不是合法 JSON（HTTP 200）');
+  };
+  await assert.rejects(() => c.sendPoke('group', '1', '2'), /合法 JSON/);
+  assert.equal(calls, 1, '响应坏了也不能再发一次拍一拍');
 });
 
 test('sendPoke：确定性拒绝时仍回退 send_poke', async () => {

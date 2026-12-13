@@ -48,15 +48,20 @@ function proposalFor(rel, hunks, verifyPlan = [{ verifier: 'syntax' }, { verifie
 
 test.after(() => { try { fs.rmSync(TMP, { recursive: true, force: true }); } catch { /* ignore */ } });
 
-// ── T0 收口：备份目录段必须共享 rollback 的 safeDir 回退 ─────────────────
-test('forge.upgrade-install 备份段回退到 safeDir，与 rollback 逐行同口径', () => {
+// ── T0 收口：备份根按 kind + safeDir 隔离（2026-12-06 审计 P2-3）──
+test('forge 备份根包含 kind/safeDir，rollback 不再按 manifest.id 共享目录', () => {
   const src = fs.readFileSync(path.join(APP, 'src/harness/forge/index.js'), 'utf8');
   const upgrade = src.slice(src.indexOf("'forge.upgrade-install'"), src.indexOf("'forge.rollback'"));
   const rollback = src.slice(src.indexOf("'forge.rollback'"));
-  assert.match(upgrade, /const backupSeg = installedDirName\(String\(tm\.manifest\.id\)\) \|\| safeDir;/,
-    '备份段非法 manifest.id 时必须回落已校验的 safeDir（不能落 backups/ 根，也不能用草稿 id）');
-  assert.match(rollback, /installedDirName\(rawManifestId\) \|\| safeDir/, 'rollback 仍是同口径');
-  assert.equal(/backupSeg[^\n]*sanitizeDraftId/.test(upgrade), false, '不得再回退到草稿 id');
+  assert.match(upgrade, /'backups', kind, safeDir/,
+    'upgrade-install 备份必须落在 backups/<kind>/<safeDir>/');
+  assert.match(upgrade, /pruneBackups\(backupRoot/,
+    '只清理当前 kind/safeDir 的备份');
+  assert.match(rollback, /'backups', kind, safeDir/,
+    'rollback 必须从同一 kind/safeDir 备份根找');
+  assert.match(rollback, /String\(m\.manifest\.id\) !== targetManifestId/,
+    '候选备份的 manifest.id 必须与目标一致');
+  assert.equal(/backupSeg/.test(upgrade), false, '不得再使用 backups/<manifest.id> 的旧布局');
 });
 
 // ── P2-1 危险规则漂移 ───────────────────────────────────────────────────

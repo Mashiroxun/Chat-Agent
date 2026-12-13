@@ -22,6 +22,7 @@
 // 页面状态放模块级：切换子模块不重建 DOM 时也能记住对话历史
 const doctorState = {
   sub: 'checkup',     // 当前子模块：'checkup'（自检系统）| 'chat'（对话审查）| 'forge'（自创扩展）
+  subPulse: false,    // 用户切子页签时给内容体挂一次入场（数据刷新不播）
   report: null,       // 最近一次体检单
   available: null,    // null=未探测 true/false=插件是否启用
   loading: false,     // 正在拉体检单
@@ -749,9 +750,17 @@ function switchDoctorSub(id) {
   if (!DOCTOR_SUBS.some((s) => s.id === id)) return;
   if (doctorState.sub === id) return;
   doctorState.sub = id;
+  doctorState.subPulse = true;   // 切页签时内容体走一次 150ms 轻入场
   renderDoctorPage();
-  // 切到对话审查时把光标放进输入框（最常见的下一步动作就是打字）
-  if (id === 'chat') $('#doctor-q')?.focus();
+  if (id === 'chat') {
+    // 切到对话审查时把光标放进输入框（最常见的下一步动作就是打字）
+    $('#doctor-q')?.focus();
+  } else {
+    // 其它页签重建后把焦点还给新页签，键盘用户不会掉回 body
+    const next = [...document.querySelectorAll('#view-harness .doctor-sub')]
+      .find((b) => b.dataset.sub === id);
+    next?.focus({ preventScroll: true });
+  }
   // 切到自创扩展时要拉一次状态（那是另一个插件的，不能靠体检单的数据）
   // ⚠️ 2026-10-22 修：原来只在 available === null（从没探测过）时才拉 —— 于是
   //    "第一次进来"之后每次进来都停在旧快照上。从市场装完跳过来、或手动切过来看
@@ -863,14 +872,15 @@ async function refreshInBackground(loader, sub = '', label = '') {
  *
  * 错误处理：
  *   - 插件未安装 → 后端 404，api() 抛 Error，弹 qaAlert 提示去市场安装
- *   - 后端瞬时失败 → 按钮文字恢复原状（orig），用户可重试
+ *   - 后端瞬时失败 → 按钮退出加载态（qaBtnBusy(false)），用户可重试
  *   - 后端 enable 后 activate 回调可能异步完成 —— 交由调用方的 afterEnable 重探
  */
 async function enablePluginInline(pluginId, btn, afterEnable) {
   if (!btn) return;
-  const orig = btn.textContent;
-  btn.disabled = true;
-  btn.textContent = '启用中…';
+  // 2026-12-12（P2-8）：原来把文案换成「启用中…」，失败再换回来。改走 01-base.css
+  // 的加载态契约（原文案 + spinner）—— 成功后 afterEnable() 通常会重画整块，
+  // 旧节点直接离线；失败路径才需要在这里复位。
+  qaBtnBusy(btn, true);
   try {
     await api(`/api/skills/${encodeURIComponent(pluginId)}`, {
       method: 'POST',
@@ -878,8 +888,7 @@ async function enablePluginInline(pluginId, btn, afterEnable) {
     });
     if (afterEnable) await afterEnable();
   } catch (e) {
-    btn.disabled = false;
-    btn.textContent = orig;
+    qaBtnBusy(btn, false);
     qaAlert(`启用失败：${e.message}\n\n如果 ${pluginId} 没装，请去「扩展 → 插件下载」装好再回来。`);
   }
 }
@@ -900,6 +909,8 @@ function doctorHeaderHint(sub) {
 function renderDoctorPage() {
   const box = $('#harness-page');
   if (!box) return;
+  const subPulse = !!doctorState.subPulse;
+  doctorState.subPulse = false;
 
   // 2026-11-25 修（#21）：非轮询路径的收尾重绘（中止/归档/删除完成、保存模型设置、
   // 白名单改动等）没有设 pendingScroll —— 重建 DOM 后 scrollTop 归零，对话流跳回顶部
@@ -932,13 +943,20 @@ function renderDoctorPage() {
   // 整页只剩一句"插件未启用"、子页签全没了 —— 后果是**关掉 self-doctor 就连
   // 自创扩展也进不去**，哪怕它好好开着。一个模块的依赖不该锁死另一个模块。
   // 现在改成：外壳always 渲染，每个模块自己处理"我的依赖没开"。
+  // 2026-12-08：整页重绘（切页签 / 数据回来）会换掉页签和对话输入框节点；
+  // 记住当前焦点是否在页签 / 输入框上，重绘完成后还回去，键盘用户不会掉回 body。
+  const activeEl = document.activeElement;
+  const focusSub = activeEl?.classList?.contains('doctor-sub') ? activeEl.dataset.sub : '';
+  const chatFocus = activeEl?.id === 'doctor-q'
+    ? { start: activeEl.selectionStart, end: activeEl.selectionEnd }
+    : null;
   box.innerHTML = `
     <div class="usage-wrap${doctorState.sub === 'fix' ? ' is-fix' : ''}">
       <div class="usage-head">
         <h2>自检</h2>
         <div class="usage-days">
           <button class="btn btn-small" id="doctor-model-btn">模型设置</button>
-          <button class="btn btn-small" id="doctor-rescan-btn"${doctorState.running ? ' disabled' : ''}>${doctorState.running ? '扫描中…' : '重新扫描'}</button>
+          <button class="btn btn-small${doctorState.running ? ' is-busy' : ''}" id="doctor-rescan-btn"${doctorState.running ? ' disabled' : ''}>${doctorState.running ? '扫描中…' : '重新扫描'}</button>
         </div>
       </div>
 
@@ -949,9 +967,9 @@ function renderDoctorPage() {
             <span class="ds-icon">${s.icon}</span>${s.label}
           </button>`).join('')}
       </div>
-      <div class="hint" style="margin-bottom:12px">${doctorHeaderHint(sub)}</div>
+      <div class="hint${subPulse ? ' qa-doctor-switch' : ''}" style="margin-bottom:12px">${doctorHeaderHint(sub)}</div>
 
-      <div class="doctor-sub-body" id="doctor-sub-body">
+      <div class="doctor-sub-body${subPulse ? ' qa-doctor-switch' : ''}" id="doctor-sub-body">
         ${renderDoctorSubBody()}
       </div>
     </div>`;
@@ -1024,6 +1042,22 @@ function renderDoctorPage() {
   else if (doctorState.sub === 'fix') bindFixEvents(box);
   else if (doctorState.sub === 'orders') bindOrdersEvents(box);
   else bindCheckupEvents(box);
+
+  // 重绘后把焦点还给新页签 / 对话输入框（见函数顶部的 focusSub / chatFocus）。
+  if (chatFocus) {
+    const ta = box.querySelector('#doctor-q');
+    if (ta) {
+      try {
+        ta.focus({ preventScroll: true });
+        if (Number.isInteger(chatFocus.start) && Number.isInteger(chatFocus.end)) {
+          ta.setSelectionRange(chatFocus.start, chatFocus.end);
+        }
+      } catch { /* 非致命 */ }
+    }
+  } else if (focusSub) {
+    const next = [...box.querySelectorAll('.doctor-sub')].find((b) => b.dataset.sub === focusSub);
+    next?.focus({ preventScroll: true });
+  }
 }
 
 /**
@@ -1803,13 +1837,24 @@ function renderFixModule() {
     // 「下载 → 已安装」），老文案指的路已经不存在 → 用户被卡死在"开关够不着"。
     // 开关（config.skills['self-fix'].fixEnabled）直接在本页给一个开启按钮，
     // 走 POST /api/config 即时生效（cfg() 每次读活配置，无需重启）。
+    //
+    // 2026-12-04（C2）：「送去修复 / 生成修复提案」会把诊断写进 f.seed 再切到本页，
+    //   但开关关着时原实现只渲染一句"开关是关的"——用户刚花一次模型调用拿到的
+    //   诊断在目标页完全看不到，开启后还得再点一次提案。现在把带入的诊断摘要
+    //   显式展示出来，并把按钮改成「开启并生成提案」，开启成功即自动续跑。
+    const seeded = !!(f.seed && (f.seed.question || f.seed.answer));
     return `<div class="empty-hint"><b>自动修复开关是关的</b>。</div>
+      ${seeded ? `
+      <div class="fix-note" style="margin-top:10px">
+        <div class="fix-lbl">已带入的诊断（开启后会自动生成提案，不用再点一次）</div>
+        <div style="white-space:pre-wrap;font-size:12.5px;line-height:1.6;max-height:120px;overflow:auto;margin-top:4px">${esc(String(f.seed.question || f.seed.answer || '').slice(0, 500))}</div>
+      </div>` : ''}
       <div class="hint" style="margin-top:10px;text-align:center">
         这是刻意的第一道闸：关着的时候，「对话审查」保持纯只读，这个模块的所有写能力都不可达。<br />
         它现在是<b>软件自带功能</b>（不再走插件列表），直接点下面的按钮开启即可。打开后仍然有两道人工闸拦着。
       </div>
       <div style="display:flex;gap:8px;margin:12px auto 0;justify-content:center">
-        <button class="btn btn-small btn-primary" id="fix-switch-btn">开启自动修复</button>
+        <button class="btn btn-small btn-primary" id="fix-switch-btn">${seeded ? '开启并生成提案' : '开启自动修复'}</button>
         <button class="btn btn-small" id="fix-retry-btn">已开启，重新检测</button>
       </div>`;
   }
@@ -1944,10 +1989,18 @@ function renderFixProposal(rec) {
   const noChange = rec.noChange === true || !(rec.proposal?.changes || []).length;
   const vById = new Map((f.verifiers || []).map((v) => [v.id, v]));
 
+  // 2026-12-04（审查遗漏项 #2）：原来只有第一份 diff 带 open，其余全折叠，而
+  //   「批准并应用」就紧贴在下方、没有任何"还有 N 份未查看"的提示 —— 闸① 自称
+  //   "你批准前，一个字节都没写"，实际可以只看第一份就批准 5 个文件的改动。
+  //   改成默认全部展开（改动本来就是让人看的），并在多文件时要求显式勾选核对。
+  const coreCount = preview.filter((p) => String(p.level) === 'L1').length;
+  const approveLabel = preview.length
+    ? `批准并应用（${preview.length} 个文件${coreCount ? `，含 ${coreCount} 个核心` : ''}）`
+    : '批准并应用（写暂存区）';
   const changes = preview.length
     ? preview.map((p, i) => {
       const lv = FIX_LEVEL_META[p.level] || FIX_LEVEL_META.L1;
-      return `<details class="fix-diff"${i === 0 ? ' open' : ''}>
+      return `<details class="fix-diff" open>
         <summary>
           <span class="fix-lvl ${lv.cls}" title="${esc(lv.tip)}">${esc(lv.label)}</span>
           <code>${esc(p.scope === 'data' ? 'data:' : '')}${esc(p.path)}</code>
@@ -1967,6 +2020,11 @@ function renderFixProposal(rec) {
   return `<div class="fix-sec">
     <div class="fix-sec-h">提案（闸①：你批准前，一个字节都没写）</div>
     ${changes}
+    ${preview.length > 1 ? `
+    <label class="fix-ack" style="display:flex;align-items:center;gap:8px;margin:10px 0;font-size:12.5px">
+      <input type="checkbox" id="fix-ack-all" />
+      <span>已核对全部 <b>${preview.length}</b> 份改动${coreCount ? `（含 <b>${coreCount}</b> 个核心文件）` : ''}</span>
+    </label>` : ''}
     <div class="fix-row" style="margin-top:10px">
       <span class="fix-lbl-inline">验证计划</span>
       ${plan.length ? plan.map((p) => {
@@ -1986,8 +2044,8 @@ function renderFixProposal(rec) {
         <button class="btn btn-small" id="fix-discard-top-btn"${f.busy ? ' disabled' : ''}>驳回并丢弃</button>
       </div>` : `
       <div class="fix-actions">
-        <button class="btn btn-primary btn-small" id="fix-approve-btn"${f.busy ? ' disabled' : ''}>
-          ${f.busy === 'apply' ? '写入暂存区…' : '批准并应用（写暂存区）'}</button>
+        <button class="btn btn-primary btn-small" id="fix-approve-btn"${(f.busy || preview.length > 1) ? ' disabled' : ''}>
+          ${f.busy === 'apply' ? '写入暂存区…' : approveLabel}</button>
         <button class="btn btn-small" id="fix-repropose-btn"${f.busy ? ' disabled' : ''}>按补充要求重提</button>
         <button class="btn btn-small" id="fix-discard-top-btn"${f.busy ? ' disabled' : ''}>驳回并丢弃</button>
       </div>`}
@@ -2171,9 +2229,9 @@ function bindFixEvents(box) {
   // 而内置模块不再有那个面板，所以这里直连 POST /api/config。
   $('#fix-switch-btn')?.addEventListener('click', async () => {
     const btn = $('#fix-switch-btn');
-    const orig = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '开启中…';
+    // 2026-12-12（P2-8）：原来把文案换成「开启中…」，失败再换回来。改走 01-base.css
+    // 的加载态契约（原文案 + spinner）—— 成功后 renderDoctorPage() 会重画整页。
+    qaBtnBusy(btn, true);
     try {
       await api('/api/config', {
         method: 'POST',
@@ -2185,9 +2243,13 @@ function bindFixEvents(box) {
       // 可盘上其实有历史工单。loadFixList 内部第一句就是 loadFixStatus。
       await loadFixList({ force: true });
       renderDoctorPage();
+      // 2026-12-04（C2）：如果是带着诊断跳过来的，开启后直接续跑提案 ——
+      //   否则用户还得在刚出现的表单里再点一次「生成修复提案」。
+      if (f.seed && (f.seed.question || f.seed.answer)) {
+        await runFixPropose();
+      }
     } catch (e) {
-      btn.disabled = false;
-      btn.textContent = orig;
+      qaBtnBusy(btn, false);
       qaAlert(`开启失败：${e?.message || e}`);
     }
   });
@@ -2211,6 +2273,12 @@ function bindFixEvents(box) {
   });
 
   $('#fix-propose-btn')?.addEventListener('click', () => runFixPropose());
+  // 2026-12-04（审查遗漏项 #2）：多文件提案的批准前置 —— 勾选「已核对全部改动」
+  //   才解锁按钮。重绘后勾选会丢失、按钮回到 disabled，是安全侧默认，符合预期。
+  $('#fix-ack-all')?.addEventListener('change', (e) => {
+    const btn = $('#fix-approve-btn');
+    if (btn) btn.disabled = f.busy ? true : !e.target.checked;
+  });
   $('#fix-approve-btn')?.addEventListener('click', () => runFixApply());
   $('#fix-archive-btn')?.addEventListener('click', () => runFixArchive());
   $('#fix-repropose-btn')?.addEventListener('click', () => runFixRework());
@@ -2228,6 +2296,10 @@ function bindFixEvents(box) {
       const id = el.getAttribute('data-fix-open');
       if (!id) return;
       f.selected = id;
+      // 2026-12-06：详情返回前右侧不能继续显示上一条工单的面板，否则动作按钮
+      // 会看着 A 却按 B 执行。先清空详情并重绘成"读取中…"，等 loadFixDetail 回填。
+      f.detail = null;
+      renderDoctorPage();
       refreshInBackground(() => loadFixDetail(id), '', '修复工单详情');
     });
   });
@@ -2274,10 +2346,19 @@ async function loadFixList({ force = false } = {}) {
       if (!f.selected && f.records.length) {
         f.selected = f.records[0].id;
         await loadFixDetail(f.selected);
+      } else if (!f.records.length) {
+        // 列表空了（最后一条被丢弃/删除）：右侧不能再留着已删除工单的详情，
+        // 否则用户会对着一个已不存在的提案点动作。
+        // 2026-12-06（回归复查）：还要作废在途详情请求 —— 只清 f.detail 不推进
+        // detailSeq 时，先前发出的 loadFixDetail 晚到仍会把已删除工单写回右侧。
+        f.detailSeq = (f.detailSeq || 0) + 1;
+        f.detail = null;
+        f.proposalToken = '';
       }
     } else {
       f.records = [];
       f.selected = '';
+      f.detailSeq = (f.detailSeq || 0) + 1;
       f.detail = null;
     }
   } catch (e) {
@@ -2306,6 +2387,25 @@ async function loadFixDetail(fixId) {
     if (seq !== f.detailSeq) return;
     f.detail = { ok: false, error: e?.message || String(e) };
   }
+}
+
+/**
+ * 闸②动作的工单目标校验（2026-12-06）。
+ *
+ * 背景：点左侧工单 B 后 f.selected 立刻变成 B，但详情请求返回前右侧仍渲染 A 的
+ * 面板。动作函数若直接读 f.selected，就会出现"看着 A、操作 B"（批准/落地/回滚/
+ * 删除尤其危险）。这里要求**当前详情记录的 id 必须等于 f.selected**，否则拒绝。
+ */
+function fixActionId(f) {
+  const shown = String(f.detail?.record?.id || '');
+  if (!shown || shown !== String(f.selected || '')) {
+    f.error = shown
+      ? '工单详情还在加载/已切换，请等右侧详情刷新后再操作'
+      : '先选一条修复工单，等详情加载完成再操作';
+    renderDoctorPage();
+    return '';
+  }
+  return shown;
 }
 
 async function runFixPropose() {
@@ -2340,7 +2440,7 @@ async function runFixPropose() {
     f.proposalToken = '';
     f.selected = d.fixId;
     await loadFixList({ force: true });
-    await loadFixDetail(d.fixId);
+    if (String(f.selected || '') === String(d.fixId)) await loadFixDetail(d.fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2357,8 +2457,8 @@ async function runFixApply() {
   // ⚠️ 2026-11-20 修（P1）：一次"批准并应用"全程只认一个工单。approve 与 apply
   //    之间隔着网络往返，期间用户点左侧另一条工单会改掉 f.selected ——
   //    结果票据是按 A 换的，真正写盘却按 B 发（要么报错，要么批错工单）。
-  const fixId = f.selected;
-  if (!fixId) { f.error = '先选一条修复工单'; renderDoctorPage(); return; }
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.note = $('#fix-note')?.value ?? f.note;
   f.error = '';   // 每次动作开始先清旧错误（错误条"保留至下一次操作"）
   f.busy = 'apply';
@@ -2384,7 +2484,7 @@ async function runFixApply() {
     //    表现为"点了没反应"（同族动作一并按此处理）。
     if (!d.ok) { f.error = d.error || '应用失败'; return; }
     await loadFixList({ force: true });
-    await loadFixDetail(fixId);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2396,18 +2496,20 @@ async function runFixApply() {
 async function runFixVerify() {
   const f = doctorState.fix;
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'verify';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/verify', {
-      method: 'POST', body: JSON.stringify({ fixId: f.selected }),
+      method: 'POST', body: JSON.stringify({ fixId }),
       timeoutMs: 200000   // 沙箱真跑可能跑到 verifyTimeoutSec × 验证器个数
     });
     if (!d.ok) { f.error = d.error || '验证失败'; return; }   // 失败即返回：错误不能被列表刷新吞掉
     if (d.converged) f.rerunHint = '连续两轮失败项相同 → 已触发收敛保护，建议直接看产物决定。';
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2419,16 +2521,18 @@ async function runFixVerify() {
 async function runFixRerun() {
   const f = doctorState.fix;
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'rerun';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/rerun', {
-      method: 'POST', body: JSON.stringify({ fixId: f.selected }), timeoutMs: 200000
+      method: 'POST', body: JSON.stringify({ fixId }), timeoutMs: 200000
     });
     if (!d.ok) { f.error = d.error || '重跑失败'; return; }   // 失败即返回：错误不能被列表刷新吞掉
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2440,17 +2544,19 @@ async function runFixRerun() {
 async function runFixCommit() {
   const f = doctorState.fix;
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'commit';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/commit', {
-      method: 'POST', body: JSON.stringify({ fixId: f.selected }), timeoutMs: 60000
+      method: 'POST', body: JSON.stringify({ fixId }), timeoutMs: 60000
     });
     if (!d.ok) { f.error = d.error || '落地失败'; return; }   // 失败即返回：错误不能被列表刷新吞掉
     if (d.needsRestart) f.rerunHint = '含核心代码改动，需要重启应用才生效。';
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2462,16 +2568,18 @@ async function runFixCommit() {
 async function runFixRollback() {
   const f = doctorState.fix;
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'rollback';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/rollback', {
-      method: 'POST', body: JSON.stringify({ fixId: f.selected }), timeoutMs: 60000
+      method: 'POST', body: JSON.stringify({ fixId }), timeoutMs: 60000
     });
     if (!d.ok) { f.error = d.error || '回滚失败'; return; }   // 失败即返回：错误不能被列表刷新吞掉
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2486,16 +2594,18 @@ async function runFixDiscard() {
   f.discardReason = reason;
   if (!reason) { f.error = '丢弃请写清理由 —— "不采纳"比"采纳"信息量大得多'; renderDoctorPage(); return; }
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'discard';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/discard', {
-      method: 'POST', body: JSON.stringify({ fixId: f.selected, reason }), timeoutMs: 30000
+      method: 'POST', body: JSON.stringify({ fixId, reason }), timeoutMs: 30000
     });
     if (!d.ok) { f.error = d.error || '丢弃失败'; return; }   // 失败即返回：错误不能被列表刷新吞掉
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2514,18 +2624,20 @@ async function runFixDiscard() {
 async function runFixArchive() {
   const f = doctorState.fix;
   if (f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.error = '';
   f.busy = 'discard';
   renderDoctorPage();
   try {
     const d = await api('/api/fix/discard', {
       method: 'POST',
-      body: JSON.stringify({ fixId: f.selected, reason: '归档：判定为无需代码修复（配置/使用问题），一键结单' }),
+      body: JSON.stringify({ fixId, reason: '归档：判定为无需代码修复（配置/使用问题），一键结单' }),
       timeoutMs: 30000
     });
     if (!d.ok) { f.error = d.error || '归档失败'; return; }
     await loadFixList({ force: true });
-    await loadFixDetail(f.selected);
+    if (String(f.selected || '') === String(fixId)) await loadFixDetail(fixId);
   } catch (e) {
     f.error = e?.message || String(e);
   } finally {
@@ -2543,6 +2655,7 @@ async function runFixRework() {
   const f = doctorState.fix;
   const rec = f.detail?.record;
   if (!rec) return;
+  if (!fixActionId(f)) return;
   const reason = ($('#fix-discard-reason')?.value || f.discardReason || '').trim();
   const fails = (f.detail?.verify?.rounds || []).slice(-1)[0]?.verify?.items || [];
   const failText = fails.filter((i) => i.status !== 'pass')
@@ -2571,7 +2684,9 @@ async function runFixExport(format) {
   // 2026-11-25 修（#28）：把 exporting 并入 busy 互斥体系 —— 原来导出期间 f.busy 是空的，
   // 删除（只判 f.busy）与切工单（同样只判 f.busy）可以并发触发：删除先完成则导出报
   // "接口不存在"，或者下载一份已删除工单的报告。
-  if (!f.selected || f.exporting || f.busy) return;
+  if (f.exporting || f.busy) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   f.exporting = true;
   f.busy = 'export';
   f.error = '';
@@ -2580,14 +2695,21 @@ async function runFixExport(format) {
     const res = await fetch('/api/fix/export', {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-console-token': CONSOLE_AUTH_TOKEN || CONSOLE_MARKER },
-      body: JSON.stringify({ fixId: f.selected, format })
+      body: JSON.stringify({ fixId, format })
     });
     if (format === 'docx') {
       if (!res.ok) throw new Error(httpStatusText(res.status));
+      // 2026-12-06：后端 provider 不可用/只支持 Markdown 时会 HTTP 200 返回 JSON。
+      // 旧实现只查 res.ok，把这段 JSON 存成 .docx（用户拿到损坏文件还以为导出成功）。
+      const ct = String(res.headers.get('content-type') || '');
+      if (!/application\/vnd\.openxmlformats-officedocument\.wordprocessingml\.document/i.test(ct)) {
+        const d = await res.json().catch(() => ({}));
+        throw new Error(d?.error || (d?.ok === true && d?.markdown ? '服务端只能导出 Markdown，请改用「导出 Markdown」' : '服务端返回的不是 docx'));
+      }
       const blob = await res.blob();
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = `修复报告-${f.selected}.docx`;
+      a.download = `修复报告-${fixId}.docx`;
       document.body.appendChild(a);
       a.click();
       setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 3000);
@@ -2597,7 +2719,7 @@ async function runFixExport(format) {
       const blob = new Blob([d.markdown || ''], { type: 'text/markdown;charset=utf-8' });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
-      a.download = d.filename || `修复报告-${f.selected}.md`;
+      a.download = d.filename || `修复报告-${fixId}.md`;
       document.body.appendChild(a);
       a.click();
       setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 3000);
@@ -2615,6 +2737,8 @@ async function runFixDelete() {
   const f = doctorState.fix;
   const rec = f.detail?.record;
   if (!rec) return;
+  const fixId = fixActionId(f);
+  if (!fixId) return;
   // 有快照时必须单独确认 —— 删掉就永久失去回滚能力，这是不可逆动作
   // ⚠️（2026-10-10 r86 修 P1）原生 window.confirm 在 frame:false + transparent
   //    的无边框窗里会**阻塞渲染进程**，拖长主进程看门狗心跳（可能被判 hung 重建窗口），
@@ -2646,7 +2770,7 @@ async function runFixDelete() {
   try {
     const d = await api('/api/fix', {
       method: 'DELETE',
-      body: JSON.stringify({ fixId: f.selected, deleteSnapshot }),
+      body: JSON.stringify({ fixId, deleteSnapshot }),
       timeoutMs: 30000
     });
     if (!d.ok) f.error = d.error || '删除失败';
@@ -2708,6 +2832,12 @@ function renderForgeInstallBanner() {
         <span class="fib-step${gateOk && !f.adapting ? ' is-now' : ''}">③ 你确认后写入插件目录</span>
       </div>
       <div class="fib-note">${esc(nowText)}　现在<b>还没有装到系统里</b> —— 适配只改暂存区的副本，不点确认不会落地。</div>
+      <!-- 2026-12-04（C3）：安装场景会锁住下方草稿列表（防止点开别的草稿把待装包顶掉），
+           所以必须给一个明确的退出口，否则用户只能硬着头皮装完。 -->
+      <div style="display:flex;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap">
+        <button class="btn btn-small" id="forge-abandon-install"${forgeBusy() ? ' disabled' : ''}>放弃这次安装</button>
+        <span class="hint">包还在暂存区，放弃后可从下方草稿列表重新打开。</span>
+      </div>
     </div>`;
 }
 
@@ -2859,7 +2989,7 @@ function renderForgeModule() {
     ${renderForgeImported()}
     ${renderForgeResult()}
     ${renderForgeDiff()}
-    ${renderForgeDraftsList()}`;
+    ${renderForgeDraftsList(installing ? '安装进行中：下方草稿暂时不能切换，避免把待装的包顶掉。要改主意请点上面的「放弃这次安装」。' : '')}`;
 }
 
 /** 进度条上的"已用秒数"：本地秒表，不等后端事件（见 renderForgeProgress）。 */
@@ -3191,7 +3321,14 @@ function renderForgeResult() {
     </details>` : '';
 
   // 安装区
-  const canInstall = g.ok === true;
+  // 2026-12-06：代码预览读取失败时不能只清空 f.files 仍允许安装 ——
+  // 人工核对的对象都看不到，"看过代码再确认"就变成了空话。
+  const canInstall = g.ok === true && !f.filesError && f.files.length > 0;
+  const filesErrorHtml = f.filesError
+    ? `<div class="forge-error">⚠️ 代码预览读取失败：${esc(f.filesError)}
+        <button class="btn btn-small" id="forge-files-retry">重新读取</button>
+        <span class="forge-install-note">读取成功前不能确认安装。</span></div>`
+    : '';
   const needCheck = confirm > 0;
   // 升级草稿：按钮走覆盖更新（备份原版 + 同 id 校验 + 覆盖），文案与流程都不同 ——
   // 走普通安装会"同名递增、绝不覆盖"，把已装扩展复制成一份 sq-self-2。
@@ -3253,7 +3390,7 @@ function renderForgeResult() {
     </div>`) : ''}`
     : blockedHtml;
 
-  return `${verdict}${planHtml}${issues}${meta}${codeHtml}${traceHtml}${f.summary ? (String(f.summary).length > 320
+  return `${verdict}${planHtml}${issues}${meta}${filesErrorHtml}${codeHtml}${traceHtml}${f.summary ? (String(f.summary).length > 320
     ? `<details class="forge-summary is-long">
         <summary>模型说明（${String(f.summary).length} 字，点开看全文）</summary>
         <div class="fs-body">${doctorMiniMd(f.summary)}</div>
@@ -3264,14 +3401,19 @@ function renderForgeResult() {
       </div>`) : ''}${installHtml}`;
 }
 
-/** 暂存区里已有的草稿（往往是上次没装完的）。 */
-function renderForgeDraftsList() {
+/** 暂存区里已有的草稿（往往是上次没装完的）。
+ *  lockReason 非空时禁用"查看/删除"：安装场景进行中切到别的草稿，会把待装包顶掉
+ *  （openForgeDraft 会重置 intent，见 2026-12-04 C3）。退出靠安装横幅的「放弃这次安装」。
+ */
+function renderForgeDraftsList(lockReason = '') {
   const f = doctorState.forge;
   if (!f.drafts.length) return '';
+  const locked = !!lockReason;
   return `
     <details class="forge-drafts">
       <summary>🗂 暂存区里的草稿（${f.drafts.length}）</summary>
       <div class="forge-drafts-body">
+        ${locked ? `<div class="forge-hint" style="margin-bottom:8px">⚠️ ${esc(lockReason)}</div>` : ''}
         ${f.drafts.map((d) => {
           // 升级草稿（「升级扩展」创建的）对已装插件显示「待更新」——
           // 显示成「待安装」会让人以为要点下去会装个新的，而且这条路的确认按钮
@@ -3290,8 +3432,8 @@ function renderForgeDraftsList() {
             </span>
             <span class="fd-info">${d.files} 文件</span>
             <span class="fd-state ${d.ok ? 'is-ok' : 'is-bad'}">${esc(stateText)}</span>
-            <button class="btn btn-small" data-forge-open="${esc(d.draftId)}">查看</button>
-            <button class="btn btn-small" data-forge-drop-draft="${esc(d.draftId)}">删除</button>
+            <button class="btn btn-small" data-forge-open="${esc(d.draftId)}"${locked ? ' disabled title="安装进行中：先完成或放弃本次安装，再切换草稿"' : ''}>查看</button>
+            <button class="btn btn-small" data-forge-drop-draft="${esc(d.draftId)}"${locked ? ' disabled title="安装进行中，不能删除草稿"' : ''}>删除</button>
           </div>`;
         }).join('')}
       </div>
@@ -3817,9 +3959,12 @@ async function runUpgradeDiscard() {
   if (u.discarding) return;
   u.discarding = true;
   try {
-    await api('/api/forge/discard', {
+    const d = await api('/api/forge/discard', {
       method: 'POST', body: JSON.stringify({ draftId: u.draft.draftId }), timeoutMs: 15000
     });
+    // 2026-12-06：路由可能 HTTP 200 返回 {ok:false}（provider 不可用/409 等）。
+    // 旧实现只认抛异常，会把"没删掉"当成成功并清空界面草稿。
+    if (d && d.ok === false) throw new Error(d.error || '服务端拒绝丢弃');
   } catch (e) {
     // 2026-10-28：这条路径以前是空 catch + **无条件**清空 u.draft —— 撞上 409
     // （另一个窗口正在改这份草稿）时，界面显示"已放弃"，磁盘上的草稿其实还在，
@@ -3876,6 +4021,13 @@ function bindForgeEvents(box) {
   $('#forge-retry-btn')?.addEventListener('click', async () => {
     doctorState.forge.available = null;
     await loadForgeStatus();
+    renderDoctorPage();
+  });
+
+  // 2026-12-04（C3）：安装场景的退出口。只丢弃"安装意图"和当前草稿指针，
+  //   草稿本身仍留在暂存区（不删数据），放弃后可从草稿列表重新打开。
+  $('#forge-abandon-install')?.addEventListener('click', () => {
+    resetForgeDraftState();
     renderDoctorPage();
   });
 
@@ -3961,6 +4113,9 @@ function bindForgeEvents(box) {
   });
 
   $('#forge-install-btn')?.addEventListener('click', () => runForgeInstall());
+  $('#forge-files-retry')?.addEventListener('click', () => {
+    refreshForgeFiles().then(() => renderDoctorPage()).catch(() => renderDoctorPage());
+  });
   $('#forge-discard-btn')?.addEventListener('click', () => discardForgeDraft(doctorState.forge.draftId));
   // 阻断态的两颗按钮（2026-11-11 二改）：主按钮**直接开修**，不再要求先填说明；
   // 次按钮才滚动到输入框，给想补充细节的人。
@@ -4074,7 +4229,7 @@ async function runForgeDraft() {
 
   const prevGate = f.gate;
   if (!revise) f.requirement = req;   // 修改轮不动原始需求 —— 输入框里装的是补充说明
-  f.drafting = true; f.revising = revise; f.error = ''; f.gate = null; f.files = []; f.trace = [];
+  f.drafting = true; f.revising = revise; f.error = ''; f.gate = null; f.files = []; f.filesError = ''; f.trace = [];
   f.summary = ''; f.installed = null; f.allowConfirm = false; f.autoFix = 0; f.plan = '';
   f.upgradeOf = null;   // 新起草的不是升级草稿（openForgeDraft 会按 gate 响应重新填）
   f.imported = null; f.diff = null;
@@ -4105,13 +4260,17 @@ async function runForgeDraft() {
       // 否则安装按钮会退回「确认安装」，走普通安装把已装扩展复制成 argv-2 副本。
       f.upgradeOf = d.upgradeOf || null;
       // 拉一次代码内容（起草接口只回结论，代码单独取 —— 避免响应体过大）
+      f.filesError = '';
       if (f.draftId) {
         try {
           const rd = await api('/api/forge/read', {
             method: 'POST', body: JSON.stringify({ draftId: f.draftId }), timeoutMs: 15000
           });
           f.files = Array.isArray(rd.files) ? rd.files : [];
-        } catch { f.files = []; }
+        } catch (e) {
+          f.files = [];
+          f.filesError = e?.message || '代码预览读取失败';
+        }
       }
     }
     await loadForgeStatus();
@@ -4133,6 +4292,13 @@ async function runForgeDraft() {
 async function runForgeInstall() {
   const f = doctorState.forge;
   if (forgeBusy() || !f.draftId) return;
+  // 2026-12-06：代码预览没读到（或为空）时禁止安装。按钮虽然 disabled，
+  // 这里再守一道，避免脚本/旧面板绕过按钮状态。
+  if (f.filesError || !Array.isArray(f.files) || !f.files.length) {
+    f.error = f.filesError ? `代码预览读取失败：${f.filesError}` : '代码预览为空，不能确认安装';
+    renderDoctorPage();
+    return;
+  }
   f.installing = true; f.error = '';
   renderDoctorPage();
   try {
@@ -4212,9 +4378,11 @@ async function discardForgeDraft(draftId) {
   f.discarding = draftId;
   let discardError = null;
   try {
-    await api('/api/forge/discard', {
+    const d = await api('/api/forge/discard', {
       method: 'POST', body: JSON.stringify({ draftId }), timeoutMs: 15000
     });
+    // 2026-12-06：HTTP 200 + {ok:false} 也是失败，不能清界面草稿。
+    if (d && d.ok === false) discardError = new Error(d.error || '服务端拒绝丢弃');
   } catch (e) {
     // 2026-10-28：原来是空 catch —— 撞上 409（另一个窗口正在改这份草稿）时
     // 用户得不到任何提示，只觉得"点了丢弃，草稿还在，是软件的 bug"。
@@ -4239,7 +4407,7 @@ async function runForgeImport(file) {
 
   f.importing = true; f.error = '';
   f.imported = null; f.diff = null; f.gateBefore = null;
-  f.gate = null; f.files = []; f.trace = []; f.summary = '';
+  f.gate = null; f.files = []; f.filesError = ''; f.trace = []; f.summary = '';
   f.installed = null; f.allowConfirm = false;
   f.upgradeOf = null;   // 导入的包先按新装对待；打开草稿后由 gate 响应重新判定
   renderDoctorPage();
@@ -4296,13 +4464,18 @@ async function forgeFileToBase64(file) {
 /** 拉一次当前草稿的文件内容（导入后、适配后都要更新视图）。 */
 async function refreshForgeFiles() {
   const f = doctorState.forge;
-  if (!f.draftId) { f.files = []; return; }
+  if (!f.draftId) { f.files = []; f.filesError = ''; return; }
   try {
     const rd = await api('/api/forge/read', {
       method: 'POST', body: JSON.stringify({ draftId: f.draftId }), timeoutMs: 20000
     });
     f.files = Array.isArray(rd.files) ? rd.files : [];
-  } catch { f.files = []; }
+    f.filesError = '';
+  } catch (e) {
+    // 2026-12-06：读取失败不能静默清空后仍允许安装 —— 人工核对的对象都看不到。
+    f.files = [];
+    f.filesError = e?.message || '代码预览读取失败';
+  }
 }
 
 /** 让模型把草稿适配到本机环境。 */
@@ -4387,6 +4560,7 @@ async function openForgeDraft(draftId, opts = {}) {
   f.intent = opts && opts.intent === 'install' ? 'install' : '';
   f.draftId = draftId; f.error = ''; f.installed = null; f.allowConfirm = false;
   f.imported = null; f.diff = null; f.gateBefore = null;
+  f.files = []; f.filesError = '';
   f.upgradeOf = null;   // 是否为「升级扩展」创建的升级草稿 —— gate 响应里会给
   renderDoctorPage();
   try {
@@ -4400,12 +4574,15 @@ async function openForgeDraft(draftId, opts = {}) {
     //    （这类"慢响应盖掉新状态"的竞态，靠禁用按钮治不了：按钮在 await 期间是活的。）
     if (f.draftId !== draftId) return;
     f.files = Array.isArray(rd.files) ? rd.files : [];
+    f.filesError = '';
     f.gate = gd.gate || null;
     f.upgradeOf = gd.upgradeOf || null;
     f.summary = '';
     f.trace = [];
   } catch (e) {
     if (f.draftId !== draftId) return;
+    f.files = [];
+    f.filesError = e?.message || '打开草稿失败（代码预览未读到）';
     f.error = e?.message || '打开草稿失败';
   }
   renderDoctorPage();
@@ -4883,8 +5060,10 @@ async function openDoctorModelDialog() {
     if (payload.enabled && !payload.baseUrl) { showErr('启用独立配置时必须填 Base URL。'); return; }
 
     const btn = $f('.doctor-cfg-save');
-    btn.disabled = true;
-    btn.textContent = '保存中…';
+    // 2026-12-12（P2-8）：原来把文案换成「保存中…」，失败再换回「保存」。改走
+    // 01-base.css 的加载态契约（原文案 + spinner）—— 成功后 closeModelModal()
+    // 直接销毁弹窗，节点离线，不需要复位。
+    qaBtnBusy(btn, true);
     try {
       await api('/api/doctor/config', {
         method: 'POST',
@@ -4907,8 +5086,7 @@ async function openDoctorModelDialog() {
       repaintDoctorChat();
     } catch (e) {
       showErr(`保存失败：${e?.message || e}`);
-      btn.disabled = false;
-      btn.textContent = '保存';
+      qaBtnBusy(btn, false);
     }
   });
 }
@@ -5134,7 +5312,9 @@ async function askDoctor() {
   repaintDoctorChat();
 
   const btn = $('#doctor-send-btn');
-  if (btn) { btn.disabled = true; btn.textContent = '分析中…'; }
+  // 2026-12-12（P2-8）：原来把文案换成「分析中…」，finally 再换回「发送」。改走
+  // 01-base.css 的加载态契约（原文案 + spinner）。
+  if (btn) qaBtnBusy(btn, true);
 
   try {
     const data = await api('/api/doctor/ask', {
@@ -5167,7 +5347,10 @@ async function askDoctor() {
     //    或切页签再回来，输入区会被整块重建（新按钮按 asking=true 渲染成 disabled）；
     //    这里改旧节点等于没改，新按钮会永久停在「分析中…」。现取一次。
     const b2 = $('#doctor-send-btn');
-    if (b2) { b2.disabled = false; b2.textContent = '发送'; }
+    // qaBtnBusy(false) 负责撤掉点击时注入的 spinner / is-loading / aria-busy；
+    // disabled 与文案仍要单独写 —— 重画出来的是一颗只有 disabled、文案已是
+    // 「分析中…」的新按钮（模板见 :1679），qaBtnBusy(false) 对它是无操作。
+    if (b2) { qaBtnBusy(b2, false); b2.disabled = false; b2.textContent = '发送'; }
     repaintDoctorChat();
   }
 }
@@ -5203,12 +5386,14 @@ const DEV_ORDER_STATUS = {
 
 async function loadDevOrdersSnapshot() {
   const o = doctorState.orders;
+  const gen = o.pollGen;   // 2026-12-06：看门狗换代后旧请求不得再写共享状态
   o.loading = true;
   try {
     // 携带 selected：服务端会把选中会话兜底追加进截断列表（否则选中的老会话
     // 不在最新 100 条里时，下面"选中项不在列表就复位"会每秒把用户选中清掉）。
     const q = o.selected ? `?selected=${encodeURIComponent(o.selected)}` : '';
     const d = await api(`/api/dev/snapshot${q}`, { timeoutMs: 15000 });
+    if (gen !== o.pollGen) return;   // 看门狗已换代：旧响应丢弃
     if (d.available === false) {
       o.snapshot = null;
       o.error = d.error || '「开发工单」插件未启用（扩展 → 已安装 → 插件 → dev-orders）';
@@ -5233,6 +5418,7 @@ async function loadDevOrdersSnapshot() {
       }
     }
   } catch (e) {
+    if (gen !== o.pollGen) return;
     o.error = e?.message || '加载失败';
   } finally {
     o.loading = false;
@@ -5265,6 +5451,7 @@ function shiftLineKeys(set, delta) {
 async function loadDevOrderDetail({ append = false, before = 0 } = {}) {
   const o = doctorState.orders;
   if (!o.selected) return;
+  const gen = o.pollGen;   // 2026-12-06：旧轮询链的迟到响应不得写共享详情
   const id = o.selected;
   const cur = o.detail;
   const same = !!(cur && cur.id === id);
@@ -5273,6 +5460,7 @@ async function loadDevOrderDetail({ append = false, before = 0 } = {}) {
     if (before > 0) {
       if (!same) return;
       const d = await api(`/api/dev/detail?id=${encodeURIComponent(id)}&before=${before}`, { timeoutMs: 15000 });
+      if (gen !== o.pollGen) return;
       if (d.available === false) throw new Error(d.error || '「开发工单」插件未启用');
       if (!d.ok) throw new Error(d.error || '读取失败');
       if (o.selected !== id || o.detail !== cur) return;   // 期间切走了单子
@@ -5312,6 +5500,7 @@ async function loadDevOrderDetail({ append = false, before = 0 } = {}) {
     // from = 不透明游标（后端语义是字节偏移，前端只负责原样回传）；0 = 首次打开 → 后端给尾部窗口
     const from = append && same ? (cur.nextFrom || 0) : 0;
     const d = await api(`/api/dev/detail?id=${encodeURIComponent(id)}&from=${from}`, { timeoutMs: 15000 });
+    if (gen !== o.pollGen) return;
     if (d.available === false) throw new Error(d.error || '「开发工单」插件未启用');
     if (!d.ok) throw new Error(d.error || '读取失败');
     // 2026-11-19 修（首轮 P2）：守卫与翻页分支（上方 `o.selected !== id || o.detail !== cur`）
@@ -5349,6 +5538,7 @@ async function loadDevOrderDetail({ append = false, before = 0 } = {}) {
     };
     o.detailError = '';
   } catch (e) {
+    if (gen !== o.pollGen) return;
     o.detailError = e?.message || '读取失败';
     if (!append && !before) o.detail = null;
   }
@@ -5823,8 +6013,10 @@ async function openDevModelDialog() {
     if (payload.enabled && !payload.baseUrl) { showErr('启用独立配置时必须填 Base URL。'); return; }
 
     const btn = $f('.doctor-cfg-save');
-    btn.disabled = true;
-    btn.textContent = '保存中…';
+    // 2026-12-12（P2-8）：原来把文案换成「保存中…」，失败再换回「保存」。改走
+    // 01-base.css 的加载态契约（原文案 + spinner）—— 成功后 closeModelModal()
+    // 直接销毁弹窗，节点离线，不需要复位。
+    qaBtnBusy(btn, true);
     try {
       await api('/api/dev/config', {
         method: 'POST',
@@ -5838,8 +6030,7 @@ async function openDevModelDialog() {
       if (doctorState.sub === 'orders') renderDoctorPage();
     } catch (e) {
       showErr(`保存失败：${e?.message || e}`);
-      btn.disabled = false;
-      btn.textContent = '保存';
+      qaBtnBusy(btn, false);
     }
   });
 }
@@ -6306,6 +6497,10 @@ function renderBundleExport() {
   const o = b.options;
   if (b.loading && !o) return `<div class="forge-wait">📦 正在统计可打包的扩展与数据…</div>`;
   if (!o) return `<div class="forge-error">⚠️ 读不到可打包项。${esc(b.error || '')}</div>`;
+  // 2026-12-06（复核）：说清"分享包 ≠ 完整备份"。导出会做假名化（QQ 号换稳定假 ID、
+  //   昵称与正文里的成员名掩码），导入后不可还原 —— 拿它当备份恢复会丢昵称。
+  const shareNote = '<div class="forge-hint" style="margin:6px 0 10px">这是<b>分享给别人</b>的包：身份信息已脱敏且导入后不可还原，'
+    + '不能当完整备份。要备份自己的数据，请直接复制数据目录。</div>';
 
   const modRows = (o.modules || []).map((m) => `
     <div class="fd-row">
@@ -6342,6 +6537,7 @@ function renderBundleExport() {
 
   return `
     <div class="forge-lead"><b>勾选要带走的东西</b>，打成一个 zip。包里<b>不含</b> API Key、QQ 号、网关 token、插件私有存储（<code>plugin-data/</code>）与运行态缓存。</div>
+    ${shareNote}
     <div class="forge-meta" style="margin:8px 0">
       <span>扩展 <b>${selMods.length}</b>/${(o.modules || []).length}</span>
       <span>数据 <b>${b.selData.size}</b> 类</span>
@@ -6760,10 +6956,43 @@ async function runBundleImportData() {
     (b.memorySel && memChats.length) ? '群友印象' : '',
     statsOn.length ? `统计 ${statsOn.length} 项` : ''
   ].filter(Boolean).join(' + ');
+
+  // 2026-12-04（审查遗漏项 #1）：合并/覆盖是相邻单选，但原来的确认框只列数量、
+  //   不含 strategy —— 切到「覆盖」后弹窗与「合并」一字不差，点下去本机新消息就
+  //   被包内版本替换（有自动备份，但用户并不知道需要回滚）。
+  //   破坏性策略必须在最后一道确认里自证：写明策略 + 逐会话列出「本机 N 条 →
+  //   将被包内 M 条替换」，overwrite 时整框走 danger 样式、按钮文案也换掉。
+  const overwrite = b.strategy === 'overwrite';
+  const scanMsgs = b.pkg.scan?.messages || [];
+  const impactLines = chatKeys.slice(0, 8).map((k) => {
+    const it = scanMsgs.find((x) => x.chatKey === k);
+    if (!it) return `· ${k}`;
+    const localTxt = it.target ? `${it.target.count ?? 0} 条` : '暂无';
+    const pkgN = it.source?.count ?? 0;
+    return overwrite
+      ? `· ${k}：本机 ${localTxt} → 将被包内 ${pkgN} 条替换`
+      : `· ${k}：本机 ${localTxt}，包内 ${pkgN} 条（按 id 去重合并）`;
+  });
+  if (chatKeys.length > impactLines.length) {
+    impactLines.push(`· 另 ${chatKeys.length - impactLines.length} 个会话未展开…`);
+  }
+  const strategyLine = overwrite
+    ? '策略：覆盖（以包为准）—— 本机消息会被包内版本替换，本机独有的新消息将丢失'
+    : '策略：合并（按消息 id 去重，本机独有消息保留）';
   if (!await qaConfirm({
-    title: '导入数据',
-    confirmText: '开始导入',
-    message: `确认导入？\n\n${summary}\n\n导入前会自动备份被改动的文件，导入后可一键回滚。\n导入的历史消息一律置为已读，不会触发机器人回复。`
+    title: overwrite ? '⚠️ 覆盖导入数据' : '导入数据',
+    confirmText: overwrite ? '确认覆盖导入' : '开始导入',
+    danger: overwrite,
+    message: [
+      '确认导入？',
+      '',
+      strategyLine,
+      summary,
+      ...(impactLines.length ? ['', '逐会话影响：', ...impactLines] : []),
+      '',
+      '导入前会自动备份被改动的文件，导入后可一键回滚。',
+      '导入的历史消息一律置为已读，不会触发机器人回复。'
+    ].join('\n')
   })) return;
 
   b.importingData = true; b.error = '';

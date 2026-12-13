@@ -363,3 +363,27 @@ export function publicView(hit) {
     }))
   };
 }
+
+/**
+ * 多开实例的端点归属判定：这份探测结果是不是"我自己的协议端"？
+ *
+ * 为什么需要（2026-12-10）：`detectProtocol` 按「端口在监听」排序，而多开时
+ * 主实例的 3001 几乎总是开着、profile 实例自己的端口反而没开 —— 于是 #2 首次
+ * 启动的自动填充会把 wsUrl 改写成主实例的端点，两个实例连同一个 OneBot，
+ * 同一条消息被处理两遍（群里重复回复）。
+ *
+ * 判据用**端口**而不是目录：同一份 SnowLuma 目录可以被两个实例共用（EULA 允许
+ * 用户自己这么放），但一份协议端只可能监听一个 OneBot 端口。
+ *
+ * 主实例（secondary=false）永远返回 true —— 保持原有行为不变，零回归。
+ *
+ * @param {{wsPort?: number}|null} hit  detectProtocol 的返回体
+ * @param {{secondary?: boolean, offset?: number}} opts
+ * @returns {boolean}
+ */
+export function isOwnProtocolEndpoint(hit, { secondary = false, offset = 0 } = {}) {
+  if (!secondary) return true;
+  const want = 3001 + Number(offset || 0);
+  const got = Number(hit?.wsPort);
+  return Number.isFinite(got) && got === want;
+}

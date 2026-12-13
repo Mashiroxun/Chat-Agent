@@ -65,13 +65,17 @@ export function bundledFf(name) {
 let _ffmpeg = null;
 let _ffprobe = null;
 let _checkedAt = 0;   // 上次探测完成的时间戳
+let _probePromise = null;   // 正在进行的探测：并发调用共用同一次结果
 const REPROBE_MS = 60_000;
 async function ensureFf() {
   // 缓存策略：探测到的东西终身缓存（二进制不会中途消失）；但探测不到的不缓存
   // 终身 —— 首次探测时 ffmpeg 可能还没装（先启动 App、后装工具链是正常顺序），
   // 旧实现一旦探空就永远探空。缺失项最多每 60s 重探一次（探测本身要 spawn 子进程）。
+  if (_ffmpeg && _ffprobe) return { ffmpeg: _ffmpeg, ffprobe: _ffprobe };
+  if (_probePromise) return _probePromise;
   const needReprobe = (_ffmpeg == null || _ffprobe == null) && expiredSince(_checkedAt, REPROBE_MS);
   if (_checkedAt && !needReprobe) return { ffmpeg: _ffmpeg, ffprobe: _ffprobe };
+  _probePromise = (async () => {
   _checkedAt = Date.now();
   // ① 先用自带的（保证任何机器都能压缩，不依赖用户环境）
   // 2026-11-28 修（审查 P2）：原来 existsSync 即信并终身缓存 —— 随包二进制
@@ -99,6 +103,8 @@ async function ensureFf() {
     logger.warn('image-compress', '⚠️ 未找到 ffmpeg（大图将不压缩，请求体可能涨到数 MB）。把 ffmpeg 放到 resources/app/runtime/ 即可修复。');
   }
   return { ffmpeg: _ffmpeg, ffprobe: _ffprobe };
+  })();
+  try { return await _probePromise; } finally { _probePromise = null; }
 }
 
 /** 用 ffprobe 读图片尺寸。 */
@@ -187,11 +193,72 @@ async function imageSizeViaFfmpeg(ffmpeg, filePath) {
  * @param {number} [opts.quality=4] JPEG 质量（ffmpeg -q:v，2 最好 31 最差，4 是不错的平衡）
  * @returns {Promise<{buffer: Buffer, mime: string, compressed: boolean}>}
  */
+/**
+ * 从图片文件头读尺寸（不 spawn ffprobe）。
+ * 2026-12-04：给"字节很小但像素很大"的图（纯色 PNG / 截图）做快速判断，
+ * 避免 compressImage 的小字节快路径直接跳过 maxDim 缩放。
+ * 解析不了返回 null，由调用方决定是否再用 ffprobe。
+ */
+export function imageDimensionsFromHeader(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 20) return null;
+  // PNG：8 字节签名 + IHDR（宽高各 4 字节大端，偏移 16/20）。
+  // 2026-12-06（P3）：读 height 需要至少 24 字节；截断到 20-23 字节的伪 PNG
+  // 此前会抛 ERR_OUT_OF_RANGE，整张图的压缩链路变成 rejected promise。
+  if (buf.length >= 24 && buf[0] === 0x89 && buf.toString('ascii', 1, 4) === 'PNG'
+      && buf.toString('ascii', 12, 16) === 'IHDR') {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  // GIF：GIF87a/GIF89a，宽高各 2 字节小端（偏移 6/8）
+  if (buf.toString('ascii', 0, 3) === 'GIF') {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    return width > 0 && height > 0 ? { width, height } : null;
+  }
+  // WebP：RIFF....WEBP，再按 VP8X / VP8 / VP8L 子类型读
+  if (buf.length >= 30 && buf.toString('ascii', 0, 4) === 'RIFF'
+      && buf.toString('ascii', 8, 12) === 'WEBP') {
+    const type = buf.toString('ascii', 12, 16);
+    if (type === 'VP8X') {
+      return { width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    }
+    if (type === 'VP8 ' && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+    if (type === 'VP8L' && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+    }
+  }
+  // JPEG：扫 SOF0/1/2/3/5/6/7/9/10/11/13/14/15 段
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i += 1; continue; }
+      const marker = buf[i + 1];
+      if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+        const height = buf.readUInt16BE(i + 5);
+        const width = buf.readUInt16BE(i + 7);
+        return width > 0 && height > 0 ? { width, height } : null;
+      }
+      const len = buf.readUInt16BE(i + 2);
+      if (!Number.isFinite(len) || len < 2) break;
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
 export async function compressImage(buffer, { maxDim = 1568, maxBytes = 512 * 1024, quality = 4 } = {}) {
   const mime = detectMime(buffer) || 'image/jpeg';
-  // 小图直接过（字节数就很小，没必要压缩）
+  // 小图直接过 —— 但"字节小"不等于"像素小"：纯色 2000×2000 PNG 可能只有 15KB。
+  // 先用文件头读尺寸，确认两边都不超过 maxDim 才走零成本快路径。
   if (buffer.length <= Math.min(maxBytes, 512 * 1024)) {
-    return { buffer, mime, compressed: false };
+    const dim = imageDimensionsFromHeader(buffer);
+    if (dim && dim.width <= maxDim && dim.height <= maxDim) {
+      return { buffer, mime, compressed: false };
+    }
   }
   const { ffmpeg, ffprobe } = await ensureFf();
   if (!ffmpeg) {
@@ -205,10 +272,14 @@ export async function compressImage(buffer, { maxDim = 1568, maxBytes = 512 * 10
     fs.writeFileSync(tmpIn, buffer);
     // 判断是否超过最长边（ffprobe 优先；缺席时用 ffmpeg 兜底，见 imageSizeViaFfmpeg）
     let needResize = buffer.length > maxBytes;
+    let needDimResize = false;
     let size = null;
     if (ffprobe) size = await imageSize(ffprobe, tmpIn);
     if (!size) size = await imageSizeViaFfmpeg(ffmpeg, tmpIn);
-    if (size && (size.width > maxDim || size.height > maxDim)) needResize = true;
+    if (size && (size.width > maxDim || size.height > maxDim)) {
+      needResize = true;
+      needDimResize = true;
+    }
     if (!needResize) return { buffer, mime, compressed: false };
     // ffmpeg：等比缩放到最长边 maxDim，重编码 JPEG
     const okRun = await run(ffmpeg, [
@@ -224,8 +295,12 @@ export async function compressImage(buffer, { maxDim = 1568, maxBytes = 512 * 10
     ], 25000);
     if (okRun && fs.existsSync(tmpOut)) {
       const compressed = fs.readFileSync(tmpOut);
-      // 只有真的变小了才用压缩结果（否则保留原图）
-      if (compressed.length && compressed.length < buffer.length) {
+      // 2026-12-13（V1）：纯色/低熵大图（3200×2400 白底 PNG 仅 10KB）缩小后
+      // JPEG 反而可能更大。旧实现只看字节收益，退回原图 → 尺寸仍超 maxDim。
+      // 只要这次是因为最长边超限而缩图，就采用缩放结果；字节驱动的压缩仍要求变小。
+      const useCompressed = compressed.length
+        && (compressed.length < buffer.length || needDimResize);
+      if (useCompressed) {
         return { buffer: compressed, mime: 'image/jpeg', compressed: true };
       }
     }

@@ -22,7 +22,12 @@ test('deepMerge：null 仍然被忽略，正常对象继续递归合并', () => 
   assert.deepEqual(out.api, { model: 'm2', vision: true });
 });
 
-test('deepMerge：要整体替换必须显式 __replace__', () => {
-  const out = deepMerge({ api: { model: 'm1' } }, { api: { __replace__: [] } });
-  assert.deepEqual(out.api, []);
+test('deepMerge：要整体替换必须显式 __replace__，且替换值要保持原段形状', () => {
+  const out = deepMerge({ api: { model: 'm1' } }, { api: { __replace__: { model: 'm2' } } });
+  assert.deepEqual(out.api, { model: 'm2' });
+  // 对象段不能被 null / 标量 / 数组替换（否则下游 getConfig().store 等会 TypeError）
+  const guarded = deepMerge({ store: { keepSessionFiles: 200 } }, { store: { __replace__: null } });
+  assert.deepEqual(guarded.store, { keepSessionFiles: 200 });
+  const guarded2 = deepMerge({ api: { model: 'm1' } }, { api: { __replace__: [] } });
+  assert.deepEqual(guarded2.api, { model: 'm1' });
 });

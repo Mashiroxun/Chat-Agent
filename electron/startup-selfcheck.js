@@ -20,6 +20,8 @@ export const CRITICAL_LOCAL_FILES = [
   'electron/boot-state.js',
   'electron/render-policy.js',
   'electron/dialog-safe.js',
+  // 2026-12-06：main.js 静态 import；缺了会在模块链接期直接启动失败。
+  'electron/navigation-outcome.js',
   'src/self-update.js',
   'src/profile.js',
   'src/data-dir.js',

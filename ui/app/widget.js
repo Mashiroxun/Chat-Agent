@@ -16,6 +16,21 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
 (function () {
   const $ = (id) => document.getElementById(id);
 
+  /* 2026-12-09 动画审查（第二轮 P2）：本窗口**刻意不加载** 00-core.js（见文件头
+     「与主界面的 ui/app/*.js 零共享」），所以主界面那个 window.qaAnimateOnce 在这里
+     不存在。这里就地实现一份等价物：保存引用 + 重入 cancel + finish 清引用。
+     ⚠️ 不要改成直接调 qaAnimateOnce —— 那会 ReferenceError，被外层 try/catch 吞掉后
+     抖动反馈静默失效。 */
+  const animateOnce = (el, frames, options, key = '__qaAnim') => {
+    if (!el || typeof el.animate !== 'function') return null;
+    const prev = el[key];
+    if (prev) { try { prev.cancel(); } catch { /* 已结束 */ } }
+    const a = el.animate(frames, options);
+    el[key] = a;
+    a.addEventListener('finish', () => { if (el[key] === a) el[key] = null; }, { once: true });
+    return a;
+  };
+
   /* 与主界面同一个暗号：真实令牌由主进程 installConsoleRequestAuth 在
      webRequest 里换成进程私有凭据（只对 mainWindow / widgetWindow 的
      webContents 生效）。server.token 为空时后端直接放行，本值无人校验。 */
@@ -27,6 +42,7 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
   let refreshMs = 2500;
   let timer = null;
   let inFlight = false;
+  let prefsInFlight = false;
   let failStreak = 0;
   let lastOkAt = 0;
 
@@ -80,10 +96,15 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
     // 但它同时会吃掉主进程 widget:prefs-changed 推送带来的那次补拉 ——
     // 用户拖完设置页滑条，推送到了、去重还没过期，卡片继续不更新。
     // 主进程现在只在配置真的变了才推，1000ms 已经足够挡掉重复请求。
+    if (prefsInFlight) return;
     if (!force && window.__elapsedWithin(lastPrefsAt, 1000, now)) return;   // 1s 内不重复拉（2026-11-27 时钟回拨安全）
     lastPrefsAt = now;
+    prefsInFlight = true;
     try {
-      const res = await fetch('/api/config', { headers: { 'x-console-token': CONSOLE_MARKER } });
+      const res = await fetch('/api/config', {
+        headers: { 'x-console-token': CONSOLE_MARKER },
+        signal: AbortSignal.timeout(7000)
+      });
       if (!res.ok) return;
       const cfg = await res.json();
       applyTheme(cfg?.ui?.theme || 'dark');
@@ -106,6 +127,7 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
       // 这里只切类，不碰别的样式。
       document.documentElement.classList.toggle('wd', !cfg?.widget?.transparent);
     } catch { /* 拿不到就用默认值，不阻塞状态轮询 */ }
+    finally { prefsInFlight = false; }
   }
 
   function renderStatus(s) {
@@ -339,8 +361,10 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
       if (hint) { hint.textContent = '菜单不可用：请重启 QQ Agent'; hint.hidden = false; }
       try {
         const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        if (!reduce && el && typeof el.animate === 'function') {
-          el.animate([
+        // 2026-12-09 动画审查（第二轮 P2）：改走 animateOnce（本窗口自带的等价实现）。
+        // 悬浮窗菜单项被快速连点时，旧实现每次都新建一段抖动且互不取消，会叠出好几层位移。
+        if (!reduce && el) {
+          animateOnce(el, [
             { transform: 'translateX(0)' },
             { transform: 'translateX(-3px)' },
             { transform: 'translateX(3px)' },
@@ -398,7 +422,12 @@ if (typeof window !== 'undefined' && typeof window.__elapsedWithin !== 'function
     if (inFlight) return;          // 上一轮还没回（服务卡住时不要叠请求）
     inFlight = true;
     try {
-      const res = await fetch('/api/status', { headers: { 'x-console-token': CONSOLE_MARKER } });
+      const res = await fetch('/api/status', {
+        headers: { 'x-console-token': CONSOLE_MARKER },
+        // 状态接口必须有自己的超时：否则一次半死连接会让 inFlight 永久为 true，
+        // 之后每个 tick 都被挡掉，卡片停在旧数字上只能重启窗口。
+        signal: AbortSignal.timeout(6000)
+      });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       renderStatus(await res.json());
       // 状态正常时就近刷新一次配置（内部 3s 去重）：设置里改了主题 /

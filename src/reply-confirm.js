@@ -138,7 +138,7 @@ export const LEAK_PATTERNS = [
   //   键名后跟真实值才算泄露（短到 123456 也要拦）；但"填你的密钥/请填写/这里"
   //   这类占位说明不是真 Key，不能拦。用负向前瞻排除占位词开头。
   /(?:apiKey|api_key|accessToken|Authorization)\s*[:=]\s*(?!填|请|这里|你的|<|\{|\[|\$|xxx|xxxx)\S/i,
-  /sk-[A-Za-z0-9]{16,}/
+  /sk-[A-Za-z0-9_-]{16,}/
 ];
 
 export function looksLikeLeak(text) {

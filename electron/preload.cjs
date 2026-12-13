@@ -51,6 +51,48 @@ contextBridge.exposeInMainWorld('qqaDesktop', {
     return () => ipcRenderer.removeListener('win:maximized-changed', handler);
   },
 
+  // ── 多账号 POC：只给控制台窗口顶层框架用 ──
+  // 账号列表只含名称/状态/是否当前，不含端口令牌；切换由主进程 show/hide 窗口。
+  listAccounts: () => ipcRenderer.invoke('accounts:list'),
+  /** 注册表健康状态：{ok,missing,corrupt,backup,error}；错误横幅用，不改变账号列表形状。 */
+  registryStatus: () => ipcRenderer.invoke('accounts:registry-status'),
+  switchAccount: (id) => ipcRenderer.invoke('accounts:switch', String(id || '')),
+  startAccount: (id) => ipcRenderer.invoke('accounts:start', String(id || '')),
+  stopAccount: (id) => ipcRenderer.invoke('accounts:stop', String(id || '')),
+  renameAccount: (id, name) => ipcRenderer.invoke('accounts:rename', String(id || ''), String(name || '')),
+  /** 移除账号：worker 停止、data-N 改名隔离（不直接删数据），返回 {ok,reason?}。 */
+  removeAccount: (id) => ipcRenderer.invoke('accounts:remove', String(id || '')),
+  /** 一键切到该账号并打开「连接 QQ」页。 */
+  openAccountConnection: (id) => ipcRenderer.invoke('accounts:open-connection', String(id || '')),
+  setAccountAutoStart: (id, on) => ipcRenderer.invoke('accounts:set-auto-start', String(id || ''), !!on),
+  // 不做 !! 强转：与 HTTP /api/pause 同口径，由主进程只接受原生 boolean。
+  setAccountPaused: (id, paused) => ipcRenderer.invoke('accounts:set-paused', String(id || ''), paused),
+  /** 添加一个账号：spawn 独立 worker + 建数据目录，返回 {ok,id,profile,name,reused}。 */
+  addAccount: () => ipcRenderer.invoke('accounts:add'),
+  /** 是否还能添加账号（未达 10 个上限）。 */
+  canAddAccount: () => ipcRenderer.invoke('accounts:can-add'),
+  /** 账号列表发生变化（增删改停/自启/暂停）时广播，牌堆与管理页立即刷新。 */
+  onAccountsChanged: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = () => callback();
+    ipcRenderer.on('qqa-accounts:changed', listener);
+    return () => ipcRenderer.removeListener('qqa-accounts:changed', listener);
+  },
+  /** 主进程要求本窗口跳到某个设置分区（账号管理 → 接入 QQ）。 */
+  onOpenAccountSection: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('qqa-account:open-section', listener);
+    return () => ipcRenderer.removeListener('qqa-account:open-section', listener);
+  },
+  /** 当前账号窗口被切到前台时触发：用于播“账号卡落位”动画。 */
+  onAccountShown: (callback) => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload || {});
+    ipcRenderer.on('qqa-account:shown', listener);
+    return () => ipcRenderer.removeListener('qqa-account:shown', listener);
+  },
+
   // ── 外观个性化（R40）──
   // 这三项是"渲染进程做不到"才过桥的：整窗不透明度只能由主进程 setOpacity；
   // 背景图要原生文件对话框 + 复制进数据目录（页面是 http 源，读不了 file://）。
@@ -62,6 +104,8 @@ contextBridge.exposeInMainWorld('qqaDesktop', {
   pickBgImage: () => ipcRenderer.invoke('ui:pick-bg-image'),
   /** 清除已选背景图（不删其它数据）。 */
   clearBgImage: () => ipcRenderer.invoke('ui:clear-bg-image'),
+  /** 配置保存成功后清理旧背景图，只保留 keepName。 */
+  pruneBgImages: (keepName) => ipcRenderer.invoke('ui:prune-bg-images', keepName),
 
   // ── 本地导入技能/插件（R41）──
   // 「把文件拖进来就能装」要用到两个只有主进程能给的东西：原生对话框、

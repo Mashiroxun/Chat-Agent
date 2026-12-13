@@ -57,20 +57,30 @@ function wingetLinksCandidates() {
  * 用户中途装完 ffmpeg 后进程里看不到 —— 现读注册表才能「装完即认，不用重启」）。
  * reg query 对 REG_EXPAND_SZ 给的是未展开原值，手动展开常见变量。
  */
+/**
+ * 展开注册表 PATH 里的常见环境变量。
+ * ⚠️ 2026-12-04：旧正则 `%ProgramFiles(X86)?%` 的括号是**分组**不是字面量 ——
+ * `%ProgramFiles%` 会被错误展开成 x86 目录，`%ProgramFiles(x86)%` 反而匹配不到、
+ * 因残留 `%` 被跳过。改为按字面量匹配，并优先用真实环境变量（不写死 C 盘）。
+ */
+export function expandRegistryPath(v, env = process.env) {
+  return String(v || '')
+    .replace(/%USERPROFILE%/gi, os.homedir())
+    .replace(/%LOCALAPPDATA%/gi, path.join(os.homedir(), 'AppData', 'Local'))
+    .replace(/%APPDATA%/gi, path.join(os.homedir(), 'AppData', 'Roaming'))
+    .replace(/%ProgramFiles\(x86\)%/gi, env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)')
+    .replace(/%ProgramW6432%/gi, env.ProgramW6432 || 'C:\\Program Files')
+    .replace(/%ProgramFiles%/gi, env.ProgramFiles || 'C:\\Program Files')
+    .replace(/%SystemRoot%/gi, env.SystemRoot || 'C:\\Windows');
+}
+
 async function registryPathFfmpeg() {
   const keys = [
     ['HKCU\\Environment'],
     ['HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment']
   ];
   const found = [];
-  const expand = (v) => v
-    .replace(/%USERPROFILE%/gi, os.homedir())
-    .replace(/%LOCALAPPDATA%/gi, path.join(os.homedir(), 'AppData', 'Local'))
-    .replace(/%APPDATA%/gi, path.join(os.homedir(), 'AppData', 'Roaming'))
-    .replace(/%ProgramFiles(X86)?%/gi, 'C:\\Program Files (x86)')
-    .replace(/%ProgramW6432%/gi, 'C:\\Program Files')
-    .replace(/%ProgramFiles%/gi, 'C:\\Program Files')
-    .replace(/%SystemRoot%/gi, process.env.SystemRoot || 'C:\\Windows');
+  const expand = (v) => expandRegistryPath(v);
   for (const [key] of keys) {
     try {
       const { stdout } = await execFileP('reg', ['query', key, '/v', 'Path'], { timeout: 5000 });

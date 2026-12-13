@@ -94,8 +94,7 @@ test('拿不到 QQ 号（协议端没连）：明确提示，不往群里发', a
   const snap = await chat.snapshot();
   assert.equal(snap.chatKey, '');
   assert.match(snap.notice, /还没拿到机器人的 QQ 号/);
-  const r = await chat.send({ text: '在吗' });
-  assert.equal(r.ok, false);
+  const r = await chat.send({ text: '在吗' });  assert.equal(r.ok, false);
   assert.match(r.error, /还没拿到机器人的 QQ 号/);
   assert.equal(orchestrator.calls.length, 0, '拿不到身份时绝不去调 injectOwnerMessage');
 });
@@ -266,4 +265,31 @@ test('附件：超过 8 个只取前 8 个（与后端上限对齐）', async ()
   const r = await chat.send({ text: '一堆文件', files: many });
   assert.equal(r.ok, true);
   assert.equal(orchestrator.calls[0].msg.files.length, 8);
+});
+
+test('模型回复失败：send 要把 warning 带回来（消息已入库，不能当成功空回复）', async () => {
+  const orchestrator = makeOrchestrator({ ok: true, ran: true, items: [], warning: '回复失败：upstream 500' });
+  const { chat } = makeChat({ orchestrator });
+  const r = await chat.send({ text: '在吗' });
+  assert.equal(r.ok, true);
+  assert.match(r.warning, /upstream 500/);
+});
+
+test('机器人账号换了：专属会话跟随当前 selfId，不沿用旧号', async () => {
+  const file = path.join(TMP, 'pet-chat-switch.json');
+  const mk = (selfId) => createPetChat({
+    deps: {
+      orchestrator: makeOrchestrator(),
+      store: makeStore(),
+      stateFile: file,
+      selfId,
+      catalog: () => [],
+      image: async () => ''
+    }
+  });
+  const a = mk('100086');
+  assert.equal((await a.snapshot()).chatKey, 'private:100086');
+  const b = mk('200086');
+  assert.equal((await b.snapshot()).chatKey, 'private:200086', '换号后必须用新号');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).ownerChatKey, 'private:200086');
 });

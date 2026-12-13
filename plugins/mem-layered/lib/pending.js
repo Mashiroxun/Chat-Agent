@@ -13,7 +13,7 @@
 //   2. completeTodo 的匹配从"必须完全相等"放宽成"包含即算完成"——
 //      模型复述待办时几乎不会一字不差（内置版那版基本删不掉东西）。
 import path from 'node:path';
-import { ensureDir, readJson, writeJson, num } from './util.js';
+import { ensureDir, readJsonStrict, quarantineFile, writeJson, num } from './util.js';
 
 /** 单文件上限：超了就丢最旧的，别让它无限长。 */
 const MAX_TODOS = 60;
@@ -40,16 +40,39 @@ export class Pending {
     this.root = path.resolve(root);
     this.file = path.join(this.root, 'todos.json');
     this.settings = settings;
+    this.readOnly = false;
+    this.readError = '';
     ensureDir(this.root);
   }
 
   #read() {
-    const raw = readJson(this.file, null);
-    return Array.isArray(raw?.todos) ? raw.todos : [];
+    const read = readJsonStrict(this.file);
+    if (read.ok) {
+      this.readOnly = false;
+      return Array.isArray(read.value?.todos) ? read.value.todos : [];
+    }
+    if (read.parseError) {
+      quarantineFile(this.file, 'corrupt');
+      console.warn('[mem-layered] todos.json 解析失败，已隔离坏档，使用空待办启动');
+      this.readOnly = false;
+      return [];
+    }
+    if (read.missing) {
+      this.readOnly = false;
+      return [];
+    }
+    this.readOnly = true;
+    this.readError = read.error || 'todos.json 读取失败';
+    if (!this.readWarned) {
+      this.readWarned = true;
+      console.warn(`[mem-layered] ${this.readError}；todos.json 只读，拒绝覆盖`);
+    }
+    return [];
   }
 
   /** 写盘时顺手清过期（这是唯一会真正删掉待办的地方）。 */
   #write(todos) {
+    if (this.readOnly) return null;
     const now = Date.now();
     const alive = todos
       .filter((t) => !t.expiresAt || Number(t.expiresAt) > now)
@@ -77,6 +100,7 @@ export class Pending {
     const fixedUid = /^-?\d{5,15}$/.test(rawUid) ? normUid(rawUid) : '';
 
     const todos = this.#read();
+    if (this.readOnly) return { ok: false, error: '待办文件暂时不可读，未写入（保留原文件）' };
     const existing = todos.find(
       (t) => String(t.chatKey) === key && String(t.text).toLowerCase() === body.toLowerCase()
     );
@@ -119,6 +143,7 @@ export class Pending {
     //   强制要求 chatKey，这里却放宽，两个方法口径不一致）。与 add 对齐：fail-closed。
     if (!key) return { ok: false, error: '缺少 chatKey（待办按会话隔离，销掉时必须指明是哪个会话）' };
     const todos = this.#read();
+    if (this.readOnly) return { ok: false, error: '待办文件暂时不可读，未修改（保留原文件）' };
 
     // 严格相等：chatKey 为空的脏数据（旧版本写入/外部改写）不再被任何会话认领，
     // 否则同一条会同时出现在所有群里，谁都能把它销掉。
@@ -193,8 +218,10 @@ export class Pending {
   /** 清掉过期条目（渲染时本来就不显示，这里是把文件真正缩回去）。 */
   sweep() {
     const before = this.#read().length;
-    const after = this.#write(this.#read()).length;
-    return before - after;
+    if (this.readOnly) return 0;
+    const written = this.#write(this.#read());
+    if (!written) return 0;
+    return before - written.length;
   }
 
   stats() {

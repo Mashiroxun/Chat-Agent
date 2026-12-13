@@ -49,7 +49,11 @@ const CHAT_META_LAST_TEXT_MAX = 200;
 // 可靠性：崩溃/断电最多丢 SAVE_THROTTLE_MS 毫秒的消息。正常退出走
 //   flushPendingSaves()（app.js 的 stop() 与两条强制退出兜底都会调），
 //   所以"点退出后消息还在"这条不受影响。
-const SAVE_THROTTLE_MS = 300;
+//
+// 2026-12-05：300ms → 1000ms。实测单群 2.2 万条 / 6MB 时，一次 stringify 约 19ms，
+//   再加整份原子写；300ms 窗口意味着活跃群仍可能每秒重写 3 次。1s 明显降低主线程
+//   占用，崩溃时最多多丢 0.7 秒消息（正常退出仍会 flush）。
+const SAVE_THROTTLE_MS = 1000;
 const saveLastAt = new Map();      // chatKey -> 上次真正落盘的时刻
 const savePending = new Map();     // chatKey -> { state, timer }（待落盘）
 
@@ -191,6 +195,12 @@ function requeueFailedSave(key, state, attempt = 0) {
   if (attempt >= SAVE_RETRY_DELAYS_MS.length) {
     logger.error('store', `会话 ${key} 连续 ${SAVE_RETRY_DELAYS_MS.length} 次重试落盘失败，放弃自动重试`
       + '（内容仍在内存缓存：下一条消息到达会再试写；进程退出时 flushPendingSaves 仍会最后试一次）');
+    // 2026-12-06（复核）：放弃自动重试时必须**继续留在 savePending 里**。
+    //   上面那句日志承诺的两件事都靠这个集合：flushPendingSaves 只扫 savePending，
+    //   #evictIfNeeded 也只跳过 savePending 中的会话。原来直接 return，于是
+    //   "退出前最后试一次"永远扫不到、该会话还会被 LRU 淘汰后从磁盘重读旧内容，
+    //   内存里那批消息凭空消失（磁盘满/被长期占用时确实会发生）。
+    savePending.set(key, { state, timer: null });
     return;
   }
   const timer = setTimeout(() => {
@@ -240,7 +250,7 @@ function saveChat(state, { immediate = false } = {}) {
     return (() => {
       const ok = saveChatNow(state);
       // ⚠️ 2026-11-18 修（P2）：立即写失败（杀软瞬时独占 EPERM/EBUSY）后，原实现
-      //   既不重试也不重新入队 —— 若此后 300ms 内没有新消息，这条内容就只活在内存里，
+      //   既不重试也不重新入队 —— 若此后一个节流窗口内没有新消息，这条内容就只活在内存里，
       //   直到进程退出。这里挂一次 1 秒后的重试（同一个活对象，不必重新入队）。
       if (!ok && !savePending.has(key)) requeueFailedSave(key, state, 0);
       return ok;
@@ -258,7 +268,7 @@ function saveChat(state, { immediate = false } = {}) {
     // 异常，saveChatNow 的 false 返回值被丢弃，会话脱离 savePending，退出兜底
     // 扫不到（与立即写失败路径同一缺口）。
     if (!saveChatNow(state)) requeueFailedSave(key, state, 0);
-  // ⚠️ 2026-11-18 修（P2）：时钟回拨时 `now - last` 会变成负数，延时就成"回拨时长 + 300ms"，
+  // ⚠️ 2026-11-18 修（P2）：时钟回拨时 `now - last` 会变成负数，延时就成"回拨时长 + 节流窗口"，
   //   尾随落盘可能被推迟几小时（这期间断电就丢掉所有新消息）。上限压回节流窗口。
   }, Math.min(SAVE_THROTTLE_MS, Math.max(1, SAVE_THROTTLE_MS - (now - last))));
   // 不因"等落盘"把进程钉住：这个定时器不该阻止进程退出（退出前有显式 flush）。
@@ -322,7 +332,7 @@ export class ChatStore {
    * 重置数据后丢弃全部内存缓存与待落盘（2026-11-23 修 P1）。
    *
    * `/api/reset-data` 清空 data 目录后，stop() 里的 flushPendingSaves() 会把
-   * 内存中还在 300ms 节流窗口 / 退避重试队列里的旧消息重新写回（还会顺带
+   * 内存中还在节流窗口 / 退避重试队列里的旧消息重新写回（还会顺带
    * mkdir 出 messages/），于是"重置后重启聊天记录又回来了"。
    * 这里连定时器一起取消，并清空消息/元信息缓存。
    */
@@ -637,7 +647,7 @@ export class ChatStore {
     const unread = st.messages.filter((m) => !m.read && !m.self);
     for (const m of st.messages) m.read = true;
     // 2026-11-26：这里必须立即落盘。只要模型跑到一半进程崩了/重启，已读标记若还挂在
-    // 300ms 的写节流里，重启后同一批消息会重新变成未读 → 机器人对同一句话再回一遍。
+    // 1s 的写节流里，重启后同一批消息会重新变成未读 → 机器人对同一句话再回一遍。
     // 一次唤醒只写一次，代价可以忽略。
     saveChat(st, { immediate: true });
     return unread;
@@ -660,7 +670,7 @@ export class ChatStore {
       if (!m.read && !m.self) { m.read = true; n++; }
     }
     // 2026-11-29（静默失败专项）：与 drainUnread 同理，已读标记必须立即落盘。
-    //   原来走 300ms 写节流，用户点「标记已读」或「屏蔽」后立刻退出/强杀，
+    //   原来走 1s 写节流，用户点「标记已读」或「屏蔽」后立刻退出/强杀，
     //   标记丢失 → 重启后这批消息又是未读 → 机器人对同一句话再回一遍。
     if (n) saveChat(st, { immediate: true });
     return n;
@@ -681,6 +691,7 @@ export class ChatStore {
     let n = 0;
     for (const m of st.messages) {
       if (m.self) continue;
+      if (m.recalled) continue;   // 撤回消息不再翻回未读，避免重试把撤回内容再喂给模型
       if (m.read && m.ts >= winStart && m.ts <= winEnd) { m.read = false; n++; }
     }
     // 2026-11-29（静默失败专项）：与 drainUnread 同口径 —— "是否该回复"的状态
@@ -705,6 +716,7 @@ export class ChatStore {
     let n = 0;
     for (const m of st.messages) {
       if (m.self) continue;
+      if (m.recalled) continue;   // 同上：撤回内容不参与重试
       if (ids.has(Number(m.id)) && m.read) { m.read = false; n++; }
     }
     if (n) saveChat(st, { immediate: true });   // 同上：重试翻回未读必须立即落盘
@@ -802,7 +814,10 @@ export class ChatStore {
     const removed = before - st.messages.length;
     // 2026-11-29（静默失败专项）：删除消息是破坏性操作，必须立即落盘，
     // 否则节流窗口内退出/强杀会让"已删除"的消息在重启后重新出现。
-    if (removed) saveChat(st, { immediate: true });
+    // NEW-P2-003 同族：破坏性操作落盘失败要留痕（saveChat 失败会退避重试，但界面已显示"已删除"）。
+    if (removed && !saveChat(st, { immediate: true })) {
+      logger.error('store', `会话 ${chatKey} 删除消息已生效但落盘失败（磁盘满/被占用）—— 重启后这些消息可能重新出现`);
+    }
     return removed;
   }
 
@@ -827,14 +842,27 @@ export class ChatStore {
     //   再回一遍）。路由层拿这个映射同步会话快照。
     const idMap = new Map();
     let n = 0;   // 2026-11-29：重写 id 映射时漏掉声明，densify 会抛 ReferenceError
-    for (const m of st.messages) {
+    // 2026-12-06（复核）：**不要原地改 id**。`session.trigger` 持有的是这批消息
+    //   对象的引用（drainUnread / peekUnread / filterVisibleTriggerEntries 全是
+    //   filter，不拷贝），原地改会让活会话的 trigger 悄悄变成新 id；随后
+    //   remapTriggerIds 再按"旧→新"表映射一遍，在 id 有空洞时把**新** id 当成
+    //   旧 id 再前移（旧 [1,3,5] → 新 [1,2,3] 时，新 id=3 会被映射成 2），
+    //   与别的消息撞车，重试时翻错消息。
+    //   改为逐项替换成新对象：旧引用保持旧 id，由 remapTriggerIds 统一映射一次。
+    for (let i = 0; i < st.messages.length; i += 1) {
+      const m = st.messages[i];
       const oldId = Number(m.id);
-      const newId = ++n;
+      const newId = i + 1;
       if (Number.isFinite(oldId)) idMap.set(oldId, newId);
-      m.id = newId;
+      st.messages[i] = { ...m, id: newId };
     }
+    n = st.messages.length;
     st.nextLocalId = n + 1;
-    saveChat(st, { immediate: true });   // 结构性重排必须立即落盘
+    // 2026-12-05 修（NEW-P2-003 同族）：结构性重排必须立刻落盘；失败要留痕，
+    //   否则界面已按新 id 显示、重启后又回到旧 id（消息引用/重试全部错位）。
+    if (!saveChat(st, { immediate: true })) {
+      logger.error('store', `会话 ${chatKey} 的 id 重排已生效但落盘失败（磁盘满/被占用）—— 重启后 id 会回到重排前的状态`);
+    }
     return { before, after: n + 1, holes: before - (n + 1), idMap };
   }
 
@@ -850,7 +878,10 @@ export class ChatStore {
       // 2026-11-29（静默失败专项）：清空是破坏性操作，必须立即落盘 ——
       //   走节流写入时，用户点「清空」后立刻退出/强杀，磁盘上的消息还在，
       //   重启后"清空过的记录又回来了"。
-      saveChat(st, { immediate: true });
+      // 2026-12-05 修（NEW-P2-003 同族）：落盘失败必须留痕（否则只有内存变了）。
+      if (!saveChat(st, { immediate: true })) {
+        logger.error('store', `会话 ${chatKey} 已清空但落盘失败（磁盘满/被占用）—— 重启后这些消息可能重新出现`);
+      }
     }
     return removed;
   }
@@ -882,7 +913,23 @@ export class ChatStore {
 
   #trim(st) {
     if (this.maxPerChat > 0 && st.messages.length > this.maxPerChat) {
-      st.messages.splice(0, st.messages.length - this.maxPerChat);
+      const over = st.messages.length - this.maxPerChat;
+      // 2026-12-06（复核）：不能无脑从头部裁。未读消息一旦被裁掉就永远不会被回复，
+      //   也不在存档里（重试会报"触发消息已无法定位"）—— 等于静默丢消息。
+      //   先裁已读 / 自己发的旧消息，未读优先保留。
+      let removed = 0;
+      for (let i = 0; i < st.messages.length && removed < over; i += 1) {
+        const m = st.messages[i];
+        if (m && (m.read || m.self)) {
+          st.messages.splice(i, 1);
+          i -= 1;
+          removed += 1;
+        }
+      }
+      // 未读本身就超过上限（暂停/长时间积压）时仍按最旧裁剪，否则内存无上限。
+      if (st.messages.length > this.maxPerChat) {
+        st.messages.splice(0, st.messages.length - this.maxPerChat);
+      }
     }
   }
 }

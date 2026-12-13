@@ -50,6 +50,42 @@ export const PANEL_ROUTE_PREFIX = '/plugin-panel';
 /** `@data` 段：映射到 <DATA_DIR>/plugin-data/<id>/（插件的运行时数据）。 */
 export const PANEL_DATA_SEGMENT = '@data';
 
+/**
+ * 取 URL / pathname 里的 panel id（纯函数，主进程与 app.js 共用）。
+ *
+ * 2026-12-06（P2）：面板请求必须能证明"我来自哪个面板"。Electron 主进程
+ * 用 frame URL 里的 id 与 @data 目标 id 比对；服务端再用 Referer 兜一层。
+ * 这里只做格式提取，不判断该 id 是否存在；权限判断仍在路由层。
+ *
+ * @param {string} raw URL、pathname 或 `/plugin-panel/<id>/...`
+ * @returns {string} 合法 id；不是面板路径时返回空串
+ */
+export function panelIdFromUrl(raw) {
+  const text = String(raw ?? '');
+  if (!text) return '';
+  let pathname = text;
+  try { pathname = new URL(text, 'http://127.0.0.1:1').pathname; } catch { /* 按 pathname 处理 */ }
+  try { pathname = decodeURIComponent(pathname); } catch { /* 坏编码按原样 */ }
+  const m = /^\/plugin-panel\/([A-Za-z0-9][A-Za-z0-9._-]*)(?:\/|$)/.exec(pathname);
+  return m ? m[1] : '';
+}
+
+/**
+ * 该 URL / pathname 是否指向某个面板的 `@data` 运行时数据。
+ * 只做路径分类；是否允许读取由调用方按 token / frame id 判断。
+ * @param {string} raw
+ * @returns {boolean}
+ */
+export function isPanelDataPath(raw) {
+  const text = String(raw ?? '');
+  if (!text) return false;
+  let pathname = text;
+  try { pathname = new URL(text, 'http://127.0.0.1:1').pathname; } catch { /* 按 pathname 处理 */ }
+  try { pathname = decodeURIComponent(pathname); } catch { /* 坏编码按原样 */ }
+  const segs = pathname.split('/').filter(Boolean);
+  return segs.length >= 3 && segs[0] === PANEL_ROUTE_PREFIX.slice(1) && segs[2] === PANEL_DATA_SEGMENT;
+}
+
 /** api.storage 的落盘文件名 —— 也是页面默认的数据通道。 */
 export const PANEL_DATA_FILE = 'storage.json';
 

@@ -13,11 +13,12 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 test('Electron IPC：不透明度夹取、启动失败上报限长、模块目录走校验器', () => {
   const m = read('electron/main.js');
   assert.match(m, /Math\.min\(1, Math\.max\(0\.3/, 'set-opacity 必须夹到 0.3~1');
-  assert.match(m, /\.replace\(\/\[\\r\\n\]\+\/g, ' '\)\.slice\(0, 40\)/, 'boot-failure alive 必须去换行并限长');
+  assert.match(m, /const oneLine = \(value, max\) =>/, 'boot-failure 必须先压成单行');
+  assert.match(m, /\.replace\(\/\[\\r\\n\\u2028\\u2029\]\+\/g, ' '\)/, 'boot-failure 必须清理换行/行分隔符');
+  assert.match(m, /oneLine\(l, 400\)/, 'boot-failure 单条最多 400 字符');
   assert.match(m, /\.slice\(0, 200\)/, 'boot-failure 日志最多 200 条');
-  assert.match(m, /\.slice\(0, 400\)/, 'boot-failure 单条最多 400 字符');
   assert.match(m, /20 \* 1024/, 'boot-failure 总长最多 20KB');
-  assert.match(m, /resolveModuleDir\(\{ base, kind, relDir \}\)/, 'modules:open-dir 必须走 resolveModuleDir');
+  assert.match(m, /resolveExistingModuleDir\(\{ base, kind, relDir \}\)/, 'modules:open-dir 必须走 realpath/目录校验');
   assert.match(m, /if \(!r\.ok\) return \{ ok: false/, '校验失败必须直接拒绝');
 });
 
@@ -63,7 +64,9 @@ test('模块导入：禁止可执行后缀 + 文件数/总大小上限 + 二次�
   assert.match(s, /const BANNED_EXT = \/\\\.\(exe\|dll\|bat\|cmd\|com\|msi\|scr\|ps1\|vbs\|sh\|lnk\)\$\/i/, '可执行后缀黑名单');
   assert.match(s, /const MAX_FILES = 300;/, '文件数上限');
   assert.match(s, /const MAX_TOTAL = 64 \* 1024 \* 1024;/, '总大小上限');
-  assert.match(s, /relCheck\.startsWith\('\.\.'\) \|\| path\.isAbsolute\(relCheck\)/, '落地前二次路径校验');
+  // 2026-12-11（DB-5）：旧判据 startsWith('..') 会把 ..config.js 这类合法文件名误判为穿越；
+  // 新判据只挡真正的 '..' 与 '../' / '..\' 前缀，更精确且同样挡住绝对路径。
+  assert.match(s, /relCheck === '\.\.' \|\| relCheck\.startsWith\('\.\.\/'\) \|\| relCheck\.startsWith\('\.\.\\\\'\) \|\| path\.isAbsolute\(relCheck\)/, '落地前二次路径校验');
 });
 
 test('壁纸导入轮询：job 消失/超时也要 clearInterval，不能永久空转', () => {

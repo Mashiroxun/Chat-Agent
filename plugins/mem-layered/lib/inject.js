@@ -25,6 +25,13 @@ const HEADER = '【可能相关的旧事】';
 const FOOTER = '（不确定就别提；要更细可以翻归档）';
 /** 睡眠重演的段头（v1.7.0）—— 与"相关旧事"分开，读起来是"突然想起"而不是"你查过"。 */
 const REPLAY_HEADER = '【突然想起】';
+/**
+ * 碎片级“上一轮给过”的有效期。旧实现只存 Set、没有时间戳，安静几周后同一句原话
+ * 仍会被当成“上一轮给过”永久静默；6 小时既能跨连续对话，又不会跨天误伤。
+ */
+const LAST_MID_TTL_MS = 6 * 60 * 60 * 1000;
+/** 单会话 stale 表上限（正常一次 build 最多 4 条；上限防御脏数据/手动注入）。 */
+const LAST_MID_MAX = 64;
 
 export class Injector {
   /**
@@ -52,13 +59,55 @@ export class Injector {
      * @type {Map<string, Set<string>>}
      */
     this.lastMids = new Map();
+    /** 与 lastMids 平行的“加入时间”，用于 TTL；老 Set 手动注入时允许缺时间。 */
+    this.lastMidsAt = new Map();
   }
 
   /** 取某个会话的 stale 碎片表（没有就建）。 */
   #midsFor(chatKey) {
     let s = this.lastMids.get(chatKey);
     if (!s) { s = new Set(); this.lastMids.set(chatKey, s); }
+    if (!this.lastMidsAt.has(chatKey)) this.lastMidsAt.set(chatKey, new Map());
     return s;
+  }
+
+  #midsAtFor(chatKey) {
+    let m = this.lastMidsAt.get(chatKey);
+    if (!m) { m = new Map(); this.lastMidsAt.set(chatKey, m); }
+    return m;
+  }
+
+  /** 这条 mid 是否仍在“上一轮给过”的有效期内。缺时间戳的旧 Set 保持旧行为（视为 stale）。 */
+  #isMidStale(chatKey, mid) {
+    const set = this.lastMids.get(chatKey);
+    if (!set?.has(mid)) return false;
+    const at = Number(this.lastMidsAt.get(chatKey)?.get(mid));
+    if (!at) return true;
+    if (withinWindow(at, LAST_MID_TTL_MS)) return true;
+    set.delete(mid);
+    this.lastMidsAt.get(chatKey)?.delete(mid);
+    return false;
+  }
+
+  /** 过期清理 + 单会话条数上限；正常路径每次 build 调一次即可。 */
+  #pruneMids(chatKey) {
+    const set = this.lastMids.get(chatKey);
+    if (!set) return;
+    const ats = this.lastMidsAt.get(chatKey);
+    for (const mid of [...set]) {
+      const at = Number(ats?.get(mid));
+      if (!at || !withinWindow(at, LAST_MID_TTL_MS)) {
+        set.delete(mid);
+        ats?.delete(mid);
+      }
+    }
+    if (set.size > LAST_MID_MAX) {
+      for (const mid of [...set]) {
+        if (set.size <= LAST_MID_MAX) break;
+        set.delete(mid);
+        ats?.delete(mid);
+      }
+    }
   }
 
   #recentlyInjected(chatKey, chunkId, cooldownMs) {
@@ -130,7 +179,7 @@ export class Injector {
     // 判据用 **mid**（宿主消息 id）：它跨块、跨 rollup 都不变，是最稳的身份。
     // ⚠️ 只跳过"已经被给过的碎片"，绝不因此拒绝整轮新内容。
     const staleSkip = s.staleSnippetSkip !== false;
-    const stale = this.#midsFor(key);
+    if (staleSkip) this.#pruneMids(key);
     let staleHits = 0;
 
     const lines = [];
@@ -161,7 +210,7 @@ export class Injector {
         if (seen.has(text)) continue;
         if (staleSkip) {
           const mid = l.mid ?? l.localId;
-          if (mid != null && stale.has(String(mid))) { staleHits += 1; continue; }
+          if (mid != null && this.#isMidStale(key, String(mid))) { staleHits += 1; continue; }
         }
         seen.add(text);
         contributed = true;
@@ -249,11 +298,17 @@ export class Injector {
     // ⚠️ 只记**真的写进提示词的那些行**的 mid。预算裁掉的行模型根本没看到，
     //    把它算成"给过了"，下一轮该给的也不给 —— 白丢命中。
     const mids = this.#midsFor(key);
+    const midsAt = this.#midsAtFor(key);
     mids.clear();
+    midsAt.clear();
+    const nowMid = Date.now();
     for (let i = 0; i < picked.length; i += 1) {
       const l = lines[i];
       const mid = l?.mid ?? l?.localId;
-      if (mid != null) mids.add(String(mid));
+      if (mid != null) {
+        mids.add(String(mid));
+        midsAt.set(String(mid), nowMid);
+      }
     }
     // 只有一条时可省掉免责尾注 —— 15 个字符，单条命中时占比 7%，
     // 而"不确定就别提"这句忠告在有多条候选时才真的有用。
@@ -335,8 +390,8 @@ export class Injector {
       const text = String(sn.text || '').replace(/\s+/g, ' ').trim();
       if (!text) continue;
       const mid = sn.mid ?? sn.localId;
-      // 这句原话上一轮刚给过（本会话）→ 整块不播（内容零新增，纯占token）
-      if (mid != null && this.#midsFor(key).has(String(mid))) return empty;
+      // 这句原话上一轮刚给过（且仍在 TTL 内）→ 整块不播（内容零新增，纯占token）
+      if (mid != null && this.#isMidStale(key, String(mid))) return empty;
       lines.push(text);
       if (lines.length >= 2) break;
     }
@@ -371,9 +426,11 @@ export class Injector {
     if (chatKey) {
       this.recent.delete(String(chatKey));
       this.lastMids.delete(String(chatKey));
+      this.lastMidsAt.delete(String(chatKey));
     } else {
       this.recent.clear();
       this.lastMids.clear();
+      this.lastMidsAt.clear();
       this.lastLines = [];
     }
   }

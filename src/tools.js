@@ -18,6 +18,7 @@ import { validateImageUrl, safeFetchBinary, browseLockState, checkBrowseLock } f
 import { webSearch, webFetch } from './web-search.js';
 import { expandForwardNodes, fetchForwardNodes } from './onebot.js';
 import { registerTool, listTools } from './tool-registry.js';
+import { sanitizeToolContext } from './plugin-context.js';
 import { holidayOn, upcomingHoliday } from './holidays.js';
 import { compressImage } from './image-compress.js';
 import { isGifBuffer, gifToVideoDataUrl, resolveGifRoute, gifFrameDataUrls } from './gif-to-video.js';
@@ -62,6 +63,19 @@ function parseMessageId(raw) {
   return /^-?\d{1,20}$/.test(s) ? s : null;
 }
 
+/** 引用发送前验归属：id 必须是当前会话存档里的消息（store 不支持时只校验格式）。 */
+function replyTargetError(ctx, raw) {
+  if (raw === undefined || raw === null || String(raw).trim() === '') return '';
+  const mid = parseMessageId(raw);
+  if (!mid) return 'replyToMessageId 必须是消息的数字 id（可为负，可带 #）';
+  try {
+    if (typeof ctx?.store?.findByMid === 'function' && !ctx.store.findByMid(ctx.chatKey, mid)) {
+      return `引用的消息 #${mid} 不在当前会话里，不能用它做引用`;
+    }
+  } catch { /* store 异常不应阻断发送格式校验 */ }
+  return '';
+}
+
 /**
  * 协议端 get_msg 返回的消息是否属于当前会话。
  * 2026-11-28 修（P2）：read_forward / msg_reactions 拿着裸 message_id 直接问协议端，
@@ -82,7 +96,9 @@ function msgBelongsToChat(msg, ctx) {
     if (hasGroup) return false;   // 群消息不能进私聊
     const uid = msg.user_id ?? msg.sender?.user_id ?? msg.sender?.uin;
     if (uid === undefined || uid === null || uid === '') return false;
-    return String(uid) === String(ctx.chatId);
+    // 机器人自己发的消息也在当前私聊里（引用/表情查看/转发展开都该允许）。
+    return String(uid) === String(ctx.chatId)
+      || (String(ctx.selfId || '') !== '' && String(uid) === String(ctx.selfId));
   }
   return false;
 }
@@ -190,6 +206,7 @@ export function getImagePartsOrVideo(text, results) {
   const gifAsImage = [];
   let gifFrameCount = 0;
   for (const r of results) {
+    if (!r || r.error) continue;
     if (r?.gifVideo) {
       parts.push({ type: 'video_url', video_url: { url: r.gifVideo.dataUrl } });
     } else if (Array.isArray(r?.gifFrames) && r.gifFrames.length) {
@@ -272,7 +289,7 @@ export async function collectImageResults(ctx, media, midKey, { max = 8, cacheOf
           // 2026-11-27 BUGHUNT-V1 BUG-3 最后防线：只允许 image/* 进 data URL，
           // 杜绝 text/html 之类被拼成 data:text/html;base64,... 喂给视觉模型。
           if (!/^image\/(?:png|jpeg|gif|webp|bmp)$/i.test(String(mime || ''))) {
-            results.push({ error: '缓存图片类型异常，已跳过', kind: cached.kind });
+            failed.push('缓存图片类型异常，已跳过');
             continue;
           }
           results.push({
@@ -361,21 +378,26 @@ function err(message) {
 // 原来只滤 recalled —— 屏蔽名单（全局 + 按群）成员的发言与拍一拍轻量记录会被
 // 翻页工具旁路读出/转发出去，违背"被屏蔽者不存档不触发不进提示词"的语义。
 // 口径对齐 buildPastState 的可见性过滤。
+function isBlockedSender(ctx, senderId) {
+  const sid = String(senderId ?? '');
+  if (!sid) return false;
+  if (isGloballyBlocked(sid)) return true;
+  const per = getConfig().blocklist?.[ctx.chatId];
+  return Array.isArray(per) && per.some((x) => String(x) === sid);
+}
+
 function visibleInArchive(ctx, m) {
   if (!m || m.recalled) return false;
   if (m.isPoke) return false;
   const sid = String(m.senderId ?? '');
-  if (sid) {
-    if (isGloballyBlocked(sid)) return false;
-    const per = getConfig().blocklist?.[ctx.chatId];
-    if (Array.isArray(per) && per.some((x) => String(x) === sid)) return false;
-  }
+  if (sid && isBlockedSender(ctx, sid)) return false;
   return true;
 }
 
 // 找不到消息 id 时，把当前会话真实可见的 id 告诉模型，避免它继续瞎猜。
 function midHint(ctx) {
   const mids = ctx.store.recent(ctx.chatKey, { limit: 60 })
+    .filter((m) => visibleInArchive(ctx, m))
     .map((m) => m.mid)
     .filter((v) => v !== null && v !== undefined && String(v) !== '');
   const uniq = [...new Set(mids.map(String))].slice(-8);
@@ -386,7 +408,8 @@ function midHint(ctx) {
 
 // 需要数字 QQ 号但模型传了名字时，把当前会话真实可见的成员列出来，让它选一个。
 function memberHint(ctx) {
-  const members = ctx.store.activeMembers(ctx.chatKey, 8);
+  const members = (ctx.store.activeMembers(ctx.chatKey, 8) || [])
+    .filter((m) => !isBlockedSender(ctx, m?.userId));
   if (!members.length) return '当前没有可用的成员列表，请先等有群友发言后再试';
   const lines = members.map((m) => `- ${m.name}：${m.userId}`).join('\n');
   return `请从当前会话成员里选一个 QQ 号填进去：\n${lines}`;
@@ -662,6 +685,8 @@ function registerAllTools() {
       try {
         const messages = normalizeMessageList(args.messages);
         if (!messages.length) return err('消息内容为空');
+        const replyErr = replyTargetError(ctx, args.replyToMessageId);
+        if (replyErr) return err(replyErr);
         // ── 泄露闸前移（2026-10-26）─────────────────────────────────────
         // 原先这道闸只在 reply-rescue 里（"正文被抢救成消息"那条路），而模型自己调
         // send_message 时完全没有检查 —— 群友伪造【…】系统段 → 模型把系统提示原文
@@ -703,14 +728,22 @@ function registerAllTools() {
         // 动作回执（0.4.9.3）：除了"发了几条"，还要回显 @ 的是谁、引用的是哪条。
         // 只回 sent/messageIds 时，@ 填了个不存在的号、或协议端把 @ 吃掉，
         // 模型都无从得知，下一轮就会按"我已经 @ 过他了"继续说话。
-        return ok({
+        const payload = {
           sent: realSent.length,
           deduped: deduped.length,
           failed: result.failed.length,
           messageIds: realSent.map((s) => s.messageId).filter(Boolean),
           ...actionLanding(ctx, args),
           note: note.join('')
-        });
+        };
+        // 2026-12-04（NEW-03）：非禁言的部分失败必须标 isError —— 编排器的收尾
+        //   判据（noError）只看 isError，而 ok() 只把 payload 塞进 content、不透传
+        //   failed 字段，于是"半截话"会被当成发送完成自动收尾，失败分片再没有
+        //   补发机会（群里少了中间/尾部，会话却记为 done）。
+        //   禁言是终态（note 已要求"直接结束本轮"），保持成功以便正常收尾。
+        const allMuted = result.failed.length > 0 && result.failed.every((f) => f.muteRejection);
+        const hardFailed = result.failed.length > 0 && !allMuted;
+        return hardFailed ? { content: JSON.stringify(payload), isError: true } : ok(payload);
       } catch (error) {
         // 禁言终态错误（F4）：全败且签名是禁言（sender 已标记该群禁言状态）。
         // 作为终态返回：模型收到后应停止重试发送 —— 重试除了烧 token 没有任何意义。
@@ -1069,6 +1102,10 @@ function registerAllTools() {
         }
 
         const summary = String(args.title || '').slice(0, 60) || `${nodes.length} 条聊天记录`;
+        if (looksLikeLeak(summary)) {
+          logger.warn('send-guard', `疑似系统提示/内部配置泄露，已拦截一次合并转发标题（${ctx.chatKey || ''}）`);
+          return err('这个标题看起来是系统提示词或内部配置，不能发到群里。请换一个普通的标题。');
+        }
         const data = await ctx.sender.sendForward(chatKey, nodes, { summary, source: '聊天记录' });
         return ok({
           forwarded: true,
@@ -1348,6 +1385,7 @@ function registerAllTools() {
       try {
         const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
         if (entry?.recalled) return err(`#${args.messageId} 已被撤回，不能再展开/转发其内容。`);
+        if (entry && !visibleInArchive(ctx, entry)) return err(`#${args.messageId} 当前不可见（发送者在屏蔽名单中），不能展开/转发。`);
         if (!entry) {
           // 2026-10-21：引用块里会带「被引用那条」的 #数字，它可能已经滑出本会话的存档
           // 窗口（或压根没被白名单收进来）。这种 id 不该判死刑 —— 直接问协议端：
@@ -1358,6 +1396,12 @@ function registerAllTools() {
             //   否则群 A 里填一个群 B 的 id 就能把 B 的转发正文/图片展开进 A。
             if (!msgBelongsToChat(msg, ctx)) {
               return err(`#${args.messageId} 不在当前会话里，不能展开别的群/私聊的转发。${midHint(ctx)}`);
+            }
+            const protocolSender = msg?.user_id ?? msg?.sender?.user_id ?? msg?.sender?.uin;
+            if (protocolSender !== undefined && protocolSender !== null
+              && String(protocolSender) !== String(ctx.selfId || '')
+              && isBlockedSender(ctx, protocolSender)) {
+              return err(`#${args.messageId} 当前不可见（发送者在屏蔽名单中），不能展开/转发。`);
             }
             const segs = Array.isArray(msg?.message) ? msg.message : null;
             if (!segs || !segs.some((s) => String(s?.type ?? '') === 'forward')) {
@@ -1425,7 +1469,8 @@ function registerAllTools() {
       properties: { limit: { type: 'integer', description: '默认 10，最大 20' } }
     },
     async execute(ctx, args) {
-      const members = ctx.store.activeMembers(ctx.chatKey, Math.min(20, Math.max(1, Number(args.limit) || 10)));
+      const members = (ctx.store.activeMembers(ctx.chatKey, Math.min(20, Math.max(1, Number(args.limit) || 10))) || [])
+        .filter((m) => !isBlockedSender(ctx, m?.userId));
       return ok({
         members: members.map((m) => ({
           userId: m.userId,
@@ -1500,6 +1545,7 @@ function registerAllTools() {
       const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
       if (!entry) return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
       if (entry.recalled) return err(`消息 ${args.messageId} 已被撤回，内容不可再读取。`);
+      if (!visibleInArchive(ctx, entry)) return err(`消息 ${args.messageId} 当前不可见（发送者在屏蔽名单中），不能读取。`);
       return ok({
         messageId: entry.mid,
         time: new Date(entry.ts).toLocaleString('zh-CN', { hour12: false }),
@@ -1528,6 +1574,7 @@ function registerAllTools() {
         const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
         if (!entry) return err(`当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
         if (entry.recalled) return err(`消息 ${args.messageId} 已被撤回，图片不可再查看。`);
+        if (!visibleInArchive(ctx, entry)) return err(`消息 ${args.messageId} 当前不可见（发送者在屏蔽名单中），不能查看图片。`);
         // 缓存键要和入库侧（image-cache.js 用 event.message_id）对上 —— 容错掉模型可能带来的 '#'
         // 2026-11-24 修（第五轮 P3）：改用查到的 entry.mid 当键（入库侧就是它）——
         //   原先只剥 '#' 不 trim，模型传 " #123 " 时缓存查不中已入库的图，回退过期直链报错。
@@ -1882,7 +1929,9 @@ function registerAllTools() {
     },
     async execute(ctx, args) {
       const today = holidayOn(new Date());
-      const days = args.days != null ? Math.max(0, Number(args.days) || 0) : 7;
+      const days = args.days != null
+        ? Math.min(366, Math.max(0, Number(args.days) || 0))
+        : 7;
       const upcoming = upcomingHoliday(days);
       const out = {
         today: today ? { name: today.name, greeting: today.greeting, type: today.type } : null,
@@ -1952,6 +2001,8 @@ function registerAllTools() {
         if (!/^https?:\/\//i.test(url)) {
           return err('只支持 http(s) 图片直链。本地文件路径不能发（那会暴露宿主文件系统）。');
         }
+        const replyErr = replyTargetError(ctx, args.replyToMessageId);
+        if (replyErr) return err(replyErr);
         // 每次运行的状态挂在 ctx 上（ctx 每次运行新建，天然隔离、不用持久化）
         ctx.sendImageState = ctx.sendImageState || { previewed: [], previews: 0, sent: 0 };
         const st = ctx.sendImageState;
@@ -2141,6 +2192,7 @@ function registerAllTools() {
         const entry = ctx.store.findByMid(ctx.chatKey, args.messageId);
         if (!entry) return err(`在当前会话找不到消息 ${args.messageId}。${midHint(ctx)}`);
         if (entry.recalled) return err(`消息 ${args.messageId} 已被撤回，视频不可再读取。`);
+        if (!visibleInArchive(ctx, entry)) return err(`消息 ${args.messageId} 当前不可见（发送者在屏蔽名单中），不能读取视频。`);
         const videoMedia = (entry.media || []).find((m) => m.kind === 'video');
         if (!videoMedia) return err('该消息没有视频（媒体里没有 video 段）');
         if (!ctx.videoReader) return err('视频读取服务未启用');
@@ -2328,6 +2380,16 @@ export function toOpenAiTools(defs) {
   }));
 }
 
+/**
+ * 某个工具定义是否允许拿原始宿主对象（onebot/store/sender）。
+ * 内置工具（无 skillId）与 fullHostAccess 的插件为 true；普通第三方插件 false。
+ */
+function toolHasFullHostAccess(def) {
+  if (!def || def.fullHostAccess === true) return true;
+  if (!def.skillId) return true;
+  try { return skillManager.registry.get(def.skillId)?.fullHostAccess === true; } catch { return false; }
+}
+
 /** 找到并执行一个工具调用。返回 { content, isError }，content 为 string 或 parts 数组。 */
 export async function executeTool(defs, ctx, name, argsJson) {
   // 兼容：name 可能是 id（英文）或 name（中文显示名）
@@ -2365,7 +2427,11 @@ export async function executeTool(defs, ctx, name, argsJson) {
     }
   }
   try {
-    return await def.execute(ctx, args ?? {});
+    // 2026-12-06：第三方插件工具默认只拿"当前会话"门面，避免 ctx.onebot 直连；
+    // 内置工具 / harness core / trustedPlugins / forge 安装保持原 ctx。
+    // manifest 自报 qq_raw 不再自动提权（只有 fullHostAccess 才行）。
+    const execCtx = toolHasFullHostAccess(def) ? ctx : sanitizeToolContext(ctx);
+    return await def.execute(execCtx, args ?? {});
   } catch (error) {
     return { content: `错误：${error?.message ?? error}`, isError: true };
   }

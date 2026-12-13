@@ -8,7 +8,10 @@ test('T2-1：入站事件按“会话 + message_id”去重，且有容量上限
   const from = app.indexOf('function inboundKeyOf');
   const seg = app.slice(from, app.indexOf('function ingestQueueKey', from));
   assert.match(seg, /event\.message_id == null/, '缺 mid 不去重');
-  assert.match(seg, /group:\$\{event\.group_id\}/, '键里必须带群号');
+  // 2026-12-06：chatKey 统一走 inboundChatKey（群临时会话按 private:<user>，
+  // 避免与同群普通消息撞命名空间），不再在去重函数里直接拼 group:。
+  assert.match(seg, /const chat = inboundChatKey\(event\)/, '键必须与入库用同一个 chatKey');
+  assert.match(app, /export function inboundChatKey\(event\)/, 'chatKey 计算须有唯一实现');
   assert.match(seg, /return true/, '重复 mid 须返回 true');
   assert.match(seg, /SEEN_MID_MAX/, '须有容量上限');
   assert.match(seg, /SEEN_MID_WINDOW_MS/, '须有时间窗');

@@ -37,6 +37,10 @@ let log = () => {};
 
 // chatKey -> { until: 到期时间戳(0=直到明确解禁), notedAt: 记录时间(ms) }
 const mutedUntil = new Map();
+// chatKey -> 刚被 isMuted() 到期清理掉的明确禁言。编排层每次唤醒都会先 check()，
+// 而 check() 会调用 isMuted() 把过期记录删掉；如果不留这个“刚过期”标记，
+// 紧接着的一条 result=120 发送拒绝就看不到旧时长，仍会写成 until=0 的永久禁言。
+const recentlyExpired = new Map();
 const changeListeners = new Set();   // 禁言状态变化订阅者（编排层缓存穿透用）
 
 /** 通知所有订阅者：某会话的禁言状态变了。订阅者抛错不影响状态写入本身。 */
@@ -64,19 +68,29 @@ export function noteMuted(chatKey, durationSec = 0) {
   const sec = Number(durationSec) || 0;
   const now = Date.now();
   const prev = mutedUntil.get(key);
+  const hadExpired = recentlyExpired.has(key);
   // N(第五轮)：明确时长不得被"时长未知"降级。发送拒绝兜底（result=120，含风控
   // 误判）会调 noteMuted(key, 0)，若此前 group_ban 已记录明确时长（如 600s），
   //  unconditional 覆盖会把 until 清零、失去到期自动失效。已知时长优先保留。
   const keepKnown = sec <= 0 && prev && Number(prev.until) > now;
-  const until = keepKnown ? Number(prev.until) : (sec > 0 ? now + sec * 1000 : 0);
+  // 2026-12-06（P2）：明确时长已经过期、但还没有被 isMuted/解禁通知清掉时，
+  // 一条"时长未知"的发送拒绝不能把它升级成 until=0 的永久禁言。用一个短
+  // 复核窗口兜底，窗口过后交回协议端查询/下一次发送判断。
+  const knownExpired = sec <= 0
+    && (hadExpired || (prev && Number(prev.until) > 0 && Number(prev.until) <= now));
+  if (sec > 0) recentlyExpired.delete(key);   // 新的明确时长覆盖旧标记
+  const until = keepKnown ? Number(prev.until)
+    : (knownExpired ? now + 60_000 : (sec > 0 ? now + sec * 1000 : 0));
+  if (knownExpired) recentlyExpired.delete(key);   // 标记只用一次；60 秒记录本身会接力
   mutedUntil.set(key, { until, notedAt: now });
-  log(`群 ${key} 进入禁言${sec > 0 ? `（${sec} 秒）` : keepKnown ? '（沿用已知时长）' : '（时长未知）'}，期间跳过处理`);
+  log(`群 ${key} 进入禁言${sec > 0 ? `（${sec} 秒）` : keepKnown ? '（沿用已知时长）' : knownExpired ? '（旧时长已过期，60 秒后复核）' : '（时长未知）'}，期间跳过处理`);
   notifyChange(key, true);
 }
 
 /** 明确解禁。 */
 export function noteUnmuted(chatKey) {
   const key = String(chatKey || '');
+  recentlyExpired.delete(key);
   const had = mutedUntil.delete(key);
   // 2026-11-24 修：无论此前是否有记录，都要把"解禁"广播出去。
   // 原实现只在 delete 返回 true 时通知，但解禁通知常与复检清记录/到期清理
@@ -99,6 +113,7 @@ export function isMuted(chatKey) {
   const notedAt = Number(rec.notedAt) || 0;
   const clockSkewed = notedAt > 0 && elapsedSince(notedAt) === Infinity;
   if (clockSkewed || (rec.until && Date.now() >= rec.until)) {
+    recentlyExpired.set(key, Date.now());
     mutedUntil.delete(key);
     // 到期自动失效也要通知：否则编排层缓存里"禁言中"会继续蒙到 TTL 结束
     notifyChange(key, false);
@@ -173,7 +188,8 @@ export function muteFromTimestamp(untilRaw, nowSec = Math.floor(Date.now() / 100
  */
 export function isMuteRejection(err) {
   const msg = String(err?.message ?? err ?? '');
-  if (!/result=120/.test(msg)) return false;
+  // 2026-12-06（P3）：必须卡词边界，`result=1200` 这类错误码不能被当成 result=120。
+  if (!/result=120(?:\D|$)/.test(msg)) return false;
   const retcode = err?.retcode;
   return retcode == null || retcode === 100;
 }

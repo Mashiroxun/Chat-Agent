@@ -139,6 +139,13 @@ export function isPrivateIp(ip) {
     if (h.startsWith('fec') || h.startsWith('fed') || h.startsWith('fee') || h.startsWith('fef')) return true;
     if (h.startsWith('2001:db8')) return true;
     if (h.startsWith('2001:2:') || h.startsWith('2001:10:') || h.startsWith('2001:20:')) return true;
+    // 2026-12-11 修（DB-4）：Teredo 2001::/32 的末 32 位是"按位取反的客户端 IPv4"，
+    // 攻击者可借此把内网 IPv4 伪装成公网 IPv6 绕过 SSRF 判定（样本
+    // 2001:0:4136:e378:8000:fffe:3fff:fdd2 此前 isPrivateIp 返回 false）。
+    // 与安全模块 fail-closed 口径一致：整段 2001:0: 一律按私网处理（同时覆盖
+    // WHATWG 归一后 `2001::…` 的压缩写法）。6to4(2002:)/NAT64(64:ff9b)/内嵌 IPv4
+    // 的既有判定保持在前面，不受影响。
+    if (/^2001:(?:0:|:)/i.test(h)) return true;
     const sixth4 = h.match(/^2002:([0-9a-f]{1,4}):([0-9a-f]{1,4}):/i);
     if (sixth4) {
       const num = (parseInt(sixth4[1], 16) << 16) + parseInt(sixth4[2], 16);

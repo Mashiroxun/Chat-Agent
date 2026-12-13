@@ -92,6 +92,22 @@ test('搜索框样式：放大镜、对比度、聚焦高亮', () => {
   assert.match(css, /\.mod-search-input::placeholder \{/);
 });
 
+test('筛选条：状态 / 来源分组标签 + 胶囊 + 滑动指示条', () => {
+  assert.match(js, /class="mod-flt-label">状态/);
+  assert.match(js, /class="mod-flt-label">来源/);
+  assert.match(js, /class="mod-flt mod-flt--src/);
+  assert.match(js, /aria-pressed="\$\{f\.id === filter \? 'true' : 'false'\}"/);
+  assert.match(js, /class="mod-flt-ind"/);
+  assert.match(css, /\.mod-flt \{/);
+  assert.match(css, /\.mod-flt-ind \{[\s\S]{0,150}background: var\(--accent\)/);
+  assert.match(css, /\.mod-filters--src \.mod-flt-ind \{[\s\S]{0,180}background: color-mix\(in srgb, var\(--accent\) 13%, transparent\)/);
+  assert.match(js, /function captureModFilterIndicator/);
+  assert.match(js, /function syncModFilterIndicators/);
+  assert.match(js, /ind\.animate\(\[/);
+  assert.match(js, /syncModFilterIndicators\(scope, from\)/);
+  assert.equal(/modChipOn/.test(css), false, '不要再回到只换背景色的淡入');
+});
+
 test('首页更新报告已补上本轮用户可感知改动', () => {
   const home = fs.readFileSync('ui/app/14-chrome.js', 'utf8');
   for (const marker of [

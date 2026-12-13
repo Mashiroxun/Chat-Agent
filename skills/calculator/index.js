@@ -7,6 +7,79 @@
 //   - 进制转换：新增 base_convert 工具（十进制与二/八/十六进制互转）
 // 原有 calculate 工具的 id 与参数结构（expression）保持不变，四则运算行为不变。
 
+const MAX_EXPR_CHARS = 500;
+const MAX_VALUE_CHARS = 1000;
+
+/** 从 start 处的 '(' 找到配对的 ')'，返回下标；找不到返回 -1。 */
+function matchParen(text, start) {
+  let depth = 0;
+  for (let i = start; i < text.length; i += 1) {
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 把"一元负号 + 底数 + ^"改写成可被 JS 解析的等价形式。
+ * 2026-12-13（K2）：正则无法处理任意层嵌套括号；这里用括号配对扫描。
+ * - `-2^2` / `-sqrt(((16)))^2` → `(-1)*(底数)^...`
+ * - `4/-2^2` → `4/(-1)/(底数)^...`
+ * - `4%-2^2` → `4%(底数)^...`（JS 余数符号跟被除数）
+ * - `(-2)^2` 的负号紧跟在 '(' 后，属于负底数，不改写。
+ */
+function rewriteUnaryPower(expr) {
+  let out = '';
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] === '-') {
+      let p = i - 1;
+      while (p >= 0 && /\s/.test(expr[p])) p -= 1;
+      const prev = p >= 0 ? expr[p] : '';
+      const unary = prev === '' || '+*/%,-'.includes(prev);
+      if (unary) {
+        let j = i + 1;
+        while (j < expr.length && /\s/.test(expr[j])) j += 1;
+        let baseStart = j;
+        let baseEnd = -1;
+        if (expr.startsWith('sqrt', j)) {
+          let k = j + 4;
+          while (k < expr.length && /\s/.test(expr[k])) k += 1;
+          if (expr[k] === '(') {
+            const end = matchParen(expr, k);
+            if (end >= 0) baseEnd = end + 1;
+          }
+        } else if (expr[j] === '(') {
+          const end = matchParen(expr, j);
+          if (end >= 0) baseEnd = end + 1;
+        } else {
+          let k = j;
+          while (k < expr.length && /[0-9.]/.test(expr[k])) k += 1;
+          if (k > j) baseEnd = k;
+        }
+        if (baseEnd > baseStart) {
+          let k = baseEnd;
+          while (k < expr.length && /\s/.test(expr[k])) k += 1;
+          if (expr[k] === '^') {
+            const base = expr.slice(baseStart, baseEnd);
+            if (prev === '/') out += `(-1)/(${base})`;
+            else if (prev === '%') out += `(${base})`;
+            else out += `(-1)*(${base})`;
+            i = baseEnd;
+            continue;
+          }
+        }
+      }
+    }
+    out += expr[i];
+    i += 1;
+  }
+  return out;
+}
+
 export function register(api) {
   // ── 工具 1：calculate（原有工具，签名不变）────────────────────────────
   // 在原有 + - * / % 括号 的基础上，额外支持 ^（幂）与 sqrt()（平方根）。
@@ -27,6 +100,9 @@ export function register(api) {
     async execute(ctx, args) {
       const expr = String(args.expression ?? '').trim();
       if (!expr) return { content: '错误：请提供要计算的表达式', isError: true };
+      if (expr.length > MAX_EXPR_CHARS) {
+        return { content: `错误：表达式太长（${expr.length} 字符），最多 ${MAX_EXPR_CHARS} 字符`, isError: true };
+      }
 
       // 安全检查：只允许数字、运算符、括号、小数点，以及 sqrt 这几个字母。
       // 2026-11-28 修（审查 P3）：白名单原来放行半角逗号 —— "1,2" 是合法的
@@ -51,14 +127,10 @@ export function register(api) {
       //   · `2^-3` 的负号在指数位，JS 本就合法，也不动。
       //   2026-11-24 复审修：最初版对 / 与 % 也用前置乘法，4/-2^2 被算成 -16（真值 -1），
       //   静默错答 —— 改为按语境分流（上方三种形式）。
-      const jsExpr = expr
-        .replace(/(^|[+\-*/%,])\s*-\s*(\d+(?:\.\d+)?|sqrt\([^()]*\)|\([^()]*\))(\s*\^)/g,
-          (whole, prev, base, caret) => {
-            if (prev === '/') return `${prev}(-1)/(${base})${caret}`;
-            if (prev === '%') return `${prev}(${base})${caret}`;
-            return `${prev}(-1)*(${base})${caret}`;
-          })
-        .replace(/\^/g, '**');
+      // 2026-12-13（K2）：用括号配对扫描替代有限层正则。`-sqrt(((16)))^2`
+      // 这种任意嵌套的括号都能找到底数；只在一元负号后面确实跟 `^` 时改写，
+      // `(-2)^2`（负底数）保持原样。改完再把 ^ 换成 **。
+      const jsExpr = rewriteUnaryPower(expr).replace(/\^/g, '**');
 
       try {
         // 使用 Function 构造器（比 eval 安全一点，但仍需输入校验）
@@ -97,6 +169,9 @@ export function register(api) {
     },
     async execute(ctx, args) {
       const input = String(args.value ?? '').trim();
+      if (input.length > MAX_VALUE_CHARS) {
+        return { content: `错误：数字太长（${input.length} 字符），最多 ${MAX_VALUE_CHARS} 字符`, isError: true };
+      }
       // 2026-11-23 修（P2）：旧实现把 `0b/0o/0x` 前缀剥掉后仍按默认 10 进制解析，
       //   `base_convert("0b1010", toBase:10)` 会返回 1010（正确是 10），且负数
       //   `-0b1010` 因为前缀没剥掉直接报格式错误。现在前缀参与定源进制；

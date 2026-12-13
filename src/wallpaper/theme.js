@@ -108,6 +108,22 @@ function libraryFolders(steamRoot) {
 function detectWe({ force = false } = {}) {
   if (!force && _weCache && withinWindow(_weCache.at, 60_000)) return _weCache.value;
 
+  // 2026-12-04：控制台「壁纸」页填的非常规安装目录（便携版 / 非 C 盘 Steam）
+  // 必须优先于自动扫描。此前只有壁纸库读了 wallpaperEngineDir，主题跟随和
+  // 聊天侧桌宠控制仍只认 Steam 注册表，用户填了也永远报"没找到"。
+  const custom = String(getConfig()?.wallpaperEngineDir || '').trim();
+  if (custom) {
+    const direct = custom.toLowerCase().endsWith('.exe') ? custom : '';
+    const exe = direct && fileExists(direct)
+      ? direct
+      : EXE_NAMES.map((n) => path.join(custom, n)).find((p) => fileExists(p)) || '';
+    if (exe) {
+      const value = { ok: true, exe, installDir: path.dirname(exe), error: '' };
+      _weCache = { at: Date.now(), value };
+      return value;
+    }
+  }
+
   const roots = new Set();
   const reg = regSteamPath();
   if (reg) roots.add(reg);
@@ -255,7 +271,26 @@ function copyPreview(entry, { softenSmall }) {
 
   if (!fileExists(dest)) {
     fs.mkdirSync(uiDir(), { recursive: true });
-    fs.copyFileSync(entry.previewFile, dest);
+    // 2026-12-06（P3）：直接 copyFileSync 到正式名，进程被杀会留下半文件；
+    // 下一次 fileExists(dest) 又会把它当有效缓存永久复用。改为 tmp + rename，
+    // 并在复用前校验大小与源文件一致。
+    const tmp = `${dest}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    try {
+      fs.copyFileSync(entry.previewFile, tmp);
+      fs.renameSync(tmp, dest);
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+      return null;
+    }
+  } else {
+    // 旧版本/上次中断可能留下与源大小不一致的半文件：删掉重走上面的原子复制。
+    try {
+      const cur = fs.statSync(dest);
+      if (!cur.isFile() || cur.size !== stat.size) {
+        fs.rmSync(dest, { force: true });
+        return copyPreview(entry, { softenSmall });
+      }
+    } catch { /* 并发删除：交给下一拍 */ }
   }
   return { name, soften };
 }

@@ -66,11 +66,12 @@ export async function importZip(buffer, { kind = 'skill', preferId = '' } = {}) 
   // 会先被完整解压进内存。现在 parseZip 内部已下沉这些限制（边解析边限额），
   // 注释才成立。注意下面 unzipToModuleDir 会再解一次，这是既有行为，
   // 因为它要的是"落地"而不是"探测"。
-  const entries = parseZip(buffer);
+  const limits = { maxFiles: MAX_FILES, maxTotal: MAX_TOTAL };
+  const entries = parseZip(buffer, limits);
   const detected = detectKind(entries.map((e) => e.name), kind);
   const baseDir = dirOf(detected);
   fs.mkdirSync(baseDir, { recursive: true });
-  const id = await unzipToModuleDir(buffer, { root: path.dirname(baseDir), type: detected, preferId });
+  const id = await unzipToModuleDir(buffer, { root: path.dirname(baseDir), type: detected, preferId, limits });
   return { kind: detected, id, dir: path.join(baseDir, id), files: entries.length };
 }
 
@@ -102,6 +103,9 @@ export function importPath(src, { kind = 'skill' } = {}) {
   // 单文件（skill.json / index.js …）：包一层以文件名命名的目录，
   // 否则装进去就是散落在 skills/ 根目录里的孤儿文件，永远不会被扫描到。
   if (stat.isFile()) {
+    if (path.basename(abs).toLowerCase() === '.forge-origin.json') {
+      throw new Error('不能单独导入 .forge-origin.json（安装来源标记只能由安装器写）');
+    }
     if (BANNED_EXT.test(abs)) throw new Error(`不支持的文件类型：${path.basename(abs)}`);
     const detected = detectKind([path.basename(abs)], kind);
     const baseDir = dirOf(detected);
@@ -127,6 +131,8 @@ export function importPath(src, { kind = 'skill' } = {}) {
       visited += 1;
       if (visited > MAX_VISIT) throw new Error(`目录条目过多（>${MAX_VISIT}），拒绝导入`);
       if (SKIP_DIR.has(ent.name)) continue;
+      // 来源标记只能由安装器写；本地目录导入不能把它带进来冒充 forge/市场安装。
+      if (ent.name.toLowerCase() === '.forge-origin.json') continue;
       const relPath = rel ? `${rel}/${ent.name}` : ent.name;
       if (ent.isDirectory()) { walk(path.join(dir, ent.name), relPath, depth + 1); continue; }
       if (BANNED_EXT.test(ent.name)) throw new Error(`包含禁止的文件类型：${relPath}`);
@@ -141,6 +147,17 @@ export function importPath(src, { kind = 'skill' } = {}) {
   if (collected.length > MAX_FILES) throw new Error(`文件数量过多（${collected.length} > ${MAX_FILES}）`);
   const total = collected.reduce((s, f) => s + f.size, 0);
   if (total > MAX_TOTAL) throw new Error('文件总大小超过 64MB');
+
+  // 2026-12-06（P3）：目录导入只接受带清单的模块，避免把任意本地目录
+  // （例如 data/、用户配置目录）整棵复制进 skills/ 再被发布接口带走。
+  // 单文件导入仍保留原有语义（调用方明确选中的文件）。
+  const hasManifest = collected.some((f) => {
+    const base = f.rel.split('/').pop().toLowerCase();
+    return base === 'plugin.json' || base === 'skill.json';
+  });
+  if (!hasManifest) {
+    throw new Error('文件夹导入只接受包含 plugin.json / skill.json 的模块目录');
+  }
 
   const detected = detectKind(collected.map((f) => f.rel), kind);
   const baseDir = dirOf(detected);
@@ -175,7 +192,10 @@ export function importPath(src, { kind = 'skill' } = {}) {
     const dest = path.join(target, ...rel.split('/'));
     // 二次防线：解析后必须仍在 target 内（符号链接 / 奇怪文件名也挡在这）
     const relCheck = path.relative(target, dest);
-    if (relCheck.startsWith('..') || path.isAbsolute(relCheck)) {
+    // 2026-12-11 修（DB-5）：与 zip-install.js:143-147 同口径 —— `startsWith('..')`
+    // 把合法文件名 `..config.js` 也当成路径穿越（path.relative 返回 '..config.js'）。
+    // 正确判据是恰好等于 '..' 或以 '../' / '..\\' 开头，再叠加绝对路径判定。
+    if (relCheck === '..' || relCheck.startsWith('../') || relCheck.startsWith('..\\') || path.isAbsolute(relCheck)) {
       throw new Error(`包含非法路径：${f.rel}`);
     }
     fs.mkdirSync(path.dirname(dest), { recursive: true });
